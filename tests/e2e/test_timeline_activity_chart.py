@@ -603,7 +603,8 @@ def test_a_bar_narrows_the_list_to_exactly_its_logs_and_the_reset_restores_them(
         only = chart(j).locator(".activity-bucket")
         expect(only).to_have_count(1)
         expect(only).to_have_attribute("aria-disabled", "true")
-        assert chart(j).locator(".activity-bar").bounding_box()["width"] <= 48
+        # At most the widest bar the chart draws (48 px); the browser may lay it out a fraction of a pixel wider.
+        assert chart(j).locator(".activity-bar").bounding_box()["width"] <= 48.5
         asked = len(requests)
         only.dispatch_event("click")
         only.press("Enter")
