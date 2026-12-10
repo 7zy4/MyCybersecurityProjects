@@ -564,7 +564,7 @@ MAX_RAW_EVENT = 1024 * 1024
 # The control characters event text may not keep on restore. Ingestion stores event text as it came, trimmed and bounded
 # (socify.events), so a Windows message keeps its carriage returns; those, newlines and tabs stay, and anything else of
 # this kind is replaced and counted instead of refusing the whole capsule.
-EVENT_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
+EVENT_CONTROL = re.compile("(?![\t\n\r])[\x00-\x1f]")
 IMPORT_COUNTERS = ("estimated_total", "checkpoint", "retry_count", "accepted", "rejected", "skipped", "total")
 CONTROL_OR_DIRECTION = re.compile("[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
