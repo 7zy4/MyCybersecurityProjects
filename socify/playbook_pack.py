@@ -21,7 +21,9 @@ from typing import Any
 from .timeutils import iso_now
 from .validation import TECHNIQUE_ID
 
-PACK_VERSION = "2026.11"
+# A change to any playbook (its steps, its words or the techniques it matches) is a new pack version, so a team that
+# installed the earlier one is offered the update.
+PACK_VERSION = "2026.12"
 TECHNIQUE = TECHNIQUE_ID
 ARABIC = re.compile(r"[\u0600-\u06ff]")
 
@@ -182,7 +184,7 @@ PLAYBOOKS: list[dict[str, Any]] = [
             "A message impersonating a trusted party to steal credentials, run an attachment or change payment details.",
         ),
         "match": {
-            "techniques": ["T1566", "T1534", "T1114.003", "T1656"],
+            "techniques": ["T1566", "T1534", "T1114.003", "T1684.001"],
             "keywords": ["phish", "spoof", "bec", "invoice", "wire transfer", "forwarding rule", "تصيد", "احتيال", "فاتورة", "تحويل بنكي"],
         },
         "escalate": [
@@ -396,7 +398,7 @@ PLAYBOOKS: list[dict[str, Any]] = [
             "keywords": ["token theft", "session hijack", "stolen cookie", "oauth", "consent", "aitm", "سرقة الجلسة", "رمز الوصول", "موافقة تطبيق"],
         },
         "escalate": [
-            ("التطبيق حصل على موافقة إدارية أو على مستوى المؤسسة", "The app received admin or organisation-wide consent"),
+            ("التطبيق حصل على موافقة إدارية أو على مستوى المؤسسة", "The app received admin or organization-wide consent"),
             ("الصلاحيات تشمل قراءة البريد أو الملفات", "The permissions include reading mail or files"),
             ("المستخدم ذو صلاحيات عالية", "The user has high privileges"),
         ],

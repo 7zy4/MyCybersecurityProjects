@@ -247,10 +247,11 @@ def restrict_syscalls() -> None:
 
 
 def cpu_budget() -> int:
-    """CPU seconds for this process: SOCIFY_ANALYSIS_CPU_SECONDS as the coordinator passed it, within 15 to 600, else 40."""
-    raw = os.environ.get("SOCIFY_ANALYSIS_CPU_SECONDS", "40")
-    value = int(raw) if re.fullmatch(r"[0-9]{1,4}", raw) else 40
-    return value if 15 <= value <= 600 else 40
+    """CPU seconds for this process: SOCIFY_ANALYSIS_CPU_SECONDS as the coordinator passed it, within 15 to 600, else 90
+    (the default in socify/autopsy_worker.py)."""
+    raw = os.environ.get("SOCIFY_ANALYSIS_CPU_SECONDS", "90")
+    value = int(raw) if re.fullmatch(r"[0-9]{1,4}", raw) else 90
+    return value if 15 <= value <= 600 else 90
 
 
 def harden(directory: Path) -> dict:

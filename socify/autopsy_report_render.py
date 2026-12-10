@@ -9,10 +9,10 @@ from functools import lru_cache
 from pathlib import Path
 
 from .autopsy_domain import canonical
+from .case_states import STATE_WORDS
 
 # Imported here, not on first use: the isolated renderer loads this module before it blocks file access.
 from .regulatory_reports import document as regulatory_document
-from .regulatory_reports import sections as regulatory_sections
 from .regulatory_reports import title as template_title
 from .report_brand import design_tokens, png_logo, print_font_files, report_fonts, report_style
 from .report_docx import (
@@ -141,7 +141,7 @@ LABELS = {
     "decoded_threat_count": "مطابقات أنماط التهديد بعد فك الترميز",
     "entry_type": "نوع عنصر الخط الزمني",
     "time_basis": "أساس التوقيت",
-    "actor_id": "معرف المسجل",
+    "actor_id": "أجراه العضو",
     "key": "مرجع العنصر",
     "decision": "القرار الموثق",
     "task_id": "المهمة المرتبطة",
@@ -156,7 +156,7 @@ LABELS = {
     "excluded_observations": "الملاحظات المستبعدة من تحديد أقدم نشاط",
     "earliest_retained_observation": "أقدم ملاحظة محفوظة مدعومة بدليل",
     "counts": "موجز الأدلة المتاحة",
-    "normalized_logs": "السجلات المطبعّة",
+    "normalized_logs": "السجلات المطبَّعة",
     "historical_normalized_logs": "السجلات المرتبطة تاريخيًا",
     "status_at_preparation": "حالة القضية عند إعداد النسخة",
     "created_at": "وقت الإنشاء",
@@ -169,8 +169,8 @@ LABELS = {
     "role": "الدور",
     "responsibility": "المسؤولية",
     "user_id": "معرف العضو",
-    "created_by": "معرف المؤلف",
-    "updated_by": "معرف آخر محرر",
+    "created_by": "المؤلف",
+    "updated_by": "آخر محرر",
     "created_by_name": "المؤلف",
     "updated_by_name": "آخر محرر",
     "first_response_delay_seconds": "المدة حتى أول استجابة بالثواني",
@@ -235,6 +235,7 @@ LABELS = {
     "reason": "السبب",
     "objective": "الهدف",
     "status": "الحالة",
+    "quick_report_status": "الحالة",
     "classification": "تصنيف السرية",
     "attack_outcome": "نتيجة الهجوم",
     "alert_verdict": "قرار التنبيه",
@@ -253,6 +254,108 @@ LABELS = {
     "revision": "إصدار التقرير",
     "profile": "سياسة مشاركة التقرير",
     "integrity_valid": "سلامة السلسلة عند إعداد التقرير",
+    "case_status": "الحالة",
+    "asset_id": "الأصل",
+    "first_observed_at": "وقت أول ملاحظة",
+    "detected_at": "وقت الرصد",
+    "review": "مراجعة المحلل للتنبيه",
+    "verdict": "الحكم",
+    "assessment": "التقييم",
+    "importance": "الأهمية",
+    "type": "النوع",
+    "category": "الفئة",
+    "statement": "نص الفرضية",
+    "escalate": "متى يُصعَّد",
+    "execution_mode": "وضع التنفيذ",
+    "steps": "خطوات الكتيب",
+    "approval_required": "يتطلب اعتماد المدير",
+    "approved_at": "وقت الاعتماد",
+    "approved_by": "اعتمده العضو",
+    "completed_at": "وقت الإكمال",
+    "completed_by": "أكمله العضو",
+    "description": "الوصف",
+    "description_en": "الوصف بالإنجليزية",
+    "phase": "المرحلة",
+    "required": "إلزامية",
+    "template_id": "معرف القالب",
+    "template_name": "القالب",
+    "template_name_en": "اسم القالب بالإنجليزية",
+    "template_version": "إصدار القالب",
+    "from_level": "من مستوى",
+    "to_level": "إلى مستوى",
+    "from_user": "المحيل",
+    "to_user": "المحال إليه",
+    "raised_at": "وقت التصعيد",
+    "visibility": "الظهور",
+    "due_at": "موعد الاستحقاق",
+    "owner_id": "مسؤول الإجراء",
+    "root_cause_id": "السبب الجذري المرتبط",
+    "observed_time_known": "وقت الحدث معروف",
+    "future_time": "وقت في المستقبل",
+    "enrichment": "الإثراء المحلي",
+    "checked_at": "وقت الفحص",
+    "configuration_sha256": "بصمة الإعداد",
+    "matches": "المطابقات",
+    "matches_truncated": "المطابقات مقتصرة",
+    "network": "الشبكة",
+    "refresh_after": "التحديث بعد",
+    "active_occurrences": "مرات الظهور في السجلات النشطة",
+    "sla": "مهلة الاستجابة",
+    "configured": "محددة",
+    "notification": "التنبيه بالمهلة",
+    "collections": "طلبات جمع الأدلة",
+    "collector_id": "المكلف بالجمع",
+    "recipe_id": "وصفة الجمع",
+    "recipe_snapshot": "نسخة الوصفة",
+    # A collection names its sources as the case screen does: the recipe's are the ones asked for, and a documented
+    # collection lists those it gathered (collected_artifacts, see section_content) and those still missing.
+    "artifacts": "المصادر المطلوبة",
+    "collected_artifacts": "المصادر المجمعة فعليًا",
+    "missing_artifacts": "المصادر التي لم تُجمع",
+    "approval_reason": "سبب القرار",
+    "tool": "أداة الجمع وإصدارها",
+    "collected_at": "وقت الجمع",
+    "documented_by": "وثّقه العضو",
+    "documented_at": "وقت التوثيق",
+    "tags": "الوسوم",
+    "guidance": "الإرشاد",
+    "purpose": "الغرض",
+    "recipe_version": "إصدار الوصفة",
+    "requested_at": "وقت الطلب",
+    "requested_by": "طلبه العضو",
+    "state": "الحالة",
+    "postmortems": "مراجعات ما بعد الحادثة",
+    "technique_id": "التقنية",
+    "attack_version": "إصدار ATT&CK",
+    "author_id": "كاتب الملاحظة",
+    "assignee": "المحلل المسؤول",
+    "filename": "اسم الملف المحفوظ",
+    "skipped": "السجلات المتجاوزة",
+    "total": "إجمالي السجلات",
+    "active_version": "الإصدار النشط",
+    "previous_value": "القيمة السابقة",
+    "new_value": "القيمة الجديدة",
+    "escalated_by": "صعّده العضو",
+    "dry_run": "نمط التنفيذ",
+    "policy": "سياسة المهلة",
+    "calendar": "تقويم الاستجابة",
+    "mode": "نمط التقويم",
+    "timezone": "المنطقة الزمنية",
+    "weekdays": "أيام العمل",
+    "start_hour": "ساعة بداية العمل",
+    "end_hour": "ساعة نهاية العمل",
+    "holidays": "أيام العطل",
+    "configured_at": "وقت تحديد المهلة",
+    "configured_by": "حدد المهلة العضو",
+    "minutes": "الدقائق المسموحة",
+    "policy_version": "إصدار السياسة",
+    "severity_at_configuration": "الخطورة عند تحديد المهلة",
+    "elapsed_work_seconds": "الوقت المحتسب بالثواني",
+    "paused_work_seconds": "وقت التوقف بالثواني",
+    "remaining_work_seconds": "الوقت المتبقي بالثواني",
+    "projected_due_at": "الموعد المتوقع",
+    "matching_events": "الأحداث المطابقة",
+    "watchlist_entry": "مدخل قائمة المراقبة",
 }
 ENUM_LABELS = {
     "interactive": "دخول تفاعلي",
@@ -285,28 +388,19 @@ ENUM_LABELS = {
     "source_year_and_zone_declared": "وقت المصدر مع سنة ومنطقة زمنية معلنتين",
     "source_year_assumed_not_verified": "سنة المصدر مفترضة وغير متحققة",
     "ingestion_fallback_not_observed_time": "وقت استيراد بديل؛ لا يثبت وقت الحدث",
-    "new": "مسودة",
+    # A case's states (socify.case_states.STATE_WORDS), but "open" alone: an open corrective action is open, while an
+    # open case is in initial triage (FIELD_ENUM_LABELS words the case's own status fields).
+    **STATE_WORDS,
     "open": "مفتوحة",
-    "investigating": "قيد التحقيق",
-    "triaged": "تم الفرز",
-    "escalated": "مصعّدة",
-    "contained": "تم الاحتواء",
-    "remediated": "تمت المعالجة",
-    "recovered": "تم التعافي",
-    "resolved": "تم الحل",
-    "cancelled": "ملغاة",
-    "awaiting_review": "بانتظار المراجعة",
-    "closed": "مغلقة",
-    "reopened": "أعيد فتحها",
     "successful": "ناجح",
     "success": "ناجح",
     "failed": "فشل",
-    "blocked": "محجوب أو فاشل",
+    "blocked": "فاشل أو محجوب",
     "partial": "نجاح جزئي",
     "unknown": "غير معروف",
     "undetermined": "غير محسوم",
-    "malicious": "خبيث",
-    "benign": "حميد",
+    "malicious": "خبيث مؤكد",
+    "benign": "نشاط حميد",
     "false_positive": "إيجابي كاذب",
     "internal": "داخلي",
     "confidential": "سري",
@@ -374,6 +468,39 @@ def vocabulary(language: str = "ar") -> tuple[dict[str, str], dict[str, str]]:
     return (LABELS_EN, ENUM_LABELS_EN) if language == "en" else (LABELS, ENUM_LABELS)
 
 
+# The sources a collection recipe asks for (socify.autopsy_workflow.RECIPES), named as the case screen names them
+# (autopsyArtifactLabels in static/autopsy_operations.js), so the documenting dialog, the missing-sources table and the
+# report read the same. An identifier with no name (a recipe added later) is printed as stored.
+ARTIFACT_LABELS = {
+    "security_evtx": "سجل الأمان (EVTX)",
+    "sysmon_evtx": "سجل Sysmon (EVTX)",
+    "collection_manifest": "بيان الجمع",
+    "auth_logs": "سجلات المصادقة",
+    "system_logs": "سجلات النظام",
+    "access_logs": "سجلات الوصول إلى خادم الويب",
+    "application_logs": "سجلات التطبيق",
+    "security_control_logs": "سجلات الضوابط الأمنية",
+    "pcap_or_pcapng": "تسجيل حزم الشبكة (PCAP أو PCAPNG)",
+    "sensor_metadata": "البيانات الوصفية للمستشعر",
+}
+ARTIFACT_FIELDS = frozenset({"artifacts", "collected_artifacts", "missing_artifacts"})
+# A collection request's state, in the words of its card on the case screen (autopsyWorkflowState).
+COLLECTION_STATES = {
+    "pending_approval": "بانتظار الاعتماد",
+    "approved": "معتمد",
+    "rejected": "مرفوض",
+    "documented": "وُثق الجمع",
+    "documented_with_gaps": "وُثق الجمع جزئيًا",
+}
+
+
+def list_cell(key, cell, language: str = "ar") -> str:
+    """One item of a list of plain values: a collection's source by its name, anything else as recorded."""
+    if key in ARTIFACT_FIELDS and isinstance(cell, str) and cell in ARTIFACT_LABELS:
+        return say(ARTIFACT_LABELS[cell], language)
+    return display(cell, language)
+
+
 def say(text: str, language: str = "ar") -> str:
     """Text the report writes itself, in the report's language (Arabic is the source)."""
     return report_english(text) if language == "en" else text
@@ -385,43 +512,132 @@ def display(value, language: str = "ar") -> str:
 
 
 INTERNAL_FIELDS = {"schema", "revision", "version", "source_version", "parser_version", "system_key", "display_title"}
+# Machine detail the JSON format keeps for whoever verifies the copy and the reader's formats leave out: an import's
+# parser options, and a log's provenance and normalised fields.
+READER_LEFT_OUT = frozenset({"autopsy_options", "provenance", "normalized_fields"})
+# Fields that hold a member's account. The snapshot carries each beside the member's name (<field>_name, resolved when
+# it is built); the reader's formats print the name, never the bare number, and «عضو رقم N» for an account that could
+# not be named (a revision prepared before names were recorded, or an account since removed).
+MEMBER_FIELDS = frozenset(
+    {
+        "assignee",
+        "actor_id",
+        "added_by",
+        "created_by",
+        "updated_by",
+        "author_id",
+        "completed_by",
+        "approved_by",
+        "reviewed_by",
+        "owner_id",
+        "performed_by",
+        "to_user",
+        "collector_id",
+        "prepared_by",
+        "acknowledged_by",
+        "escalated_by",
+        "from_user",
+        "requested_by",
+        "configured_by",
+        "documented_by",
+    }
+)
+UNNAMED_MEMBER = "عضو رقم {0}"
+# A flag prints as a word: yes or no, and two flags with the words the screens use for them (the custody chain is
+# «متسقة» as the case screen states it; a containment action is a simulation or a live run, as the regulatory report
+# and the containment panel say). A Python bool is a flag wherever it sits; these fields are flags stored as 0 or 1.
+FLAG_FIELDS = frozenset({"legal_hold", "required", "approval_required", "observed_time_known", "future_time", "integrity_valid", "dry_run"})
+FLAG_WORDS = {"integrity_valid": ("متسقة", "غير متسقة"), "dry_run": ("محاكاة", "تنفيذ فعلي")}
+YES_NO = ("نعم", "لا")
+# Stored values the report words, by field. Where the same value means something else in another field the field
+# chooses the word: an open case is in initial triage, as the case screens say, while an open corrective action is open.
+WORDED_FIELDS = frozenset(
+    {
+        "status",
+        "case_status",
+        "status_at_preparation",
+        "severity",
+        "priority",
+        "classification",
+        "attack_outcome",
+        "alert_verdict",
+        "role",
+        "responsibility",
+        "from_level",
+        "to_level",
+        "time_basis",
+        "entry_type",
+        "kind",
+        "action",
+        "logon_type",
+        "outcome",
+        "quick_report_status",
+        "manager_decision",
+    }
+)
+# The quick report's own states and the manager's decision on it, worded as the case screen words them
+# (autopsy_reports.js): an escalated quick report is one submitted for review, and a decision "closed" is the case's state.
+QUICK_REPORT_STATUS_LABELS = {"draft": "مسودة", "escalated": "أُحيل للمراجعة", "acknowledged": "تمت المراجعة"}
+MANAGER_DECISION_LABELS = {"approved": "معتمد", "needs_followup": "يتطلب متابعة", "closed": "مغلقة"}
+FIELD_ENUM_LABELS = {
+    "case_status": dict(STATE_WORDS),
+    "status_at_preparation": dict(STATE_WORDS),
+    "quick_report_status": QUICK_REPORT_STATUS_LABELS,
+    "manager_decision": MANAGER_DECISION_LABELS,
+}
+
+
+def flag_word(key: str, value, language: str = "ar") -> str:
+    yes, no = FLAG_WORDS.get(key, YES_NO)
+    return say(yes if value else no, language)
+
+
+def member_word(record: dict, key: str, language: str = "ar") -> str:
+    """The member a field names: the name the snapshot recorded beside the account, else «عضو رقم N»."""
+    name, account = record.get(f"{key}_name"), record.get(key)
+    if name:
+        return display(name, language)
+    return display(None, language) if account is None else say(UNNAMED_MEMBER, language).format(account)
+
+
+def scalar_text(record: dict, key: str, item, language: str = "ar") -> str:
+    """One field's value as the reader's formats print it."""
+    if item is None and key.endswith("_seconds"):
+        return say("غير قابل للحساب", language)
+    if key in MEMBER_FIELDS and (item is None or type(item) is int):
+        return member_word(record, key, language)
+    if isinstance(item, bool) or (key in FLAG_FIELDS and type(item) is int and item in (0, 1)):
+        return flag_word(key, item, language)
+    if key in WORDED_FIELDS and isinstance(item, str):
+        if item in FIELD_ENUM_LABELS.get(key, {}):
+            return say(FIELD_ENUM_LABELS[key][item], language)
+        return vocabulary(language)[1].get(item, item)
+    return display(item, language)
+
+
+def printed_fields(record: dict):
+    """The fields of a record the reader's formats print, in order: internal and machine fields left out, and a
+    member's recorded name printed on its account's line rather than on its own."""
+    for key, item in record.items():
+        if key in INTERNAL_FIELDS or key in READER_LEFT_OUT:
+            continue
+        if key.endswith("_name") and key.removesuffix("_name") in MEMBER_FIELDS and key.removesuffix("_name") in record:
+            continue
+        yield key, item
 
 
 def lines(value, depth=0, language="ar"):
-    labels, enums = vocabulary(language)
+    labels = vocabulary(language)[0]
     joiner = say("، ", language)
     if isinstance(value, dict):
-        for key, item in value.items():
-            if key in INTERNAL_FIELDS:
-                continue
+        for key, item in printed_fields(value):
             if isinstance(item, list) and all(not isinstance(cell, (dict, list)) for cell in item):
-                yield depth, f"{labels.get(key, key)}: " + (joiner.join(display(cell, language) for cell in item) if item else "—")
+                yield depth, f"{labels.get(key, key)}: " + (joiner.join(list_cell(key, cell, language) for cell in item) if item else "—")
             elif isinstance(item, (dict, list)):
                 yield depth, say("عناصر الخط الزمني", language) if key == "entries" and isinstance(item, list) else labels.get(key, key)
                 yield from lines(item, depth + 1, language)
             else:
-                value = say("غير قابل للحساب", language) if item is None and key.endswith("_seconds") else display(item, language)
-                if key in {
-                    "status",
-                    "status_at_preparation",
-                    "severity",
-                    "priority",
-                    "classification",
-                    "attack_outcome",
-                    "alert_verdict",
-                    "role",
-                    "responsibility",
-                    "from_level",
-                    "to_level",
-                    "time_basis",
-                    "entry_type",
-                    "kind",
-                    "action",
-                    "logon_type",
-                    "outcome",
-                } and isinstance(item, str):
-                    value = enums.get(item, item)
-                yield depth, f"{labels.get(key, key)}: {value}"
+                yield depth, f"{labels.get(key, key)}: {scalar_text(value, key, item, language)}"
     elif isinstance(value, list):
         if not value:
             yield depth, say("لا توجد عناصر مسجلة", language)
@@ -490,9 +706,7 @@ def report_table(value, *, localize=False):
 
     def walk(item, label="التفاصيل"):
         if isinstance(item, dict):
-            for key, cell in item.items():
-                if key in INTERNAL_FIELDS:
-                    continue
+            for key, cell in printed_fields(item):
                 caption = LABELS.get(key) or str(key)
                 if isinstance(cell, dict):
                     group(caption)
@@ -500,8 +714,8 @@ def report_table(value, *, localize=False):
                 elif isinstance(cell, list):
                     walk(cell, caption)
                 else:
-                    text = next(lines({key: cell}))[1][len(caption) + 2 :]
-                    row(caption, text, cell is None or (text != display(cell) and text in ENUM_LABELS.values()))
+                    text = scalar_text(item, key, cell)
+                    row(caption, text, cell is None or (text != display(cell) and text in WORDED_TEXTS))
         elif isinstance(item, list):
             if all(not isinstance(cell, (dict, list)) for cell in item):
                 row(label, "، ".join(display(cell) for cell in item) if item else "—")
@@ -551,7 +765,23 @@ def section_content(section, value, language="ar"):
                 f"{phases[phase]}: {say(explanations[explanation], language)}" if separator and phase in phases and explanation in explanations else issue
             )
         return {**value, "issues": issues}
+    if section == "workflow" and isinstance(value.get("collections"), list):
+        return {**value, "collections": [_collection(record, language) for record in value["collections"]]}
     return value
+
+
+def _collection(record, language: str = "ar"):
+    """A collection request as the reader's formats print it: its state in the case screen's words, and the sources it
+    gathered under their own label, apart from the recipe's (both are stored as "artifacts")."""
+    payload = record.get("payload") if isinstance(record, dict) else None
+    if not isinstance(payload, dict):
+        return record
+    shown = {}
+    for key, item in payload.items():
+        if key == "state" and isinstance(item, str) and item in COLLECTION_STATES:
+            item = say(COLLECTION_STATES[item], language)
+        shown["collected_artifacts" if key == "artifacts" else key] = item
+    return {**record, "payload": shown}
 
 
 # A redacted copy replaces the case title with this sentence; any other title is the case's own and stays as written.
@@ -571,29 +801,16 @@ def _english_content(section, value):
 
 
 def sections(payload):
-    if payload.get("template") not in (None, "investigation"):
-        yield from regulatory_sections(payload)
-        english = payload.get("language") == "en"
-        digest = hashlib.sha256(canonical(payload).encode()).hexdigest()
-        yield (
-            ("Verification" if english else "التحقق"),
-            {
-                ("SHA-256 of the canonical snapshot" if english else "بصمة SHA-256 للنسخة المعيارية"): digest,
-                ("How to verify" if english else "طريقة التحقق"): (
-                    "Compare this value with the report record in SOCify; it covers the canonical JSON snapshot, not the PDF bytes."
-                    if english
-                    else "طابق هذه القيمة مع سجل التقرير في SOCify؛ تغطي نسخة JSON المعيارية لا بايتات PDF."
-                ),
-            },
-        )
-        return
+    """The investigation report's sections as (title, value) pairs. Regulatory templates are laid out by
+    regulatory_reports.document alone, which every format reads."""
     language = "en" if payload.get("language") == "en" else "ar"
     labels = vocabulary(language)[0]
     assessment = payload.get("investigation_assessment")
     if assessment:
         yield (
             say("قرارات التحقيق", language),
-            {"status": assessment["status"], "updated_at": assessment["updated_at"], "prepared_by": assessment["prepared_by"]},
+            # The quick report's own status, worded as its screen words it (an escalated quick report is submitted for review).
+            {"quick_report_status": assessment["status"], "updated_at": assessment["updated_at"], "prepared_by": assessment["prepared_by"]},
         )
         for question in assessment["resolved_questions"]:
             yield say(question["question"], language), say(question["answer_label"], language)
@@ -606,7 +823,11 @@ def sections(payload):
             )
     for key in ("summary", "case", "context", "metrics", "scope", "members", "alerts"):
         if payload.get(key):
-            yield labels[key], section_content(key, payload[key], language)
+            content = section_content(key, payload[key], language)
+            if key == "case":
+                # The case's own status, worded as the case screens word it (an alert's or a task's status is not).
+                content = {("case_status" if field == "status" else field): cell for field, cell in content.items()}
+            yield labels[key], content
     for kind in (
         "asset",
         "indicator",
@@ -874,16 +1095,30 @@ def regulatory_block_html(block) -> str:
     return f'<table class="report-table"><colgroup>{columns}</colgroup><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>'
 
 
+# The words every format of a report shares: one title for the investigation report, one notice that the copy is
+# fixed, and one sentence beside the digest wherever it is printed.
+REPORT_TITLE = "تقرير التحقيق"
+FIXED_COPY_NOTICE = "نسخة ثابتة من بيانات القضية عند إعدادها. اعتماد هذه النسخة محفوظ منفصلًا في سجل المنصة."
+DIGEST_NOTE = "البصمة أدناه تخص JSON المعياري، لا بايتات هذا الملف."
+
+
 def verification_text(language):
-    if language == "en":
-        return (
-            "Verification",
-            "SHA-256 of the canonical JSON snapshot this report was drawn from. Compare it with the report record in SOCify; it covers the data, not the PDF bytes.",
-        )
-    return ("التحقق", "بصمة SHA-256 لنسخة JSON المعيارية التي أُعد منها هذا التقرير. طابقها مع سجل التقرير في المنصة؛ البصمة تخص البيانات لا بايتات PDF.")
+    """The verification block's heading and the sentence beside the digest."""
+    return say("التحقق", language), say(DIGEST_NOTE, language)
+
+
+def revision_text(payload, language) -> str:
+    # Written out here: the interface's catalogue reads «الإصدار {0}» as a version, and a report has revisions.
+    return f"Revision {payload['revision']}" if language == "en" else f"الإصدار {payload['revision']}"
 
 
 LABEL_TEXTS = frozenset(LABELS.values()) | frozenset(LABELS_EN.values())
+# Every word the report puts in place of a stored value, which the interface's catalogue translates on the printable page.
+WORDED_TEXTS = (
+    frozenset(ENUM_LABELS.values())
+    | {word for words in (*FLAG_WORDS.values(), YES_NO) for word in words}
+    | {word for words in FIELD_ENUM_LABELS.values() for word in words.values()}
+)
 
 
 def prepare(payload) -> dict:
@@ -922,12 +1157,8 @@ def _regulatory_html(payload, model, print_fonts) -> str:
         content.append(f'<section id="report-section-{index}" class="report-section"><h2>{directional_html(part["title"])}</h2>{blocks}</section>')
     name = (case.get("title_en") or case["title"]) if english else case["title"]
     title_class = ' class="report-title-long"' if len(name) > 100 else ""
-    revision = f"Revision {payload['revision']}" if english else f"الإصدار {payload['revision']}"
-    note = (
-        "A fixed copy of the case at preparation time. Approval is recorded separately in SOCify."
-        if english
-        else "نسخة ثابتة من بيانات القضية عند إعدادها. اعتماد هذه النسخة محفوظ منفصلًا في سجل المنصة."
-    )
+    revision = revision_text(payload, language)
+    note = say(FIXED_COPY_NOTICE, language)
     cover = (
         f'<header class="report-cover">{WORDMARK}<p class="report-type">{html.escape(template_title(template, language))}</p>'
         f'<h1{title_class}><bdi dir="auto">{directional_html(display(name))}</bdi></h1>{cover_meta(case["reference"], revision)}</header>'
@@ -995,13 +1226,9 @@ def _render_html(payload, model, print_fonts) -> str:
     second_title = (
         f'<p class="report-title-en"><bdi lang="{other[0]}" dir="{other[1]}">{html.escape(display(secondary, language))}</bdi></p>' if secondary else ""
     )
-    subtitle = "Security incident triage and rapid investigation report" if english else "تقرير فرز وتحقيق سريع في حادثة أمنية"
-    revision = f"Revision {payload['revision']}" if english else f"الإصدار {payload['revision']}"
-    note = (
-        "A fixed copy of the case at preparation time. Approval of this copy is recorded separately in SOCify. The digest below covers the canonical JSON, not the PDF bytes."
-        if english
-        else "نسخة ثابتة من بيانات القضية عند إعدادها. اعتماد هذه النسخة محفوظ منفصلًا في سجل المنصة. البصمة أدناه تخص JSON المعياري، لا بايتات PDF."
-    )
+    subtitle = say(REPORT_TITLE, language)
+    revision = revision_text(payload, language)
+    note = f"{say(FIXED_COPY_NOTICE, language)} {say(DIGEST_NOTE, language)}"
     cover = f'<header class="report-cover">{WORDMARK}<p>{subtitle}</p><h1{title_class}><bdi dir="auto">{directional_html(display(primary, language))}</bdi></h1>{second_title}{cover_meta(case["reference"], revision)}</header><p class="report-note">{html.escape(note)}</p><p class="report-digest"><bdi dir="ltr">SHA-256: {digest}</bdi></p>'
     contents = ("Report sections", "Contents") if language == "en" else ("أقسام التقرير", "محتويات التقرير")
     navigation = f'<nav class="report-outline" aria-label="{contents[0]}"><h2>{directional_html(contents[1])}</h2><ul>' + "".join(outline) + "</ul></nav>"
@@ -1148,13 +1375,27 @@ def regulatory_docx_tables(document, model, add_text, rtl):
                 )
                 append_rows(table, rows)
             document.add_paragraph().paragraph_format.space_after = Pt(2)
+    append_docx_verification(document, model, rtl)
+
+
+def append_docx_verification(document, model, rtl):
+    """The verification box every Word report ends with: the heading, the sentence beside the digest, and the digest."""
+    from docx.enum.table import WD_TABLE_DIRECTION
+    from docx.shared import Pt
+
+    width = 507  # A4 width less the margins, in points
+    table = document.add_table(rows=0, cols=1)
+    table.style = "Table Grid"
+    table.table_direction = WD_TABLE_DIRECTION.RTL if rtl else WD_TABLE_DIRECTION.LTR
+    table.autofit = False
+    table.columns[0].width = Pt(width)
     heading_text, explanation = verification_text(model["language"])
     verification = (
         paragraph_xml(docx_text_xml(heading_text, True, 10), rtl, after=2)
         + paragraph_xml(docx_text_xml(explanation, size=10), rtl, after=2)
         + paragraph_xml(run_xml("SHA-256: " + model["digest"], size=9), False)
     )
-    append_rows(table_for([100]), [row_xml(cell_xml(width, verification, shade=True))])
+    append_rows(table, [row_xml(cell_xml(width, verification, shade=True))])
 
 
 def summary_table_html(blocks, rtl) -> str:
@@ -1244,9 +1485,7 @@ def _render_docx(payload, model) -> bytes:
         run.font.name = heading
         run._r.get_or_add_rPr().get_or_add_rFonts().set(qn("w:cs"), heading)
         run.font.size = run.font.cs_size = Pt(26)
-    cover_title = (
-        ("تقرير التحقيق | Investigation report" if rtl else "Investigation report") if template == "investigation" else template_title(template, language)
-    )
+    cover_title = say(REPORT_TITLE, language) if template == "investigation" else template_title(template, language)
     line(cover_title, style="Title")
     case_name = (payload["case"].get("title_en") or payload["case"]["title"]) if not rtl else payload["case"]["title"]
     if case_name == REDACTED_TITLE:
@@ -1258,7 +1497,7 @@ def _render_docx(payload, model) -> bytes:
         line(display(other_name))
     line(display(payload["case"]["reference"]))
     if template == "investigation":
-        line(f"Revision {payload['revision']}" if not rtl else f"الإصدار {payload['revision']}")
+        line(revision_text(payload, language))
     if brand.get("header"):
         line(display(brand["header"]))
     if brand.get("footer"):
@@ -1267,12 +1506,7 @@ def _render_docx(payload, model) -> bytes:
         line(display(brand["footer"]), paragraph=footer)
     notice = document.add_paragraph()
     set_direction(notice, rtl)
-    add_text(
-        notice,
-        "A fixed copy; see the approval record in SOCify. Times are shown as recorded; the preparation time is not the detection time."
-        if not rtl
-        else "نسخة ثابتة؛ راجع سجل الاعتماد في المنصة. تعرض الأوقات كما سجلت، ولا يعني وقت إعداد التقرير وقت اكتشاف الحادث.",
-    )
+    add_text(notice, say(FIXED_COPY_NOTICE, language))
     if template != "investigation":
         regulatory_docx_tables(document, model, add_text, rtl)
     else:
@@ -1290,14 +1524,37 @@ def _render_docx(payload, model) -> bytes:
             table.autofit = False
             table.columns[0].width, table.columns[1].width = Pt(145), Pt(362)
             append_rows(table, investigation_docx_rows(blocks, rtl))
+        append_docx_verification(document, model, rtl)
     output = io.BytesIO()
     document.save(output)
     return output.getvalue()
 
 
+# Characters Markdown reads as markup anywhere in a line (a backslash, a code span, emphasis, strike-through, a link's
+# brackets), and the starts of a line that open a heading, a list, a setext underline or an ordered list item.
+MARKDOWN_INLINE = re.compile(r"([\\`*_~\[\]])")
+MARKDOWN_LINE_MARK = re.compile(r"^([ \t]*)([#+=-])", re.M)
+MARKDOWN_ORDERED = re.compile(r"^([ \t]*\d+)([.)])", re.M)
+
+
+def markdown_text(value) -> str:
+    """Text for a Markdown line, shown as written: HTML-escaped (no tag, entity or autolink is read as markup), every
+    character Markdown reads inline backslash-escaped, and a line that would open a heading, list, quote or underline
+    escaped at its start, so a title such as ``[pay here](https://…)`` stays text instead of becoming a link."""
+    text = MARKDOWN_INLINE.sub(r"\\\1", html.escape(display(value)))
+    return MARKDOWN_ORDERED.sub(r"\1\\\2", MARKDOWN_LINE_MARK.sub(r"\1\\\2", text))
+
+
 def markdown_cell(value) -> str:
     """A table cell for Markdown: escaped like the rest of the copy, with pipes and line breaks kept inside the cell."""
-    return html.escape(display(value)).replace("`", "\\u0060").replace("|", "\\|").replace("\r", " ").replace("\n", "<br>")
+    return markdown_text(value).replace("|", "\\|").replace("\r", " ").replace("\n", "<br>")
+
+
+def markdown_fence(lines) -> str:
+    """A code fence longer than any run of backticks in the lines it holds, so the text inside is kept exactly and no
+    line of it can close the block early."""
+    longest = max((len(run) for line in lines for run in re.findall(r"`+", line)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 def render_markdown(payload) -> str:
@@ -1313,40 +1570,43 @@ def _render_markdown(payload, model) -> str:
     other = (case["title"] if english else case.get("title_en")) if template == "investigation" and case.get("title_en") else None
     if name == REDACTED_TITLE:
         name, other = say(REDACTED_TITLE, language), None
-    kind = template_title(template, language) if template != "investigation" else ("Investigation report" if english else "تقرير التحقيق")
+    kind = template_title(template, language) if template != "investigation" else say(REPORT_TITLE, language)
     markdown = [
         "# SOCify",
         "",
         html.escape(kind),
         "",
-        html.escape(display(name)).replace("`", "\\u0060"),
-        *([html.escape(display(other)).replace("`", "\\u0060"), ""] if other else []),
+        markdown_text(name),
+        *([markdown_text(other), ""] if other else []),
         "",
-        "A fixed copy; see the approval record in SOCify." if english else "نسخة ثابتة؛ راجع سجل الاعتماد في المنصة.",
+        f"{markdown_text(case['reference'])} | {markdown_text(revision_text(payload, language))}",
+        "",
+        say(FIXED_COPY_NOTICE, language),
         "",
     ]
     if template == "investigation":
         for title, blocks in model["sections"]:
-            markdown.extend([f"## {title}", "", "```text"])
-            # The blocks' lines are exactly lines(value): one record per block, in order.
-            markdown.extend(text.replace("`", "\\u0060") for _, content_lines, _ in blocks for _, text in content_lines)
-            markdown.extend(["```", ""])
-        return "\n".join(markdown)
-    # Regulatory templates: each block as a Markdown table, the verification hash last.
-    for part in model["document"]:
-        markdown.extend([f"## {markdown_cell(part['title'])}", ""])
-        for block in part["blocks"]:
-            if block["kind"] == "text":
-                markdown.extend([markdown_cell(block["text"]), ""])
-                continue
-            if block["kind"] == "facts":
-                headers, rows = ["", ""], [[label, cell] for label, cell in block["rows"]]
-            else:
-                headers, rows = [header for header, _ in block["columns"]], block["rows"]
-            markdown.append("| " + " | ".join(markdown_cell(header) for header in headers) + " |")
-            markdown.append("|" + "|".join("---" for _ in headers) + "|")
-            markdown.extend("| " + " | ".join(markdown_cell(cell) for cell in row) + " |" for row in rows)
-            markdown.append("")
+            # The blocks' lines are exactly lines(value): one record per block, in order, kept as written.
+            content = [text for _, content_lines, _ in blocks for _, text in content_lines]
+            fence = markdown_fence(content)
+            markdown.extend([f"## {title}", "", f"{fence}text", *content, fence, ""])
+    else:
+        # Regulatory templates: each block as a Markdown table.
+        for part in model["document"]:
+            markdown.extend([f"## {markdown_cell(part['title'])}", ""])
+            for block in part["blocks"]:
+                if block["kind"] == "text":
+                    markdown.extend([markdown_cell(block["text"]), ""])
+                    continue
+                if block["kind"] == "facts":
+                    headers, rows = ["", ""], [[label, cell] for label, cell in block["rows"]]
+                else:
+                    headers, rows = [header for header, _ in block["columns"]], block["rows"]
+                markdown.append("| " + " | ".join(markdown_cell(header) for header in headers) + " |")
+                markdown.append("|" + "|".join("---" for _ in headers) + "|")
+                markdown.extend("| " + " | ".join(markdown_cell(cell) for cell in row) + " |" for row in rows)
+                markdown.append("")
+    # Every report ends with the digest of the snapshot it was drawn from.
     heading, explanation = verification_text(language)
     markdown.extend([f"## {heading}", "", explanation, "", f"`SHA-256: {model['digest']}`", ""])
     return "\n".join(markdown)

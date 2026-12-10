@@ -6,7 +6,7 @@ import pytest
 from playwright.sync_api import expect
 
 from scripts.local_services import local_worker_services
-from tests.e2e.browser_helpers import launch_browser, serve_app, shared_playwright
+from tests.e2e.browser_helpers import launch_browser, row_action, serve_app, shared_playwright
 
 
 @pytest.mark.e2e
@@ -36,7 +36,7 @@ def test_case_first_operational_browser_with_csrf_and_mobile_layout(app):
             assert page.locator("textarea[name=objective]").input_value() == "Verify impact using retained evidence"
             page.get_by_role("link", name="التحليل", exact=True).click()
             page.locator(".analysis-tools a[href*='analysis=endpoints']").click()
-            page.get_by_role("button", name="إضافة الأصول والأجهزة", exact=True).click()
+            page.get_by_role("button", name="إضافة أصل", exact=True).click()
             dialog = page.get_by_role("dialog")
             dialog.locator("input[name=name]").fill("Internal web defender")
             dialog.locator("input[name=type]").fill("خادم ويب")
@@ -85,10 +85,10 @@ def test_manager_procedure_library_and_report_worker_browser(app):
             page.wait_for_url("**/cases/*")
             page.get_by_role("link", name="التقارير والمراجعة", exact=True).click()
             page.get_by_role("button", name="إعداد تقرير جديد", exact=True).click()
-            page.get_by_role("link", name="تنزيل PDF", exact=True).wait_for(timeout=60000)
-            assert page.get_by_role("link", name="تنزيل DOCX", exact=True).count() == 1
+            page.get_by_role("link", name=row_action("تنزيل PDF")).wait_for(timeout=60000)
+            assert page.get_by_role("link", name=row_action("تنزيل DOCX")).count() == 1
             with page.expect_download() as download:
-                page.get_by_role("link", name="تنزيل PDF", exact=True).click()
+                page.get_by_role("link", name=row_action("تنزيل PDF")).click()
             assert Path(download.value.path()).read_bytes().startswith(b"%PDF-")
             violations = page.evaluate("async () => (await axe.run(document)).violations.filter(item => ['serious', 'critical'].includes(item.impact))")
             assert not violations, [(item["id"], item["nodes"]) for item in violations]
@@ -169,7 +169,7 @@ def test_local_sample_manual_reputation_and_team_assignment_browser(app):
             choice.fill(f"{case['reference']} | Browser forensic evidence")
             choice.press("Tab")
             page.locator("input[name=job_id]").wait_for()
-            page.locator("input[name=job_id]").fill("browser-assigned.jsonl | 1 سجل")
+            page.locator("input[name=job_id]").fill("browser-assigned.jsonl | سجل واحد")
             page.locator("input[name=assignee]").fill("L2 Browser Responder | أخصائي استجابة للحوادث السيبرانية")
             page.locator("textarea[name=instructions]").fill("Record shared team findings")
             page.locator("form").filter(has=page.locator("textarea[name=instructions]")).get_by_role("button", name="إسناد الدفعة", exact=True).click()
@@ -178,7 +178,7 @@ def test_local_sample_manual_reputation_and_team_assignment_browser(app):
             page.locator(".case-tabs").get_by_role("link", name="التحقيق", exact=True).click()
             page.get_by_role("heading", name="Browser assignment log", exact=True).wait_for()
             assert page.get_by_text("وقت الحدث غير معروف؛ لا يُستبدل بوقت الاستيراد", exact=False).count() == 1
-            page.get_by_role("button", name="ملاحظة", exact=True).click()
+            page.get_by_role("button", name=row_action("إضافة علامة"), exact=True).click()
             dialog = page.get_by_role("dialog")
             dialog.locator("input[name=title]").fill("Important shared evidence")
             dialog.locator("textarea[name=notes]").fill("Investigators should examine this retained record")
@@ -263,7 +263,7 @@ def test_case_import_preview_commit_and_export_browser(app):
             page.get_by_role("button", name="اعتماد الاستيراد", exact=True).click()
             page.get_by_role("cell", name="Browser linked log", exact=True).first.wait_for()
             with page.expect_download() as capture:
-                page.get_by_role("link", name="تنزيل الأصل", exact=True).click()
+                page.get_by_role("link", name=row_action("تنزيل الأصل"), exact=True).click()
             assert Path(capture.value.path()).read_bytes() == raw
             with page.expect_download() as capture:
                 page.locator("a[href*='format=json&redacted=0']").click()

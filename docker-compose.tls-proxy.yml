@@ -1,8 +1,17 @@
 # Behind a TLS reverse proxy you control (docs/operations.md): NGINX trusts X-Forwarded-For from that proxy only.
 #   1. Copy deploy/trusted-proxy.conf.example to deploy/trusted-proxy.conf and write your proxy's address in it.
-#   2. In .env: SOCIFY_HTTPS=1 and SOCIFY_TRUSTED_HOSTS=<the names your users open>.
+#   2. In .env: SOCIFY_HTTPS=1 and SOCIFY_TRUSTED_HOSTS=<the names your users open>. Loopback names are always accepted
+#      for the containers' own health checks, so SOCIFY_TRUSTED_HOSTS lists only the public names.
 #   3. docker compose -f docker-compose.yml -f docker-compose.tls-proxy.yml up -d
 services:
   ingress:
     volumes:
-      - ./deploy/trusted-proxy.conf:/app/deploy/trusted-proxy.d/trusted-proxy.conf:ro
+      # The long form, so on a Linux host a missing file stops Compose with an error naming it: the short form would
+      # create a directory of that name on the host, and NGINX would then fail on it. (Docker Desktop on Windows
+      # creates the directory either way, so copy the example first there.)
+      - type: bind
+        source: ./deploy/trusted-proxy.conf
+        target: /app/deploy/trusted-proxy.d/trusted-proxy.conf
+        read_only: true
+        bind:
+          create_host_path: false

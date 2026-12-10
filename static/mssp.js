@@ -93,11 +93,20 @@ window.SOCifyMssp = (() => {
   }
 
   function tenantCard(item, acting) {
-    const counts = item.case_access === "none" ? [node("p", { class: "panel-caption", text: t("لا يشمل دورك لدى هذا العميل قراءة القضايا") })] : tenantCounts(item);
+    // A manager role this account holds without the MFA the server requires of managers opens nothing in that client
+    // (the switch is refused too): the card says why and where to turn it on, instead of reading as a client with no cases.
+    const held = item.restriction === "mfa_enrolment";
+    const counts = held
+      ? [node("p", { class: "notice", "data-mssp-restriction": "mfa_enrolment", text: t("يتطلب دورك لدى هذا العميل المصادقة متعددة العوامل؛ فعّلها من صفحة ملفك الشخصي لتعمل لديه") })]
+      : item.case_access === "none" ? [node("p", { class: "panel-caption", text: t("لا يشمل دورك لدى هذا العميل قراءة القضايا") })] : tenantCounts(item);
+    const action = acting?.workspace_id === item.workspace_id
+      ? node("p", { class: "panel-caption", text: t("أنت تعمل لدى هذا العميل الآن") })
+      : held ? node("div", { class: "action-row" }, linkedButton(t("تفعيل المصادقة متعددة العوامل"), "/profile", "primary"))
+        : node("div", { class: "action-row" }, autopsyRowAction(button(t("العمل لدى هذا العميل"), () => switchTo(item.workspace_id), "primary"), item.name));
     return node("article", { class: "card mssp-tenant", "data-client-name": String(item.name || "").toLocaleLowerCase() }, [
       node("div", { class: "mssp-tenant-head" }, [node("h3", { "data-user-content": "true", text: item.name }), roleBadge(item.role)]),
       ...counts,
-      acting?.workspace_id === item.workspace_id ? node("p", { class: "panel-caption", text: t("أنت تعمل لدى هذا العميل الآن") }) : node("div", { class: "action-row" }, button(t("العمل لدى هذا العميل"), () => switchTo(item.workspace_id), "primary")),
+      action,
     ].filter(Boolean));
   }
 
@@ -145,6 +154,8 @@ window.SOCifyMssp = (() => {
           showMessage(t("مُنحت الصلاحية"), "success");
         } catch (error) { errors.textContent = error.message; errors.hidden = false; }
       });
+      // A grant or a revoke redraws the panel in place: focus goes back into it rather than to the page top.
+      const settle = holdFocus(body);
       body.replaceChildren(
         ...(notice ? [notice] : []),
         node("p", { class: "panel-caption", text: t("الصلاحية تنشئ حسابًا مرتبطًا في فريق العميل يظهر في قائمة أعضائه، ولا يُستخدم إلا بالتبديل من حساب صاحبه. الإلغاء يوقفه وينهي جلساته فورًا.") }),
@@ -154,15 +165,16 @@ window.SOCifyMssp = (() => {
           { label: t("العضو"), value: (item) => node("span", { "data-user-content": "true", text: item.user_name }) },
           { label: t("الدور"), value: (item) => roleBadge(item.role) },
           { label: t("منذ"), value: (item) => timeNode(item.granted_at) },
-          { label: t("إجراء"), value: (item) => button(t("إلغاء الصلاحية"), async () => {
-            if (!window.confirm(t("يتوقف الحساب المرتبط وتنتهي جلساته فورًا. هل تريد المتابعة؟"))) return;
+          { label: t("إجراء"), value: (item) => autopsyRowAction(button(t("إلغاء الصلاحية"), async () => {
+            if (!window.confirm(SOCifyLocale.template`إلغاء صلاحية ${isolated(item.user_name)} لدى ${isolated(tenantName(item.tenant_workspace_id))}؟ يتوقف الحساب المرتبط وتنتهي جلساته فورًا.`)) return;
             try {
               const result = await api(`/api/mssp/grants/${item.id}`, { method: "DELETE" });
               render(await api("/api/mssp/grants"), openWorkNotice(result?.open_work, tenantName(item.tenant_workspace_id)));
             } catch (error) { handleError(error); }
-          }) },
+          }), `${item.user_name} | ${tenantName(item.tenant_workspace_id)}`) },
         ], current.grants) : node("p", { class: "panel-caption", text: t("لا توجد صلاحيات ممنوحة") }),
       );
+      settle();
     };
     render(data);
     return panel(t("صلاحيات فريقك لدى العملاء"), body, true);
@@ -193,7 +205,8 @@ window.SOCifyMssp = (() => {
           const query = search.value.trim().toLocaleLowerCase();
           let shown = 0;
           for (const card of grid.children) { card.hidden = Boolean(query) && !card.dataset.clientName.includes(query); shown += card.hidden ? 0 : 1; }
-          count.textContent = SOCifyLocale.template`${shown} من ${overview.items.length} عميل`;
+          // The noun follows the total: "2 of 3 clients", "1 of 1 client".
+          count.textContent = countText(overview.items.length, { one: "{1} من عميل واحد", two: "{1} من عميلين", few: "{1} من {0} عملاء", other: "{1} من {0} عميل" }, shown);
           empty.hidden = shown > 0;
         };
         search.addEventListener("input", apply);

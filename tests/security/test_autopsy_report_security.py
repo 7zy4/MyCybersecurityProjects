@@ -1,4 +1,5 @@
 import io
+import re
 import socket
 import zipfile
 
@@ -8,6 +9,32 @@ from socify.autopsy_domain import canonical
 from socify.autopsy_report_render import FORMATS, lines, render_files
 from socify.autopsy_worker import deny_network, run_autopsy_worker_once
 from tests.conftest import linux_only
+
+
+def _fenced_blocks(markdown: str) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    """The fenced blocks of a Markdown copy (each with its opening fence) and the lines outside them, read as a
+    CommonMark reader does: a block opens with three or more backticks and ends at the first line of at least as many
+    backticks and nothing else, so a line of the text inside that looks like that would end it early."""
+    blocks: list[tuple[str, list[str]]] = []
+    outside: list[str] = []
+    fence: str | None = None
+    content: list[str] = []
+    for line in markdown.splitlines():
+        if fence is None:
+            opening = re.fullmatch(r"(`{3,})text", line)
+            if opening:
+                fence, content = opening.group(1), []
+            else:
+                outside.append(line)
+        elif re.fullmatch(r" {0,3}`{" + str(len(fence)) + r",} *", line):
+            # Only the opening fence itself may end the block; any other line that would is text breaking out.
+            assert line == fence, (fence, line)
+            blocks.append((fence, content))
+            fence = None
+        else:
+            content.append(line)
+    assert fence is None, "a fenced block is never closed"
+    return blocks, outside
 
 
 @linux_only
@@ -49,7 +76,17 @@ def test_rendered_reports_escape_active_content_and_never_resolve_network(monkey
     assert b"<script" not in files["html"] and b"<img src=" not in files["html"]
     assert b"&lt;script" in files["html"]
     assert b"\\u202e" in files["html"]
-    assert files["md"].count(b"```") == 2 * sum(1 for line in files["md"].splitlines() if line.startswith(b"## "))
+    blocks, outside = _fenced_blocks(files["md"].decode())
+    # One fenced block per section, each closed by a fence of its own length: no text of the case reopens or ends one.
+    # The last heading is the verification box, which holds the digest and no fence.
+    headings = [line for line in outside if line.startswith("## ")]
+    assert headings[-1] == "## التحقق" and len(blocks) == len(headings) - 1 > 0
+    # The hostile body (a line of three backticks, then markup) stays inside its block, whose fence is longer.
+    hostile = [(fence, "\n".join(content)) for fence, content in blocks if "```" in "\n".join(content)]
+    assert any("<script>alert(1)</script>" in text for _, text in hostile) and all(len(fence) > 3 for fence, _ in hostile)
+    # Outside the blocks no line can start a fence, and the hostile title is escaped where it is shown.
+    assert not [line for line in outside if re.match(r" {0,3}(`{3,}|~{3,})", line)]
+    assert any(r"\`\`\`" in line and "&lt;script" in line for line in outside)
     assert not files["md"].startswith(b"# SOCify\n\n<script")
     with zipfile.ZipFile(io.BytesIO(files["docx"])) as archive:
         assert b"&lt;script" in archive.read("word/document.xml")

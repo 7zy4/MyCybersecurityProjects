@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 from conftest import DEMO_LOGIN_VALUE
+from playwright.sync_api import expect
 
 from tests.e2e.browser_helpers import assert_accessible, launch_browser, new_page, serve_app, shared_playwright
 from tests.unit.test_windows_logon import logon_xml
@@ -41,6 +42,11 @@ def test_logon_investigation_and_report_layout(app, language, width):
             row = page.locator("[data-alert-row]").filter(has_text="Successful Windows Logon After Repeated Failures")
             row.locator("[data-alert-toggle]").click()
             page.locator(".dossier-view").wait_for()
+            # The expanded row's three links name the alert they open, as its own "Open" does.
+            alert_id = row.locator("td").nth(4).inner_text().strip()
+            for label in ("مراجعة التنبيه", "السجلات والأدلة", "التقارير"):
+                name = page.evaluate("label => SOCifyLocale.text(label)", label)
+                expect(page.get_by_role("link", name=f"{name}: {alert_id}", exact=True)).to_be_visible()
             assert page.locator('[data-dossier-section="event"]').count() == 6
             assert "auth_target" not in page.locator(".dossier-view").inner_text()
             assert "CORP" in page.locator(".dossier-view").inner_text()

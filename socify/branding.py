@@ -13,6 +13,7 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, form, request_body, text, upload
 from .audit import record_audit
 from .db import get_db, transaction
 from .report_brand import MAX_LOGO, png_logo
@@ -76,20 +77,31 @@ def _view() -> dict[str, Any]:
 
 
 @branding_api.get("/api/team/branding")
+@answers(200)
 @login_required
 def branding_view():
     return jsonify(_view())
 
 
 @branding_api.put("/api/team/branding")
+@answers(200, 403, 422)
 @login_required
+@request_body(
+    {
+        "display_name": text(80, nullable=True, description="Shown on report covers; empty or null clears it"),
+        "accent": text(pattern="^(#[0-9a-fA-F]{6})?$", nullable=True, description="#RRGGBB; empty or null clears it"),
+        "header": text(200, nullable=True),
+        "footer": text(200, nullable=True),
+    },
+    description="Every field left out or empty is cleared",
+)
 def branding_update():
     if not _manager():
         return error_response("PERMISSION_DENIED", "هوية التقارير لمدير الأمن السيبراني", 403)
     data = request.get_json(silent=True)
     try:
-        if not isinstance(data, dict) or set(data) - {"display_name", "accent", "header", "footer"}:
-            raise ValueError("unknown fields")
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
         # An empty accent clears it; anything else must be a colour (0, false or a list is refused, not taken as empty).
         accent = data.get("accent")
         accent = None if accent == "" else accent
@@ -110,7 +122,9 @@ def branding_update():
 
 
 @branding_api.post("/api/team/branding/logo")
+@answers(200, 403, 422)
 @login_required
+@request_body(form({"file": upload("A PNG of at most 200 KiB, 1200 by 600 pixels at most")}, required=("file",)))
 def logo_upload():
     if not _manager():
         return error_response("PERMISSION_DENIED", "هوية التقارير لمدير الأمن السيبراني", 403)
@@ -130,6 +144,7 @@ def logo_upload():
 
 
 @branding_api.delete("/api/team/branding/logo")
+@answers(200, 403)
 @login_required
 def logo_remove():
     if not _manager():

@@ -3,8 +3,8 @@ import secrets
 
 import pytest
 
-from scripts.bootstrap_team import create_manager
 from socify import create_app
+from tests.conftest import create_team
 
 PUBLIC_HOST = "socify-login-fixture-5000.app.github.dev"
 UPSTREAM = "https://localhost:5000"
@@ -18,7 +18,7 @@ def forwarded_login(app, monkeypatch):
     configuration.update(WTF_CSRF_ENABLED=True)
     application = create_app(configuration)
     password = secrets.token_urlsafe(24)
-    create_manager(application, "manager@example.test", "Local manager", "Private team", password)
+    create_team(application, "manager@example.test", "Local manager", "Private team", password)
     return application, password
 
 

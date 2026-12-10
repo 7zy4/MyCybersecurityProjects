@@ -12,6 +12,7 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, boolean, request_body
 from .audit import record_audit
 from .db import database_is_busy, get_db, transaction
 from .security import current_user, error_response, login_required
@@ -119,13 +120,16 @@ def _not_manager():
 
 
 @onboarding_api.get("/api/onboarding")
+@answers(200)
 @login_required
 def onboarding_status():
     return jsonify(checklist(current_user() or {}))
 
 
 @onboarding_api.put("/api/onboarding/items/<item>")
+@answers(200, 403, 404, 422)
 @login_required
+@request_body({"done": boolean()}, required=("done",))
 def mark_onboarding_item(item: str):
     user = _manager()
     if user is None:
@@ -133,7 +137,7 @@ def mark_onboarding_item(item: str):
     if item not in ITEMS:
         return error_response("ONBOARDING_ITEM_NOT_FOUND", "خطوة البدء غير معروفة", 404)
     body = request.get_json(silent=True)
-    if not isinstance(body, dict) or set(body) != {"done"} or not isinstance(body["done"], bool):
+    if not isinstance(body, dict) or "done" not in body or not isinstance(body["done"], bool):
         return error_response("INVALID_ONBOARDING_ITEM", "حدد إن كانت الخطوة منجزة (نعم أو لا)", 422)
     workspace, user_id = int(user["workspace_id"]), int(user["id"])
     with transaction():
@@ -149,6 +153,7 @@ def mark_onboarding_item(item: str):
 
 
 @onboarding_api.post("/api/onboarding/dismiss")
+@answers(200, 403)
 @login_required
 def dismiss_onboarding():
     user = _manager()

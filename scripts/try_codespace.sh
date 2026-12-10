@@ -17,11 +17,13 @@ fi
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repository_root"
 account_email="$1"
-if [[ -x "$repository_root/.venv/bin/python" ]]; then
-  python_command="$repository_root/.venv/bin/python"
-else
-  python_command="$(command -v python)"
+# The project's own environment, as the demo launcher requires: a system Python has none of its packages, and a host
+# with only python3 has no python at all.
+if [[ ! -x "$repository_root/.venv/bin/python" ]]; then
+  printf '%s\n' 'Python environment missing. Run: bash scripts/setup_devcontainer.sh' >&2
+  exit 1
 fi
+python_command="$repository_root/.venv/bin/python"
 
 listen_port="$("$python_command" - <<'PY'
 import os
@@ -44,7 +46,16 @@ PY
 )"
 
 export SOCIFY_ENV=development
-export SOCIFY_HOST=0.0.0.0
+# Every interface only inside a Codespace or a dev container, where the port is forwarded to you; elsewhere the address
+# already given, or loopback.
+if [[ -z "${SOCIFY_HOST:-}" ]]; then
+  if [[ -n "${CODESPACES:-}" || -n "${REMOTE_CONTAINERS:-}" ]]; then
+    SOCIFY_HOST=0.0.0.0
+  else
+    SOCIFY_HOST=127.0.0.1
+  fi
+fi
+export SOCIFY_HOST
 export SOCIFY_PORT="$listen_port"
 if [[ "${2:-}" != --create-manager ]]; then
   "$python_command" -m scripts.bootstrap_team --email "$account_email" --status
@@ -58,9 +69,9 @@ if ! docker info >/dev/null 2>&1; then
   printf '%s\n' 'Docker is not ready. Finish rebuilding the container and verify docker info, then retry.' >&2
   exit 1
 fi
-if ! docker image inspect socify-analysis >/dev/null 2>&1; then
-  docker build --target analysis --tag socify-analysis "$repository_root"
-fi
+# Built again whenever a file the image is made from changed since its last build (after a pull, for one), so the
+# analysis service never runs older code than the server started below.
+"$python_command" -m scripts.analysis_image
 # The launcher prints the socket it started or found; use that path, not an assumed one.
 SOCIFY_ANALYSIS_SOCKET="$(bash scripts/start_analysis.sh)"
 export SOCIFY_ANALYSIS_SOCKET

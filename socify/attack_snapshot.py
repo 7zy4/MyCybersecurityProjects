@@ -21,6 +21,8 @@ def _parse_techniques(payload: object) -> list[Technique]:
             tactics = item.get("tactics")
             if not isinstance(tactics, list):
                 raise ValidationError("compact ATT&CK techniques require a tactics list")
+            if any(item.get(key) is None for key in ("technique_id", "name", "source_url")):
+                raise ValidationError("compact ATT&CK techniques require technique_id, name and source_url")
             techniques.append(
                 (
                     str(item["technique_id"]).upper(),

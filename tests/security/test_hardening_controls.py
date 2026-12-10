@@ -1,6 +1,5 @@
 import logging
 import sqlite3
-import time
 from datetime import timedelta
 
 import pytest
@@ -70,18 +69,44 @@ def test_production_requires_an_explicit_credential_key(monkeypatch):
     assert build_config()["CREDENTIAL_KEY"] == "s" * 48
 
 
-def test_totp_code_opens_only_one_session(app, client, login_as):
+def test_each_key_may_come_from_a_file_which_wins_over_the_environment(monkeypatch, tmp_path):
+    from socify.config import backup_settings
+
+    monkeypatch.setenv("SOCIFY_ENV", "production")
+    files = {}
+    for name, value in (("SOCIFY_SECRET_KEY", "f" * 48), ("SOCIFY_CREDENTIAL_KEY", "g" * 48), ("SOCIFY_BACKUP_KEY", "h" * 48)):
+        files[name] = tmp_path / name.lower()
+        files[name].write_text(value + "\n", encoding="utf-8")
+        monkeypatch.setenv(name, "e" * 48)
+        monkeypatch.setenv(f"{name}_FILE", str(files[name]))
+    config = build_config()
+    assert config["SECRET_KEY"] == "f" * 48 and config["CREDENTIAL_KEY"] == "g" * 48
+    assert backup_settings().key == "h" * 48
+    # Production still demands a key: an empty file or one that cannot be read stops start-up, naming the variable only.
+    files["SOCIFY_CREDENTIAL_KEY"].write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="SOCIFY_CREDENTIAL_KEY_FILE names an empty file"):
+        build_config()
+    monkeypatch.setenv("SOCIFY_CREDENTIAL_KEY_FILE", str(tmp_path / "missing"))
+    with pytest.raises(RuntimeError, match="SOCIFY_CREDENTIAL_KEY_FILE names a file that cannot be read") as refused:
+        build_config()
+    assert "e" * 48 not in str(refused.value)
+    # Without the file variable, the environment value is used as before.
+    monkeypatch.delenv("SOCIFY_CREDENTIAL_KEY_FILE")
+    assert build_config()["CREDENTIAL_KEY"] == "e" * 48
+
+
+def test_totp_code_opens_only_one_session(app, client, login_as, totp_moment):
     login_as("analyst")
     secret = client.post("/api/auth/mfa/enroll", json={"current_password": DEMO_LOGIN_VALUE}).json["secret"]
     # The enrollment consumes its code: verified with the previous window's code, so the current one is still fresh.
-    enrollment_code = totp_code(secret, int(time.time()) - 30)
+    enrollment_code = totp_code(secret, totp_moment - 30)
     assert client.post("/api/auth/mfa/verify", json={"code": enrollment_code}).status_code == 200
     assert app.test_client().post("/api/auth/login", json={**CREDENTIALS, "mfa_code": enrollment_code}).json["error"]["code"] == "INVALID_MFA_CODE"
     code = totp_code(secret)
     assert app.test_client().post("/api/auth/login", json={**CREDENTIALS, "mfa_code": code}).status_code == 200
     replay = app.test_client().post("/api/auth/login", json={**CREDENTIALS, "mfa_code": code})
     assert replay.status_code == 401 and replay.json["error"]["code"] == "INVALID_MFA_CODE"
-    following = totp_code(secret, int(time.time()) + 30)
+    following = totp_code(secret, totp_moment + 30)
     assert app.test_client().post("/api/auth/login", json={**CREDENTIALS, "mfa_code": following}).status_code == 200
 
 
@@ -155,3 +180,40 @@ def test_request_log_records_outcome_without_query_or_credentials(app, client, c
     assert len(lines) == 1
     assert "method=POST path=/api/auth/login status=401" in lines[0] and "correlation_id=hardening-test-0001" in lines[0]
     assert "query-secret-value" not in caplog.text and WRONG["password"] not in caplog.text and WRONG["email"] not in caplog.text
+
+
+def test_the_previous_credential_key_is_read_from_its_file_too(monkeypatch, tmp_path):
+    current, previous = "c" * 40, "p" * 40
+    key_file = tmp_path / "previous-key"
+    key_file.write_text(previous + "\n", encoding="utf-8")
+    monkeypatch.setenv("SOCIFY_ENV", "development")
+    monkeypatch.setenv("SOCIFY_CREDENTIAL_KEY", current)
+    monkeypatch.setenv("SOCIFY_CREDENTIAL_KEY_PREVIOUS", "a value left in the environment")
+    monkeypatch.setenv("SOCIFY_CREDENTIAL_KEY_PREVIOUS_FILE", str(key_file))
+    # The file wins over the variable, as for the other keys, and its line end is not part of the key.
+    assert build_config()["CREDENTIAL_KEY_PREVIOUS"] == previous
+    key_file.write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="SOCIFY_CREDENTIAL_KEY_PREVIOUS_FILE names an empty file"):
+        build_config()
+
+
+@pytest.mark.documentation
+def test_the_documented_placeholder_for_a_key_kept_in_a_file_fails_closed_in_production(monkeypatch):
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    example = (root / ".env.example").read_text(encoding="utf-8")
+    placeholder = re.search(r"placeholder\s+(?:#\s*)?shorter than 32 characters \(for example ([a-z-]+)\)", example).group(1)
+    assert f"(مثل `{placeholder}`)" in (root / "docs" / "operations.md").read_text(encoding="utf-8")
+    # A service the secrets overlay missed sees only the placeholder: it refuses to start rather than run with it.
+    monkeypatch.setenv("SOCIFY_ENV", "production")
+    monkeypatch.delenv("SOCIFY_SECRET_KEY_FILE", raising=False)
+    monkeypatch.setenv("SOCIFY_SECRET_KEY", placeholder)
+    with pytest.raises(RuntimeError, match="SOCIFY_SECRET_KEY must be at least 32 characters"):
+        build_config()
+    monkeypatch.setenv("SOCIFY_SECRET_KEY", "s" * 40)
+    monkeypatch.delenv("SOCIFY_CREDENTIAL_KEY_FILE", raising=False)
+    monkeypatch.setenv("SOCIFY_CREDENTIAL_KEY", placeholder)
+    with pytest.raises(RuntimeError, match="SOCIFY_CREDENTIAL_KEY must be at least 32 characters"):
+        build_config()

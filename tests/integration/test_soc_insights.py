@@ -111,15 +111,21 @@ def test_performance_and_dossier_obey_membership_selection_approval(autopsy_case
     database.execute("DELETE FROM autopsy_case_members WHERE case_id=?", (autopsy_case,))
     assert client.get("/api/soc/performance").json["counts"]["open"] == 0
     path = f"/api/cases/{autopsy_case}/alerts/{alert['id']}/dossier"
-    assert client.get(path).status_code in {403, 404, 409}
+    # Each step is refused by its own guard: membership (the alert is not visible), then selection, then approval.
+    assert _refusal(client.get(path)) == (404, "ALERT_NOT_FOUND")
     login_as("soc_manager")
     app.config["REQUIRE_INVESTIGATION_SELECTION"] = True
     assert client.get("/api/soc/performance").json["counts"]["open"] == 0
-    assert client.get(path).status_code in {403, 404, 409}
+    assert _refusal(client.get(path)) == (403, "CASE_SELECTION_REQUIRED")
     app.config["REQUIRE_INVESTIGATION_SELECTION"] = False
     app.config["REQUIRE_CASE_APPROVAL"] = True
     database.execute("UPDATE case_approvals SET state='pending' WHERE case_id=?", (autopsy_case,))
-    assert client.get(path).status_code in {403, 404, 409}
+    assert _refusal(client.get(path)) == (409, "CASE_APPROVAL_REQUIRED")
+
+
+def _refusal(response):
+    """The status and error code of a refusal, so a test names the guard that answered."""
+    return response.status_code, response.json["error"]["code"]
 
 
 @pytest.mark.parametrize("query", ["days=0", "days=-1", "days=1&days=7", "member=no", "member=0", "member=-1", "unknown=1", "member=9999999999999999999999"])
@@ -143,7 +149,7 @@ def test_observed_hosts_are_derived_from_active_case_logs(autopsy_case, client, 
     database.execute("UPDATE security_events SET autopsy_active=0 WHERE owner_case_id=?", (autopsy_case,))
     assert client.get(path).json["total"] == 0
     database.execute("DELETE FROM autopsy_case_members WHERE case_id=?", (autopsy_case,))
-    assert client.get(path).status_code in {403, 404}
+    assert _refusal(client.get(path)) == (404, "CASE_NOT_FOUND")
 
 
 def test_evidenced_performance_durations_do_not_use_import_times(autopsy_case, client, database):
@@ -166,9 +172,9 @@ def test_evidenced_performance_durations_do_not_use_import_times(autopsy_case, c
 
 
 def test_normal_startup_never_populates_operational_evidence(tmp_path):
-    from scripts.bootstrap_team import create_manager
     from socify import create_app
     from socify.db import get_db
+    from tests.conftest import create_team
 
     config = {
         "DATABASE": str(tmp_path / "blank.db"),
@@ -183,7 +189,7 @@ def test_normal_startup_never_populates_operational_evidence(tmp_path):
             for table in ("incident_cases", "security_events", "alerts", "autopsy_reports", "case_quick_reports"):
                 assert get_db().execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
     password = secrets.token_urlsafe(24) + "Aa9!"
-    create_manager(app, "owner@response.example.test", "Response owner", "Response team", password)
+    create_team(app, "owner@response.example.test", "Response owner", "Response team", password)
     client = app.test_client()
     assert client.post("/api/auth/login", json={"email": "owner@response.example.test", "password": password}).status_code == 200
     case = client.post("/api/cases", json={"title": "User uploaded endpoint investigation"}).json

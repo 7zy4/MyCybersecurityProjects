@@ -7,6 +7,19 @@ window.SOCifyInsights = (() => {
   const time = value => value ? timeNode(value) : "—";
   const duration = value => value === null ? "—" : value < 60 ? `${n(Math.round(value))} ${t("ث", "s")}` : value < 3600 ? `${n(Math.round(value/60))} ${t("د", "min")}` : `${n(Math.round(value/360)/10)} ${t("س", "h")}`;
   const userText = value => node("span", {"data-user-content":"true", text:value || "—"});
+  // Previous and Next with the page shown between them inside a named landmark, as the other pagers say where the reader
+  // is; nothing at all when there is a single page. control(page, label) builds one button or link.
+  function pager(data,name,control) {
+    const last=Math.max(1,Math.ceil(data.total/data.page_size));
+    if(data.page<=1&&data.page>=last)return null;
+    const nav=node("nav",{class:"pagination","aria-label":name},node("p",{"data-page-indicator":"",text:`${t("الصفحة","Page")} ${n(data.page)} / ${n(last)}`}));
+    if(data.page>1)nav.append(control(data.page-1,t("السابق","Previous")));
+    if(data.page<last)nav.append(control(data.page+1,t("التالي","Next")));
+    return nav;
+  }
+  // "N devices" with the Arabic noun in its form for the number.
+  const deviceForms={one:["جهاز واحد","1 device"],two:["جهازان","2 devices"],few:["{0} أجهزة","{0} devices"],many:["{0} جهازًا","{0} devices"],other:["{0} جهاز","{0} devices"]};
+  const devices=count=>t(...(deviceForms[new Intl.PluralRules("ar").select(count)]||deviceForms.other)).replace("{0}",n(count));
   function definition(items) {
     return node("dl", {class:"insight-facts"}, items.flatMap(([title,value]) => [node("dt", ...labelled({}, title)), node("dd", {}, value instanceof Node ? value : userText(value))]));
   }
@@ -47,6 +60,8 @@ window.SOCifyInsights = (() => {
     const body=node("div",{class:"panel-body content-inspection"});
     async function load(page=1) {
       const data=await api(`/api/cases/${caseId}/content-inspection?page=${page}`);
+      // The pager redraws the panel in place: focus stays on the pager (or the panel heading) rather than the page top.
+      const settle=holdFocus(body);
       const items=data.items.map(item=>{
         const detail=node("details",{class:"evidence-event"},node("summary",{},metaLine([node("bdi",{dir:"ltr",text:`#${item.event_id}`}),node("bdi",{dir:"auto","data-user-content":"true",text:item.title})],"")));
         detail.append(detailTable(t("نتائج الفحص", "Inspection results"),inspectionRows(item.inspection)));
@@ -54,13 +69,12 @@ window.SOCifyInsights = (() => {
       });
       body.replaceChildren(...items);
       if(!items.length)body.append(node("p",{text:t("لا نتائج", "No findings")}));
-      if(data.total>data.page_size||data.page>1){
-        const nav=node("nav",{class:"pagination","aria-label":t("صفحات فحص المحتوى", "Content inspection pages")});
-        const move=async page=>{try{await load(page);}catch(error){handleError(error);}};
-        if(data.page>1)nav.append(button(t("السابق", "Previous"),()=>move(data.page-1)));
-        if(data.page*data.page_size<data.total)nav.append(button(t("التالي", "Next"),()=>move(data.page+1)));
-        body.append(nav);
-      }
+      // A page turned in place is announced, since the list that changed is not where focus is.
+      const move=async page=>{try{const shown=await load(page);announceResults(`${t("الصفحة","Page")} ${n(shown.page)} / ${n(Math.max(1,Math.ceil(shown.total/shown.page_size)))}`);}catch(error){handleError(error);}};
+      const nav=pager(data,t("صفحات فحص المحتوى", "Content inspection pages"),(page,text)=>button(text,()=>move(page)));
+      if(nav)body.append(nav);
+      settle();
+      return data;
     }
     await load();
     return panel(t("فحص المحتوى والترميزات", "Content and encoding inspection"),body,true);
@@ -391,9 +405,10 @@ window.SOCifyInsights = (() => {
     const root=node("div",{class:"dossier-view"});
     const details=detailTable(t("تفاصيل التنبيه", "Alert details"),[
       [t("معرف التنبيه", "Alert ID"),data.alert.alert_id],
-      [t("اسم القاعدة", "Rule name"),data.alert.rule_name],
+      // A watchlist match reads in the reader's words; its stored reason is a fixed English sentence.
+      [t("اسم القاعدة", "Rule name"),data.alert.watchlist_match?node("span",{text:t("قائمة المراقبة", "Watchlist")}):data.alert.rule_name],
       [t("الخطورة", "Severity"),autopsyBadge(data.alert.severity)],
-      [t("سبب الكشف", "Detection reason"),data.alert.reason],
+      [t("سبب الكشف", "Detection reason"),data.alert.watchlist_match&&window.SOCifyWorkbench?.watchlistMatch?window.SOCifyWorkbench.watchlistMatch(data.alert.watchlist_match):data.alert.reason],
       [t("وقت الكشف", "Detection time"),time(data.alert.detected_at)],
       [t("القضية", "Case"),node("a",{href:`/cases/${item.case_id}`},metaLine([data.case.reference?node("bdi",{dir:"ltr",text:data.case.reference}):null,caseTitle?node("bdi",{dir:"auto","data-user-content":"true",text:caseTitle}):null],""))],
       [t("حالة القضية", "Case status"),label(data.case.status)],
@@ -414,7 +429,7 @@ window.SOCifyInsights = (() => {
     for(const technique of data.techniques)section(metaLine(["MITRE ATT&CK",node("bdi",{dir:"ltr",text:technique.technique_id})],""),[[t("التقنية", "Technique"),technique.technique_id],[t("التقييم", "Assessment"),label(technique.assessment)],[t("الدليل", "Evidence"),technique.reason]],"technique");
     for(const event of data.events){
       const fields=event.normalized_fields;
-      const names={windows_event_id:t("معرف حدث Windows", "Windows event ID"),account_domain:t("نطاق الحساب", "Account domain"),logon_type:t("نوع الدخول", "Logon type"),logon_type_code:t("رمز نوع الدخول", "Logon type code"),authentication_package:t("آلية المصادقة", "Authentication package"),logon_id:t("معرف جلسة الدخول", "Logon session ID"),source_workstation:t("جهاز المصدر", "Source workstation"),logon_status:t("رمز الحالة", "Status code"),logon_substatus:t("رمز الحالة الفرعي", "Substatus code"),outcome:t("النتيجة", "Outcome"),ids_rule:t("معرف قاعدة الرصد", "Sensor rule ID"),ids_priority:t("أولوية الرصد", "Sensor priority"),ids_signature:t("وصف التنبيه", "Alert message"),ids_classification:t("تصنيف التنبيه", "Alert classification"),packet_number:t("رقم الحزمة", "Packet number"),source_timestamp:t("توقيت المصدر", "Source timestamp"),source_port:t("منفذ المصدر", "Source port"),destination_port:t("منفذ الوجهة", "Destination port"),protocol:t("البروتوكول", "Protocol"),process_name:t("العملية", "Process"),parent_process:t("العملية الأم", "Parent process"),command_line:t("سطر الأوامر", "Command line"),file_hash:t("بصمة الملف", "File hash"),runtime_rule:t("قاعدة الرصد", "Sensor rule"),runtime_priority:t("أولوية الرصد", "Sensor priority"),runtime_source:t("مصدر الحدث", "Event source"),sensor_hostname:t("حساس الجمع", "Collector"),process_id:t("معرف العملية", "Process ID"),parent_process_id:t("معرف العملية الأم", "Parent process ID"),process_path:t("مسار العملية", "Process path"),file_path:t("مسار الملف", "File path"),container_id:t("معرف الحاوية", "Container ID"),container_name:t("الحاوية", "Container"),container_image:t("صورة الحاوية", "Container image"),container_image_tag:t("وسم الصورة", "Image tag"),kubernetes_namespace:t("نطاق الحاويات", "Namespace"),kubernetes_pod:t("مجموعة الحاويات", "Pod"),kubernetes_node:t("عقدة التشغيل", "Node")};
+      const names={windows_event_id:t("معرف حدث Windows", "Windows event ID"),account_domain:t("نطاق الحساب", "Account domain"),logon_type:t("نوع الدخول", "Logon type"),logon_type_code:t("رمز نوع الدخول", "Logon type code"),authentication_package:t("آلية المصادقة", "Authentication package"),logon_id:t("معرف جلسة الدخول", "Logon session ID"),source_workstation:t("جهاز المصدر", "Source workstation"),logon_status:t("رمز الحالة", "Status code"),logon_substatus:t("رمز الحالة الفرعي", "Substatus code"),outcome:t("النتيجة", "Outcome"),ids_rule:t("معرف قاعدة الرصد", "Sensor rule ID"),ids_priority:t("أولوية الرصد", "Sensor priority"),ids_signature:t("وصف التنبيه", "Alert message"),ids_classification:t("تصنيف التنبيه", "Alert classification"),packet_number:t("رقم الحزمة", "Packet number"),source_timestamp:t("توقيت المصدر", "Source timestamp"),source_port:t("منفذ المصدر", "Source port"),destination_port:t("منفذ الوجهة", "Destination port"),protocol:t("البروتوكول", "Protocol"),process_name:t("العملية", "Process"),parent_process:t("العملية الأم", "Parent process"),command_line:t("سطر الأوامر", "Command line"),file_hash:t("بصمة الملف", "File hash"),hashes:t("بصمات الملف", "File hashes"),runtime_rule:t("قاعدة الرصد", "Sensor rule"),runtime_priority:t("أولوية الرصد", "Sensor priority"),runtime_source:t("مصدر الحدث", "Event source"),sensor_hostname:t("حساس الجمع", "Collector"),process_id:t("معرف العملية", "Process ID"),parent_process_id:t("معرف العملية الأم", "Parent process ID"),process_path:t("مسار العملية", "Process path"),file_path:t("مسار الملف", "File path"),container_id:t("معرف الحاوية", "Container ID"),container_name:t("الحاوية", "Container"),container_image:t("صورة الحاوية", "Container image"),container_image_tag:t("وسم الصورة", "Image tag"),kubernetes_namespace:t("نطاق الحاويات", "Namespace"),kubernetes_pod:t("مجموعة الحاويات", "Pod"),kubernetes_node:t("عقدة التشغيل", "Node")};
       const facts=[[t("معرف السجل", "Event ID"),event.id],[t("وقت الحدث", "Event time"),fields.event_time_known?time(event.event_time):null],[t("المصدر", "Source"),event.source_ip],[t("الوجهة", "Destination"),event.destination_ip],[t("الجهاز", "Host"),event.hostname],[t("الحساب", "Account"),event.username]];
       for(const [key,value] of Object.entries(fields))if(!["auth_target","event_time_known","event_time","source_ip","destination_ip","hostname","username","telemetry_schema","content_inspection","exposed_secret_count","sensitive_data_count","decoded_threat_count"].includes(key))facts.push([names[key]||label(key),key==="logon_type"?logonType(value):key==="outcome"?(value==="success"?t("ناجح","Success"):value==="failed"?t("فشل","Failed"):label(value)):value]);
       facts.push([t("السجل الأصلي", "Original event"),node("pre",{dir:"ltr",tabindex:0,"data-user-content":"true",text:event.raw_data})]);
@@ -430,30 +445,45 @@ window.SOCifyInsights = (() => {
     root.append(details);
     container.replaceChildren(root);
   }
+  // Case devices: shown on the endpoint page and inside a case's analysis tab. The search runs in place and every link
+  // keeps the page's own address and its other parameters (the case tab, the analysis view), changing only host_*.
   async function hosts(caseId) {
-    const params=new URLSearchParams(location.search);
-    const query=new URLSearchParams({q:params.get("host_q")||"",host:params.get("host")||"",page:params.get("host_page")||"1"});
-    const data=await api(`/api/cases/${caseId}/observed-hosts?${query}`);
-    const root=node("div",{class:"panel-body"});
-    const search=node("input",{type:"search",name:"host_q",maxlength:200,value:query.get("q")});
-    root.append(node("form",{class:"filter-row"},[node("input",{type:"hidden",name:"case_id",value:caseId}),field(t("اسم الجهاز", "Hostname"),search),node("button",{type:"submit",class:"button ghost",text:t("بحث", "Search")})]));
-    const target=(host,page=1)=>`/endpoint-security?${new URLSearchParams({case_id:caseId,host,host_page:page,host_q:query.get("q")})}`;
-    root.append(data.items.length?table([{label:t("الجهاز", "Host"),value:r=>node("a",{href:target(r.hostname),text:r.hostname})},{label:t("السجلات", "Events"),value:"events"},{label:t("أول ظهور", "First observed"),value:r=>time(r.first_seen)},{label:t("آخر ظهور", "Last observed"),value:r=>time(r.last_seen)}],data.items):emptyState(t("لا أجهزة", "No devices"),null));
-    const pages=node("div",{class:"pagination"});
-    if(data.page>1)pages.append(linkedButton(t("السابق", "Previous"),target(data.host,data.page-1)));
-    if(data.page*data.page_size<data.total)pages.append(linkedButton(t("التالي", "Next"),target(data.host,data.page+1)));
-    root.append(pages);
-    if(data.host){
-      root.append(node("h3",{"data-user-content":"true",text:data.host}));
-      for(const event of data.events){
-        const detail=node("details",{class:"evidence-event"},node("summary",{},metaLine([node("bdi",{dir:"ltr",text:`#${event.id}`}),event.event_time_known?timeNode(event.event_time):"—",event.process_name||event.username?node("bdi",{dir:"ltr","data-user-content":"true",text:event.process_name||event.username}):null],"")));
-        detail.append(definition([[t("العملية", "Process"),event.process_name],[t("العملية الأم", "Parent process"),event.parent_process],[t("سطر الأوامر", "Command line"),event.command_line],[t("المصدر", "Source"),event.source_ip],[t("الوجهة", "Destination"),event.destination_ip],[t("الحساب", "Account"),event.username],[t("بصمة الملف", "File hash"),event.file_hash]]));
-        root.append(detail);
+    const body=node("div",{class:"panel-body"});
+    const address=changes=>{
+      const next=new URL(location.href);
+      for(const [key,value] of Object.entries(changes)){if(value===null||value===undefined||value==="")next.searchParams.delete(key);else next.searchParams.set(key,String(value));}
+      return next.pathname+next.search+next.hash;
+    };
+    async function load(){
+      const params=new URLSearchParams(location.search);
+      const query=new URLSearchParams({q:params.get("host_q")||"",host:params.get("host")||"",page:params.get("host_page")||"1"});
+      const data=await api(`/api/cases/${caseId}/observed-hosts?${query}`);
+      const settle=holdFocus(body);
+      const search=node("input",{type:"search",name:"host_q",maxlength:200,value:query.get("q")});
+      const form=node("form",{class:"filter-row","aria-label":t("بحث أجهزة القضية", "Search case devices")},[field(t("اسم الجهاز", "Hostname"),search),node("button",{type:"submit",class:"button ghost",text:t("بحث", "Search")})]);
+      // A search redraws the list in place: how many devices it found is announced.
+      onSubmit(form,async()=>{history.replaceState(history.state,"",address({host_q:search.value.trim(),host:null,host_page:null}));const found=await load();announceResults(`${devices(found.total)}${t("، الصفحة ",", page ")}${n(found.page)}`);});
+      const target=(host,page=1)=>address({host,host_page:page>1?page:null,host_q:query.get("q")});
+      const parts=[form];
+      parts.push(data.items.length?table([{label:t("الجهاز", "Host"),value:r=>node("a",{href:target(r.hostname),dir:"ltr","data-user-content":"true",text:r.hostname})},{label:t("السجلات", "Events"),value:"events"},{label:t("أول ظهور", "First seen"),value:r=>time(r.first_seen)},{label:t("آخر ظهور", "Last seen"),value:r=>time(r.last_seen)}],data.items):emptyState(t("لا أجهزة", "No devices"),null));
+      const pages=pager(data,t("صفحات أجهزة القضية","Case device pages"),(page,text)=>linkedButton(text,target(data.host,page)));
+      if(pages)parts.push(pages);
+      if(data.host){
+        parts.push(node("h3",{"data-user-content":"true",text:data.host}));
+        for(const event of data.events){
+          const detail=node("details",{class:"evidence-event"},node("summary",{},metaLine([node("bdi",{dir:"ltr",text:`#${event.id}`}),event.event_time_known?timeNode(event.event_time):"—",event.process_name||event.username?node("bdi",{dir:"ltr","data-user-content":"true",text:event.process_name||event.username}):null],"")));
+          detail.append(definition([[t("العملية", "Process"),event.process_name],[t("العملية الأم", "Parent process"),event.parent_process],[t("سطر الأوامر", "Command line"),event.command_line],[t("المصدر", "Source"),event.source_ip],[t("الوجهة", "Destination"),event.destination_ip],[t("الحساب", "Account"),event.username],[t("بصمة الملف", "File hash"),event.file_hash]]));
+          parts.push(detail);
+        }
+        if(!data.events.length)parts.push(node("p",{text:t("لا سجلات للجهاز المحدد", "No events for this host")}));
+        if(data.events_truncated)parts.push(linkedButton(t("عرض جميع السجلات", "View all logs"),`/cases/${caseId}?tab=logs`));
       }
-      if(!data.events.length)root.append(node("p",{text:t("لا سجلات للجهاز المحدد", "No events for this host")}));
-      if(data.events_truncated)root.append(linkedButton(t("عرض جميع السجلات", "View all logs"),`/cases/${caseId}?tab=logs`));
+      body.replaceChildren(...parts);
+      settle();
+      return data;
     }
-    return panel(t("أجهزة القضية", "Case devices"),root,true);
+    await load();
+    return panel(t("أجهزة القضية", "Case devices"),body,true);
   }
-  return {performance,dossier,hosts,contentInspection};
+  return {performance,dossier,hosts,contentInspection,chartSVG};
 })();

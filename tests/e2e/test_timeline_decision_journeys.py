@@ -1,6 +1,7 @@
 """Find retained events, share investigation context, and report evidenced decisions."""
 
 import json
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import expect
@@ -46,7 +47,7 @@ def event_row(j, title="Retained gateway event 01"):
 
 
 def bookmark(j, title="Retained gateway event 01", visibility="team"):
-    j.click("button", "ملاحظة", event_row(j, title))
+    j.click("button", "إضافة علامة", event_row(j, title))
     dialog = j.page.get_by_role("dialog")
     dialog.locator("input[name=title]").fill("Gateway evidence review marker")
     dialog.locator("textarea[name=notes]").fill("Preserve the original gateway event for the incoming reviewer")
@@ -55,7 +56,19 @@ def bookmark(j, title="Retained gateway event 01", visibility="team"):
 
 
 def local_input(j, value):
-    return j.page.evaluate("value=>{const d=new Date(value);return new Date(d-d.getTimezoneOffset()*60000).toISOString().slice(0,16)}", value)
+    # Date and time fields are typed in UTC, like every time the interface shows.
+    return j.page.evaluate("value=>new Date(value).toISOString().slice(0,16)", value)
+
+
+def window_in_url(j):
+    """The time window the page wrote into its address after the filters were applied."""
+    query = parse_qs(urlsplit(j.page.url).query)
+    return query.get("timeline_start", [None])[0], query.get("timeline_end", [None])[0]
+
+
+# The scenarios that type a time window run in a browser three hours ahead of UTC (Asia/Riyadh): a field read in the
+# browser's own zone would filter, and write into the address, three hours off what was typed.
+TIME_WINDOW_SCENARIOS = {"timeline-time-window-correction", "timeline-shared-window-recall"}
 
 
 def attack_form(j, query="T1059"):
@@ -93,8 +106,10 @@ def technique(j, form, assessment="verified", event="Retained gateway event 01")
     ],
 )
 def test_investigator_can_reach_the_retained_event_and_publish_the_right_decision(app, language, scenario):
-    with review_session(app, language, scenario) as (j, manager, result):
+    with review_session(app, language, scenario, timezone_id="Asia/Riyadh" if scenario in TIME_WINDOW_SCENARIOS else None) as (j, manager, result):
         manager_case(j, manager)
+        if scenario in TIME_WINDOW_SCENARIOS:
+            assert j.page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone") == "Asia/Riyadh"
         source = manager if scenario == "technique-live-scope-restoration" else j
         upload_events(source, 51 if scenario == "timeline-page-bookmark-refind" else 2)
         result["uploaded_records"] = 51 if scenario == "timeline-page-bookmark-refind" else 2
@@ -111,6 +126,8 @@ def test_investigator_can_reach_the_retained_event_and_publish_the_right_decisio
             j.click("button", "تطبيق الفلاتر", timeline(j))
             expect(event_row(j)).to_have_count(0)
             expect(event_row(j, "Retained gateway event 02")).to_be_visible()
+            # The window in the address is the one typed, in UTC, and the fields show it back as typed.
+            assert window_in_url(j) == ("2026-11-02T09:01:00.000Z", "2026-11-02T09:02:00.000Z"), j.page.url
             j.page.reload()
             j.settle()
             expect(event_row(j, "Retained gateway event 02")).to_be_visible()
@@ -129,10 +146,16 @@ def test_investigator_can_reach_the_retained_event_and_publish_the_right_decisio
             timeline(j).locator("input[name=timeline_start]").fill(local_input(j, "2026-11-02T09:01:00Z"))
             timeline(j).locator("input[name=timeline_end]").fill(local_input(j, "2026-11-02T09:02:00Z"))
             j.click("button", "تطبيق الفلاتر", timeline(j))
+            assert window_in_url(j) == ("2026-11-02T09:01:00.000Z", "2026-11-02T09:02:00.000Z"), j.page.url
             j.click("button", "حفظ منظر البحث", timeline(j))
             dialog = j.page.get_by_role("dialog")
             dialog.locator("input[name=title]").fill("Incoming gateway review window")
             j.click("button", "حفظ", dialog)
+            # The saved view keeps the window as typed, in UTC.
+            views = j.page.evaluate("id => api(`/api/cases/${id}/records?kind=timeline_view&limit=10`)", j.case_id)["items"]
+            stored = [(view["payload"]["start"], view["payload"]["end"]) for view in views]
+            assert len(stored) == 1 and stored[0][0].startswith("2026-11-02T09:01:00") and stored[0][1].startswith("2026-11-02T09:02:00"), stored
+            assert all(value.endswith("Z") or value.endswith("+00:00") for value in stored[0]), stored
             manager.page.goto(j.case_url + "?tab=investigation")
             manager.settle()
             manager.click("button", "Incoming gateway review window", timeline(manager))

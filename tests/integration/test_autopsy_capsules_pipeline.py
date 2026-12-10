@@ -153,3 +153,255 @@ def test_derived_activation_preserves_original_and_history(autopsy_case, client,
     assert activated.status_code == 200
     assert client.get(base + "/logs").json["items"][0]["id"] != client.get(base + f"/logs?job_id={new['id']}").json["items"][0]["id"]
     assert client.get(base + f"/imports/{old['id']}/original").data == content.encode()
+
+
+def test_a_case_holding_an_event_another_case_imported_exports_a_capsule_that_restores(autopsy_case, client, login_as, database):
+    content = json.dumps([{"title": "Borrowed event", "source_ip": "192.0.2.31"}])
+    assert client.post(f"/api/cases/{autopsy_case}/imports", json={"filename": "first.json", "content": content}).status_code == 201
+    event_id = client.get(f"/api/cases/{autopsy_case}/logs").json["items"][0]["id"]
+    borrowing = client.post("/api/cases", json={"title": "Case that borrows the event", "event_ids": [event_id]})
+    assert borrowing.status_code == 201, borrowing.json
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{borrowing.json['id']}/capsule?profile=team")
+    assert exported.status_code == 200, exported.json
+    assert [event["import_job_id"] for event in inspect_capsule(exported.data)[1]["events"]] == [None]
+    restored = upload_capsule(client, exported.data)
+    assert restored.status_code == 201, restored.json
+    assert [item["title"] for item in client.get(f"/api/cases/{restored.json['case_id']}/logs").json["items"]] == ["Borrowed event"]
+
+
+def test_a_restored_alert_evidence_reference_names_the_archive_not_a_local_alert(autopsy_case, client, login_as, database, user_ids):
+    database.execute(
+        "INSERT INTO case_evidence(case_id, evidence_type, reference_id, title, sha256, provenance, added_by, added_at) VALUES (?, 'alert', '1', 'Alert from the source installation', ?, '{}', ?, '2026-11-01T00:00:00Z')",
+        (autopsy_case, "a" * 64, user_ids["analyst"]),
+    )
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{autopsy_case}/capsule?profile=team")
+    restored = upload_capsule(client, exported.data)
+    assert restored.status_code == 201, restored.json
+    row = database.execute(
+        "SELECT reference_id, provenance FROM case_evidence WHERE case_id = ? AND evidence_type = 'alert'", (restored.json["case_id"],)
+    ).fetchone()
+    assert row["reference_id"] == f"capsule:{restored.json['sha256']}:1"
+    provenance = json.loads(row["provenance"])
+    assert (provenance["source_evidence_type"], provenance["source_reference_id"]) == ("alert", "1")
+
+
+def test_a_capsule_names_the_people_in_the_case_not_the_whole_team(autopsy_case, client, login_as, user_ids):
+    login_as("soc_manager")
+    actors = {actor["id"] for actor in inspect_capsule(client.get(f"/api/cases/{autopsy_case}/capsule?profile=team").data)[1]["actors"]}
+    assert user_ids["analyst"] in actors
+    assert user_ids["auditor"] not in actors and user_ids["instructor"] not in actors
+
+
+def test_the_same_capsule_is_restored_once_and_a_retry_gets_the_first_case(autopsy_case, client, login_as):
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{autopsy_case}/capsule?profile=team").data
+    retry = {"Idempotency-Key": "capsule-retry-0001"}
+
+    def post(content, headers=None):
+        return client.post("/api/cases/import-capsule", data={"file": (io.BytesIO(content), "case.zip")}, headers=headers or {})
+
+    first = post(exported, retry)
+    assert first.status_code == 201, first.json
+    again = post(exported, retry)
+    assert again.status_code == 201 and again.json["case_id"] == first.json["case_id"] and again.json["capsule_id"] == first.json["capsule_id"]
+    twice = post(exported)
+    assert twice.status_code == 409 and twice.json["error"]["code"] == "CAPSULE_ALREADY_RESTORED"
+    assert twice.json["error"]["details"]["case_id"] == first.json["case_id"]
+    other = client.get(f"/api/cases/{autopsy_case}/capsule?profile=backup").data
+    conflict = post(other, retry)
+    assert conflict.status_code == 409 and conflict.json["error"]["code"] == "CASE_REQUEST_CONFLICT"
+
+
+def test_archive_pages_and_downloads_read_one_member_without_inspecting_the_whole_archive(autopsy_case, client, login_as, monkeypatch):
+    import socify.autopsy_capsules as capsules
+
+    original = b'[{"title":"Archived original","source_ip":"192.0.2.32"}]'
+    assert client.post(f"/api/cases/{autopsy_case}/imports", json={"filename": "kept.json", "content": original.decode()}).status_code == 201
+    login_as("soc_manager")
+    restored = upload_capsule(client, client.get(f"/api/cases/{autopsy_case}/capsule?profile=team").data).json
+    archived = f"/api/cases/{restored['case_id']}/capsules/{restored['capsule_id']}"
+
+    def refuse(_content):
+        raise AssertionError("the archive was inspected again")
+
+    monkeypatch.setattr(capsules, "inspect_capsule", refuse)
+    assert client.get(archived + "/snapshot?section=events").json["total"] == 1
+    path = next(item["path"] for item in client.get(archived + "/snapshot?section=manifest&limit=100").json["items"] if item["path"].startswith("originals/"))
+    assert client.get(archived + "/file/" + path).data == original
+
+
+def reseal(content, change):
+    """The archive with its case data and members changed by ``change(data, files)``, and its manifest written again to
+    match, as a hand-made capsule would be."""
+    with zipfile.ZipFile(io.BytesIO(content)) as source:
+        files = {name: source.read(name) for name in source.namelist()}
+    manifest = json.loads(files.pop("manifest.json"))
+    data = json.loads(files["data.json"])
+    change(data, files)
+    files["data.json"] = json.dumps(data).encode()
+    manifest["members"] = [{"path": path, "size": len(value), "sha256": hashlib.sha256(value).hexdigest()} for path, value in sorted(files.items())]
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr("manifest.json", json.dumps(manifest).encode())
+        for path, value in files.items():
+            archive.writestr(path, value)
+    return output.getvalue()
+
+
+def backup_with_sample(autopsy_case, client, login_as, content=b"Synthetic specimen; never execute"):
+    uploaded = client.post(f"/api/cases/{autopsy_case}/samples", data={"file": (io.BytesIO(content), "specimen.exe")})
+    assert uploaded.status_code == 201, uploaded.json
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{autopsy_case}/capsule?profile=backup")
+    assert exported.status_code == 200, exported.json
+    return uploaded.json, exported.data
+
+
+def test_a_sample_in_an_imported_capsule_leaves_in_the_encrypted_archive(autopsy_case, client, login_as, database):
+    content = b"Synthetic specimen; never execute"
+    sample, exported = backup_with_sample(autopsy_case, client, login_as, content)
+    restored = upload_capsule(client, exported)
+    assert restored.status_code == 201, restored.json
+    member = f"samples/{sample['id']}.bin"
+    answer = client.get(f"/api/cases/{restored.json['case_id']}/capsules/{restored.json['capsule_id']}/file/{member}")
+    assert answer.status_code == 200
+    assert answer.mimetype == "application/zip"
+    assert answer.headers["X-SOCify-Quarantined"] == "true"
+    # The conventional password of a quarantined sample archive, the one a sample download gives.
+    assert answer.headers["X-SOCify-Archive-Password"] == "infected"  # pragma: allowlist secret
+    assert answer.headers["X-Content-SHA256"] == hashlib.sha256(content).hexdigest()
+    assert "quarantined-" in answer.headers["Content-Disposition"] and ".zip" in answer.headers["Content-Disposition"]
+    assert content not in answer.data
+    with zipfile.ZipFile(io.BytesIO(answer.data)) as archive:
+        (entry,) = archive.infolist()
+        assert entry.flag_bits & 1
+        assert archive.read(entry, pwd=b"infected") == content
+    details = database.execute(
+        "SELECT details FROM autopsy_custody WHERE case_id = ? AND action = 'capsule_member_downloaded' ORDER BY id DESC LIMIT 1", (restored.json["case_id"],)
+    ).fetchone()["details"]
+    assert json.loads(details) == {
+        "archive_id": restored.json["capsule_id"],
+        "member": member,
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "archive": "zip-infected",
+    }
+
+
+def oversized_sample(data, files):
+    sample = data["samples"][0]
+    content = b"x" * (10 * 1024 * 1024 + 1)
+    files[f"samples/{sample['id']}.bin"] = content
+    sample["sha256"] = hashlib.sha256(content).hexdigest()
+    for row in data["tables"]["case_evidence"]:
+        if row["id"] == sample["evidence_id"]:
+            row["sha256"] = sample["sha256"]
+
+
+def other_evidence_type(data, _files):
+    for row in data["tables"]["case_evidence"]:
+        if row["id"] == data["samples"][0]["evidence_id"]:
+            row["evidence_type"] = "note"
+
+
+def other_evidence_digest(data, _files):
+    for row in data["tables"]["case_evidence"]:
+        if row["id"] == data["samples"][0]["evidence_id"]:
+            row["sha256"] = "b" * 64
+
+
+@pytest.mark.parametrize("change", [oversized_sample, other_evidence_type, other_evidence_digest])
+def test_a_restored_sample_is_held_to_what_an_upload_accepts(autopsy_case, client, login_as, database, change):
+    _, exported = backup_with_sample(autopsy_case, client, login_as)
+    before = database.execute("SELECT COUNT(*) FROM incident_cases").fetchone()[0]
+    answer = upload_capsule(client, reseal(exported, change))
+    assert answer.status_code == 422, answer.json
+    assert database.execute("SELECT COUNT(*) FROM incident_cases").fetchone()[0] == before
+
+
+def imported_events(autopsy_case, client, rows):
+    answer = client.post(f"/api/cases/{autopsy_case}/imports", json={"filename": "events.json", "content": json.dumps(rows)})
+    assert answer.status_code == 201, answer.json
+
+
+def test_a_capsule_whose_event_lists_ingestion_would_not_store_is_refused(autopsy_case, client, login_as, database):
+    imported_events(autopsy_case, client, [{"title": "Encoded PowerShell", "source_ip": "192.0.2.40"}])
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{autopsy_case}/capsule?profile=team").data
+
+    def technique_object(data, _files):
+        data["events"][0]["mitre_ids"] = json.dumps([{"id": "T1059"}])
+
+    before = database.execute("SELECT COUNT(*) FROM incident_cases").fetchone()[0]
+    answer = upload_capsule(client, reseal(exported, technique_object))
+    assert answer.status_code == 422, answer.json
+    assert database.execute("SELECT COUNT(*) FROM incident_cases").fetchone()[0] == before
+
+
+def test_event_text_with_control_characters_exports_and_restores_with_the_count(autopsy_case, client, login_as, database):
+    imported_events(autopsy_case, client, [{"title": "Colour \u001b[31mcode", "description": "line one\r\nline two\u0007", "source_ip": "192.0.2.41"}])
+    stored = database.execute(
+        "SELECT e.title, e.description FROM security_events e JOIN case_events c ON c.event_id = e.id WHERE c.case_id = ?", (autopsy_case,)
+    ).fetchone()
+    assert "\u001b" in stored["title"] and "\r\n" in stored["description"]
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{autopsy_case}/capsule?profile=team")
+    assert exported.status_code == 200, exported.json
+    retry = {"Idempotency-Key": "capsule-control-0001"}
+    restored = client.post("/api/cases/import-capsule", data={"file": (io.BytesIO(exported.data), "case.zip")}, headers=retry)
+    assert restored.status_code == 201, restored.json
+    assert restored.json["characters_replaced"] == 2
+    event = client.get(f"/api/cases/{restored.json['case_id']}/logs").json["items"][0]
+    assert event["title"] == "Colour \ufffd[31mcode"
+    details = database.execute("SELECT details FROM autopsy_custody WHERE case_id = ? AND action = 'capsule_imported'", (restored.json["case_id"],)).fetchone()[
+        "details"
+    ]
+    assert json.loads(details)["characters_replaced"] == 2
+    again = client.post("/api/cases/import-capsule", data={"file": (io.BytesIO(exported.data), "case.zip")}, headers=retry)
+    assert again.status_code == 201 and again.json["characters_replaced"] == 2
+
+
+def test_the_export_refuses_a_case_its_own_restore_would_refuse(autopsy_case, client, login_as, database, user_ids):
+    database.execute(
+        "INSERT INTO case_evidence(case_id, evidence_type, reference_id, title, sha256, provenance, added_by, added_at) VALUES (?, 'alert', '1', ?, ?, '{}', ?, '2026-11-01T00:00:00Z')",
+        (autopsy_case, "Bell \u0007 in the title", "a" * 64, user_ids["analyst"]),
+    )
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{autopsy_case}/capsule?profile=team")
+    assert exported.status_code == 422, exported.status_code
+    assert exported.json["error"]["code"] == "CAPSULE_EXPORT_FAILED"
+
+
+def test_a_restore_hashes_the_archive_once_and_reads_each_table_layout_once(autopsy_case, client, login_as, monkeypatch):
+    import socify.autopsy_capsules as capsules
+
+    imported_events(autopsy_case, client, [{"title": f"Event {number}", "source_ip": f"192.0.2.{50 + number}"} for number in range(4)])
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{autopsy_case}/capsule?profile=team").data
+    hashed, layouts = [], []
+    digest, get_db = capsules.digest, capsules.get_db
+
+    def counting_digest(content):
+        if content == exported:
+            hashed.append(len(content))
+        return digest(content)
+
+    class Counting:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, statement, *values):
+            if statement.startswith("PRAGMA table_info"):
+                layouts.append(statement)
+            return self.connection.execute(statement, *values)
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    monkeypatch.setattr(capsules, "digest", counting_digest)
+    monkeypatch.setattr(capsules, "get_db", lambda: Counting(get_db()))
+    restored = upload_capsule(client, exported)
+    assert restored.status_code == 201, restored.json
+    assert len(hashed) == 1
+    assert layouts and len(layouts) == len(set(layouts))

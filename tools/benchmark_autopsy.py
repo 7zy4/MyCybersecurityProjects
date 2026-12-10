@@ -69,6 +69,8 @@ def main():
                 "SECRET_KEY": secrets.token_urlsafe(40),
                 "CREDENTIAL_KEY": secrets.token_urlsafe(40),
                 "WTF_CSRF_ENABLED": False,
+                # The benchmark signs in a seeded manager with a known password; the MFA requirement stays off here.
+                "REQUIRE_MFA_FOR_MANAGERS": False,
                 "MAX_CONTENT_LENGTH": 10 * 1024 * 1024,
                 "MAX_IMPORT_ROWS": 10000,
             }
@@ -131,6 +133,7 @@ def main():
             "log_page": base + "/logs?limit=50",
             "fts_search": base + "/logs?q=capacity&limit=50",
             "timeline": base + "/timeline?limit=50",
+            "timeline_activity": base + "/timeline/activity",
         }
         observations: dict[str, list[float]] = {name: [] for name in paths}
 

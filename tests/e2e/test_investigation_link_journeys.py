@@ -1,11 +1,12 @@
 """Keep investigation decisions linked to the retained work they describe."""
 
 import json
+import re
 
 import pytest
 from playwright.sync_api import expect
 
-from tests.e2e.browser_helpers import assert_accessible, keep_request_interception
+from tests.e2e.browser_helpers import STATE_TIMEOUT, assert_accessible, keep_request_interception
 from tests.e2e.test_assignment_handoff_journeys import role_permission
 from tests.e2e.test_case_continuity_journeys import record_dialog
 from tests.e2e.test_case_task_backlog_journeys import historical_backlog
@@ -32,7 +33,9 @@ def choose(j, dialog, name, text):
     dialog.get_by_role("option").filter(has_text=text).first.click()
 
 
-def capture(j, result):
+def capture(j, result, corrective=False):
+    """Check the page and keep its pictures. ``corrective``: the journey made the corrective action, whose card must be
+    on the page with its owner's name."""
     assert_accessible(j.page)
     for width in (390, 1440):
         j.page.set_viewport_size({"width": width, "height": 1000})
@@ -40,10 +43,11 @@ def capture(j, result):
         j.page.mouse.move(0, 0)
         j.page.evaluate("scrollTo(0,0)")
         j.page.screenshot(path=str(ARTIFACTS / f"{result['scenario']}-{result['language']}-{width}.png"), full_page=True)
-    corrective = j.page.locator(".record-card").filter(has=j.page.get_by_role("heading", name="Review the identity approval procedure", exact=True))
-    if corrective.count():
-        expect(corrective).to_contain_text(j.page.evaluate("state.user.name"))
-        corrective.screenshot(path=str(ARTIFACTS / f"{result['scenario']}-{result['language']}-target.png"))
+    if corrective:
+        card = j.page.locator(".record-card").filter(has=j.page.get_by_role("heading", name="Review the identity approval procedure", exact=True))
+        expect(card).to_be_visible()
+        expect(card).to_contain_text(j.page.evaluate("state.user.name"))
+        card.screenshot(path=str(ARTIFACTS / f"{result['scenario']}-{result['language']}-target.png"))
 
 
 def edit_note(j):
@@ -137,8 +141,11 @@ def test_investigator_can_recover_and_keep_the_intended_reference(app, language,
             held = []
 
             def delay_first(route):
+                # Only the first search for the old text is held, and it is claimed before anything else runs. When the
+                # key press comes more than 200 ms after the typing, the typed text's own delayed search is sent too; a
+                # handler that fetched before claiming let both wait here, and the one never released kept the page busy.
                 if "Validate" in route.request.url and not held:
-                    held.append((route, route.fetch()))
+                    held.append(route)
                 else:
                     route.continue_()
 
@@ -149,11 +156,20 @@ def test_investigator_can_recover_and_keep_the_intended_reference(app, language,
                 control.press("ArrowDown")
             control.fill("Document response decision")
             control.press("ArrowDown")
-            expect(dialog.get_by_role("option").filter(has_text=j.system_task_title("Document response decision"))).to_be_visible()
-            held[0][0].fulfill(response=held[0][1])
-            j.settle()
-            expect(dialog.get_by_role("option").filter(has_text=j.system_task_title("Validate primary evidence"))).to_have_count(0)
-            dialog.get_by_role("option").filter(has_text=j.system_task_title("Document response decision")).click()
+            newer = dialog.get_by_role("option").filter(has_text=j.system_task_title("Document response decision"))
+            expect(newer).to_be_visible(timeout=STATE_TIMEOUT)
+            # The late answer reaches the page and must not replace the newer list. The journey waits on what the person
+            # sees (the newer option and the field's own text), not on network quiet, which a loaded machine can delay.
+            with j.page.expect_response(lambda response: "/tasks?" in response.url and "Validate" in response.url, timeout=STATE_TIMEOUT):
+                held[0].continue_()
+            # The one fixed pause here is deliberate: the answer has arrived, and a wrong redraw would come from its own
+            # handler in the moment after. Reading "no old option" at once could pass before that handler ran.
+            j.page.wait_for_timeout(300)
+            expect(dialog.get_by_role("option").filter(has_text=j.system_task_title("Validate primary evidence"))).to_have_count(0, timeout=STATE_TIMEOUT)
+            expect(newer).to_be_visible(timeout=STATE_TIMEOUT)
+            expect(control).to_have_value("Document response decision")
+            newer.click()
+            expect(control).to_have_value(re.compile("^" + re.escape(j.system_task_title("Document response decision")) + r" \| \d+$"), timeout=STATE_TIMEOUT)
         else:
             if scenario.endswith("network-retry"):
                 keep_request_interception(j.page)
@@ -208,6 +224,8 @@ def root_cause(j, conclusion="Retained identity policy gap", question="Why was t
     row.get_by_label(j.text("السؤال"), exact=True).fill(question)
     row.get_by_label(j.text("الإجابة"), exact=True).fill("The retained evidence requires further review before this cause is confirmed.")
     j.click("button", "حفظ", dialog)
+    # The dialog closes once the cause is stored; the stored record is read after that.
+    expect(dialog).not_to_be_visible(timeout=STATE_TIMEOUT)
     return records(j, "root_cause")[0]
 
 
@@ -276,7 +294,7 @@ def test_corrective_reference_can_recover_from_an_invalid_branch(app, database, 
         else:
             assert saved["root_cause_id"] == second["id"] and saved["why_id"] == second["payload"]["whys"][0]["id"]
         result["outcomes"] = ["invalid branch recovered explicitly without a silent relationship change"]
-        capture(j, result)
+        capture(j, result, corrective=True)
 
 
 @pytest.mark.e2e
@@ -314,6 +332,8 @@ def test_corrective_followup_preserves_the_investigation_relationship(app, datab
             card = j.page.locator(".record-card").filter(has_text="Retained identity policy gap")
             j.click("button", "تعديل", card)
             dialog = j.page.get_by_role("dialog")
+            # The step holds a written answer: its delete asks first.
+            j.page.once("dialog", lambda confirm: confirm.accept())
             j.click("button", "حذف الخطوة", dialog)
             j.click("button", "حفظ", dialog)
             expect(dialog.locator("form > [role=alert]")).to_be_visible()
@@ -327,10 +347,14 @@ def test_corrective_followup_preserves_the_investigation_relationship(app, datab
             j.click("link", "التحقيق")
             j.click("button", "تعديل", j.page.locator(".record-card").filter(has_text="Retained identity policy gap"))
             dialog = j.page.get_by_role("dialog")
+            j.page.once("dialog", lambda confirm: confirm.accept())
             j.click("button", "حذف الخطوة", dialog)
             j.click("button", "حفظ", dialog)
             assert records(j, "root_cause")[0]["payload"]["whys"] == []
             assert "why_id" not in records(j, "corrective")[0]["payload"]
+            # The corrective action outlives the step it answered: the journey ends on its card, on the response tab.
+            expect(dialog).not_to_be_visible()
+            j.click("link", "الاستجابة")
         else:
             dialog = edit_corrective(j)
             if scenario.endswith("reselect-same-cause"):
@@ -356,7 +380,7 @@ def test_corrective_followup_preserves_the_investigation_relationship(app, datab
                 expect(j.page.locator(".record-card").get_by_role("button", name=j.text("تعديل"), exact=True)).to_have_count(0)
                 j.click("link", "الاستجابة")
         result["outcomes"] = [scenario, "retained relationships and case scope verified after the visible follow-up"]
-        capture(j, result)
+        capture(j, result, corrective=True)
 
 
 @pytest.mark.e2e
@@ -387,7 +411,7 @@ def test_corrective_action_selects_the_intended_retained_cause(app, language, sc
         j.page.get_by_role("dialog").screenshot(path=str(ARTIFACTS / f"{scenario}-{language}-branch.png"))
         j.click("button", "إغلاق", j.page.get_by_role("dialog"))
         result["outcomes"] = ["corrective action linked to the chosen retained cause and its own branch"]
-        capture(j, result)
+        capture(j, result, corrective=True)
 
 
 @pytest.mark.e2e

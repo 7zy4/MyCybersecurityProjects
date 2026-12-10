@@ -73,3 +73,23 @@ def test_static_limits_and_invalid_optional_yara():
         # An invalid selected rule must not become a reassuring negative result.
         with pytest.raises(ValueError, match="YARA"):
             inspect_static_bytes("note.txt", b"Inert evidence with no executable content", yara_source=source)
+
+
+def test_a_macro_stream_that_cannot_be_decompressed_still_raises_the_macro_flag():
+    import struct
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("word/document.xml", "<document/>")
+        archive.writestr("word/vbaProject.bin", b"inert synthetic macro project " * 64)
+    data = bytearray(buffer.getvalue())
+    with zipfile.ZipFile(io.BytesIO(bytes(data))) as archive:
+        offset = archive.getinfo("word/vbaProject.bin").header_offset
+    name_length, extra_length = struct.unpack("<HH", data[offset + 26 : offset + 30])
+    start = offset + 30 + name_length + extra_length
+    # An invalid deflate block type: reading the member raises zlib.error, not an OSError.
+    data[start : start + 4] = b"\xff\xff\xff\xff"
+    result = inspect_static_bytes("invoice.docm", bytes(data))
+    assert any(flag["code"] == "vba_macro_detected" for flag in result["flags"])
+    assert result["archive_summary"]["unreadable_macro_streams"] == 1

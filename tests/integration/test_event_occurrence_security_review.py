@@ -113,16 +113,18 @@ def test_guessed_connector_of_inaccessible_case_cannot_label_an_import(autopsy_c
         "linked_jobs": [dict(row) for row in linked],
     }
     record("foreign-source-label", evidence)
-    assert preview.status_code in {403, 404}, evidence
-    assert imported.status_code in {403, 404}, evidence
+    # Another case's source answers as one that does not exist: its name and case stay unknown.
+    assert (preview.status_code, preview.json["error"]["code"]) == (404, "SOURCE_NOT_FOUND"), evidence
+    assert (imported.status_code, imported.json["error"]["code"]) == (404, "SOURCE_NOT_FOUND"), evidence
     assert not linked
 
 
 def test_global_source_list_respects_private_case_boundary(autopsy_case, client, login_as):
+    # A source manager (sources.manage) sets up both connectors: one on the analyst's case, one on a private case.
+    login_as("soc_manager")
     own = client.post(
         f"/api/cases/{autopsy_case}/siem-connectors", json={"name": "MY-AUTHORIZED-SOURCE", "type": "http", "endpoint": "https://my-source.example/events"}
     ).json
-    login_as("soc_manager")
     confidential = client.post("/api/cases", json={"title": "Private source investigation"}).json["id"]
     hidden = client.post(
         f"/api/cases/{confidential}/siem-connectors",
@@ -160,8 +162,8 @@ def test_partial_case_reader_cannot_borrow_hidden_connector_metadata(autopsy_cas
     record(
         "partial-case-source", {"preview_status": preview.status_code, "preview": preview.json, "import_status": imported.status_code, "import": imported.json}
     )
-    assert preview.status_code in {403, 404}
-    assert imported.status_code in {403, 404}
+    assert (preview.status_code, preview.json["error"]["code"]) == (404, "SOURCE_NOT_FOUND")
+    assert (imported.status_code, imported.json["error"]["code"]) == (404, "SOURCE_NOT_FOUND")
     assert "HIDDEN-IN-PARTIAL-CASE" not in preview.text + imported.text
 
 
@@ -203,13 +205,16 @@ def test_array_order_remains_source_evidence(autopsy_case, client):
     assert client.get(f"/api/cases/{autopsy_case}/logs").json["total"] == 2
 
 
-def test_same_source_facts_are_independent_between_workspaces(autopsy_case, client, app, database, user_ids):
+def test_same_source_facts_are_independent_between_workspaces(autopsy_case, client, app, database, login_as, user_ids):
     first, _ = upload(client, autopsy_case, observation())
     first_event = client.get(f"/api/cases/{autopsy_case}/logs").json["items"][0]["id"]
+    # The case's connector is set up by a source manager (sources.manage); the analyst is signed in again afterwards.
+    login_as("soc_manager")
     source = client.post(
         f"/api/cases/{autopsy_case}/siem-connectors",
         json={"name": "Original workspace source", "type": "http", "endpoint": "https://tenant-one.example/events"},
     ).json
+    login_as("analyst")
     other_workspace = database.execute(
         "INSERT INTO workspaces(public_id,name,created_at) VALUES ('occurrence-security-tenant','Independent workspace','2026-11-02T00:00:00Z')"
     ).lastrowid

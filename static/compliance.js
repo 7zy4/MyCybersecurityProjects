@@ -14,6 +14,13 @@ window.SOCifyCompliance = (() => {
     return node("a", { href: url.href, target: "_blank", rel: "noopener noreferrer", dir: "ltr", text: url.hostname });
   };
   const english = () => SOCifyLocale.language === "en";
+  // After a catalogue import: the controls cases kept that the new edition no longer has, then {1} for the cases.
+  const ORPHANED_CONTROL_FORMS = {
+    one: "استُورد الكتالوج. ضابط واحد مستخدم في {1} لم يعد في الكتالوج",
+    two: "استُورد الكتالوج. ضابطان مستخدمان في {1} لم يعودا في الكتالوج",
+    few: "استُورد الكتالوج. {0} ضوابط مستخدمة في {1} لم تعد في الكتالوج",
+    other: "استُورد الكتالوج. {0} ضابط مستخدم في {1} لم يعد في الكتالوج",
+  };
   const pair = (value) => (value ? (english() ? value.en || value.ar : value.ar || value.en) : "");
   const regulators = { nca: "NCA", sama: "SAMA" };
   const steps = { initial: () => t("الإشعار الأولي"), report: () => t("التقرير التفصيلي"), closure: () => t("تقرير الإغلاق") };
@@ -47,7 +54,15 @@ window.SOCifyCompliance = (() => {
   function countdown(due) {
     return node("time", { "data-countdown": due, datetime: due, dir: "auto", text: remaining(due) });
   }
-  window.setInterval(() => document.querySelectorAll("time[data-countdown]").forEach((element) => { element.textContent = remaining(element.dataset.countdown); }), 60000);
+  // The same timer turns a badge red once its deadline passes, so the colour never says "running" beside "late".
+  window.setInterval(() => document.querySelectorAll("time[data-countdown]").forEach((element) => {
+    element.textContent = remaining(element.dataset.countdown);
+    const tag = element.closest(".compliance-badge");
+    if (tag && new Date(element.dataset.countdown).getTime() < Date.now() && !tag.classList.contains(tones.overdue)) {
+      tag.classList.remove(...Object.values(tones));
+      tag.classList.add(tones.overdue);
+    }
+  }), 60000);
 
   // A regulator code is a Latin token inside Arabic text: isolated in its own left-to-right run and drawn as a small
   // tag, so it never pulls a colon or a bracket to the wrong side in either direction.
@@ -91,13 +106,14 @@ window.SOCifyCompliance = (() => {
     const value = kind === "reference" ? node("input", { name: "value", required: true, maxlength: 64, dir: "ltr", autocomplete: "off" })
       : kind === "choice" ? node("select", { name: "value" }, choices.map((choice) => node("option", { value: choice, text: choiceLabels[choice]() })))
       : null;
-    const occurred = node("input", { name: "occurred_at", type: "datetime-local" });
+    const occurredTime = utcDateTime({ name: "occurred_at" });
+    const occurred = occurredTime.input;
     const note = node("input", { name: "note", maxlength: 1000, autocomplete: "off" });
     const submit = node("button", { type: "submit", class: "button primary", text: t("تسجيل") });
     const errors = node("p", { class: "notice", role: "alert", hidden: true });
     const form = node("form", { class: "inline-action compliance-gate-form" }, [
       value ? field(kind === "reference" ? t("الرقم المرجعي") : t("الحالة"), value) : null,
-      field(t("الوقت (اتركه فارغًا للآن)"), occurred), field(t("ملاحظة"), note), submit, errors,
+      field(t("الوقت (اتركه فارغًا لاستخدام الوقت الحالي)"), occurredTime.control), field(t("ملاحظة"), note), submit, errors,
     ].filter(Boolean));
     onSubmit(form, async (event) => {
       event.preventDefault();
@@ -106,9 +122,9 @@ window.SOCifyCompliance = (() => {
       const body = { gate };
       if (value) body.value = value.value.trim();
       if (occurred.value) {
-        const moment = new Date(occurred.value);
-        if (!Number.isFinite(moment.getTime())) { errors.textContent = t("وقت غير صالح"); errors.hidden = false; occurred.focus(); return; }
-        body.occurred_at = moment.toISOString();
+        const moment = utcFromField(occurred.value);
+        if (!moment) { errors.textContent = t("وقت غير صالح"); errors.hidden = false; occurred.focus(); return; }
+        body.occurred_at = moment;
       }
       if (note.value.trim()) body.note = note.value.trim();
       try { done(await api(`/api/cases/${caseId}/compliance/gates`, { method: "POST", body })); }
@@ -118,6 +134,9 @@ window.SOCifyCompliance = (() => {
     return form;
   }
 
+  // The steps a closed case still takes (socify.compliance.CLOSURE_GATES): the server answers can_record_closure for it,
+  // while can_update stays false and every other step stays locked.
+  const CLOSURE_GATES = new Set(["nca_closure_report", "sama_closure_report"]);
   function gateRow(caseId, data, gate, kind, choices, refresh) {
     const current = data.gates[gate];
     // What was recorded, when and by whom: separate isolated items, so the UTC time never trades places with a name.
@@ -129,7 +148,13 @@ window.SOCifyCompliance = (() => {
       ], "compliance-gate-state")
       : node("span", { class: "cell-meta compliance-gate-state", text: t("لم يُسجل بعد") });
     const slot = node("div", { class: "compliance-gate-slot" });
-    const action = data.can_update ? button(current ? t("تحديث التسجيل") : t("تسجيل"), () => slot.replaceChildren(gateForm(caseId, gate, kind, choices, refresh)), "ghost compact") : node("span", { class: "compliance-gate-action" });
+    // Each step has its own button, named with the step; the form it opens takes focus.
+    const recordable = data.can_update || (data.can_record_closure && CLOSURE_GATES.has(gate));
+    const action = recordable ? autopsyRowAction(button(current ? t("تحديث التسجيل") : t("تسجيل"), () => {
+      const form = gateForm(caseId, gate, kind, choices, refresh);
+      slot.replaceChildren(form);
+      form.querySelector("input,select,textarea")?.focus();
+    }, "ghost compact"), gateLabels[gate]()) : node("span", { class: "compliance-gate-action" });
     return node("li", { class: "compliance-gate" }, [node("div", { class: "compliance-gate-head" }, [node("strong", { text: gateLabels[gate]() }), shown, action]), slot]);
   }
 
@@ -155,19 +180,32 @@ window.SOCifyCompliance = (() => {
       parts.push(regulatorForm);
       // Clock start.
       const clockSlot = node("div");
-      const clock = node("div", { class: "compliance-clock" }, [node("span", { text: t("بدء العد") }), node("strong", {}, timeNode(data.clock_started_at))]);
+      // The deadlines run from the effective start; while nobody has recorded one it is the case creation time, said so.
+      // An assumed start is marked beside the time itself, so the time is never read as one somebody recorded.
+      const clock = node("div", { class: "compliance-clock" }, [
+        node("span", { text: t("بدء العد") }),
+        node("strong", {}, timeNode(data.clock_effective_at)),
+        data.clock_basis === "case_created" ? node("span", { class: "badge status-tone tone-attention compliance-clock-basis", text: t("مفترض") }) : null,
+      ].filter(Boolean));
+      const assumed = data.clock_basis === "case_created" ? node("p", { class: "notice warning compliance-clock-assumed", role: "note", text: t("بدء العد مفترض من وقت إنشاء القضية؛ سجّل وقت اكتشاف الحادثة لتُحسب المهل منه.") }) : null;
       if (data.can_update) clock.append(button(t("تعديل"), () => {
-        const when = node("input", { type: "datetime-local", required: true });
+        // In UTC to the second (step 1), like every time shown. Only a start somebody recorded fills the field: the
+        // assumed start (the case creation time) stays out of it, so saving can never turn an assumption into a
+        // recorded detection time, and re-saving a recorded one keeps its seconds.
+        const time = utcDateTime({ name: "clock_started_at", required: true, step: 1 });
+        const when = time.input;
+        if (data.clock_basis !== "case_created") when.value = utcFieldValue(data.clock_effective_at, { seconds: true });
         const reason = node("input", { required: true, minlength: 5, maxlength: 500, autocomplete: "off" });
-        const form = node("form", { class: "inline-action" }, [field(t("وقت اكتشاف الحادثة"), when), field(t("سبب التعديل"), reason), node("button", { type: "submit", class: "button primary", text: t("حفظ") })]);
+        const form = node("form", { class: "inline-action" }, [field(t("وقت اكتشاف الحادثة"), time.control), field(t("سبب التعديل"), reason), node("button", { type: "submit", class: "button primary", text: t("حفظ") })]);
         onSubmit(form, () => {
-          const moment = new Date(when.value);
-          if (!Number.isFinite(moment.getTime())) { when.setCustomValidity(t("وقت غير صالح")); when.reportValidity(); when.setCustomValidity(""); return undefined; }
-          return save({ clock_started_at: moment.toISOString(), reason: reason.value.trim() });
+          const moment = utcFromField(when.value);
+          if (!moment) { when.setCustomValidity(t("وقت غير صالح")); when.reportValidity(); when.setCustomValidity(""); return undefined; }
+          return save({ clock_started_at: moment, reason: reason.value.trim() });
         });
         clockSlot.replaceChildren(form);
+        when.focus();
       }));
-      parts.push(clock, clockSlot);
+      parts.push(...[clock, assumed, clockSlot].filter(Boolean));
       // Deadlines and the steps that meet them.
       if (data.deadlines.length) {
         parts.push(node("h3", { text: t("المهل") }), node("ul", { class: "compliance-deadlines" }, data.deadlines.map((item) => node("li", {}, [
@@ -193,12 +231,15 @@ window.SOCifyCompliance = (() => {
       // Figures the SAMA formal report asks for.
       if (data.regulators.includes("sama")) {
         const figures = data.figures || {};
+        // A reader who cannot update the case (a closed case, a read-only role) gets no save action, so the fields are
+        // disabled as the regulator choices above are: nothing typed into them could be kept.
+        const locked = !data.can_update;
         const inputs = {
-          customers_impacted: node("input", { name: "customers_impacted", inputmode: "numeric", pattern: "[0-9]*", value: figures.customers_impacted ?? "", "data-numeric": "" }),
-          estimated_cost: node("input", { name: "estimated_cost", inputmode: "decimal", value: figures.estimated_cost ?? "", "data-numeric": "" }),
-          corrective_cost: node("input", { name: "corrective_cost", inputmode: "decimal", value: figures.corrective_cost ?? "", "data-numeric": "" }),
-          currency: node("input", { name: "currency", maxlength: 3, dir: "ltr", value: figures.currency || "SAR" }),
-          impact: node("textarea", { name: "impact", maxlength: 2000, rows: 3 }, figures.impact || ""),
+          customers_impacted: node("input", { name: "customers_impacted", inputmode: "numeric", pattern: "[0-9]*", value: figures.customers_impacted ?? "", "data-numeric": "", disabled: locked }),
+          estimated_cost: node("input", { name: "estimated_cost", inputmode: "decimal", value: figures.estimated_cost ?? "", "data-numeric": "", disabled: locked }),
+          corrective_cost: node("input", { name: "corrective_cost", inputmode: "decimal", value: figures.corrective_cost ?? "", "data-numeric": "", disabled: locked }),
+          currency: node("input", { name: "currency", maxlength: 3, dir: "ltr", value: figures.currency || "SAR", disabled: locked }),
+          impact: node("textarea", { name: "impact", maxlength: 2000, rows: 3, disabled: locked }, figures.impact || ""),
         };
         const figureErrors = node("p", { class: "notice error span-2", role: "alert", hidden: true });
         // novalidate: the strict check below marks every bad field at once with a message in the interface's language,
@@ -230,7 +271,12 @@ window.SOCifyCompliance = (() => {
         parts.push(node("h3", { text: t("أرقام الأثر لتقرير البنك المركزي") }), form);
       }
       // Impacted controls.
-      const keep = (list) => list.map((item) => ({ catalog: item.catalog, id: item.id, source: item.source, reason: item.reason || "" }));
+      // A control the case kept whose entry a newer edition of its catalogue dropped (in_catalog false) is never sent back:
+      // the server carries it until it is removed by name (removed_controls).
+      const keep = (list) => list.filter((item) => item.in_catalog !== false).map((item) => ({ catalog: item.catalog, id: item.id, source: item.source, reason: item.reason || "" }));
+      const removal = (item) => (item.in_catalog === false
+        ? { removed_controls: [{ catalog: item.catalog, id: item.id }] }
+        : { controls: keep(data.controls.filter((other) => !(other.catalog === item.catalog && other.id === item.id))), dismissed: [...data.dismissed, { catalog: item.catalog, id: item.id }] });
       const reason = (item) => (reasonLabels[item.reason] ? reasonLabels[item.reason]() : item.reason || (item.source === "manual" ? t("أضيف يدويًا") : ""));
       const grouped = {};
       for (const item of data.controls) (grouped[item.code] ||= []).push(item);
@@ -238,11 +284,12 @@ window.SOCifyCompliance = (() => {
       parts.push(data.controls.length ? node("div", { class: "compliance-controls" }, Object.entries(grouped).map(([code, items]) => node("section", {}, [
         node("h4", {}, node("bdi", { dir: "ltr", text: code })),
         node("ul", {}, items.map((item) => node("li", {}, [
-          node("div", {}, [node("bdi", { class: "mono", dir: "ltr", text: item.id }), " ", node("span", { text: pair(item.name) })]),
+          node("div", {}, [node("bdi", { class: "mono", dir: "ltr", text: item.id }), " ", item.in_catalog === false ? null : node("span", { text: pair(item.name) })].filter(Boolean)),
           item.text ? node("p", { class: "compliance-control-text", text: pair(item.text) }) : null,
           node("div", { class: "action-row" }, [
+            item.in_catalog === false ? node("span", { class: "badge", "data-control-state": "not-in-catalog", text: t("لم يعد في الكتالوج") }) : null,
             reason(item) ? node("span", { class: "badge", dir: /^T\d/.test(item.reason || "") ? "ltr" : "auto", text: reason(item) }) : null,
-            data.can_update ? button(t("إزالة"), () => save({ controls: keep(data.controls.filter((other) => !(other.catalog === item.catalog && other.id === item.id))), dismissed: [...data.dismissed, { catalog: item.catalog, id: item.id }] })) : null,
+            data.can_update ? autopsyRowAction(button(t("إزالة"), () => save(removal(item))), `${code} ${item.id}`) : null,
           ].filter(Boolean)),
         ].filter(Boolean)))),
       ]))) : node("p", { class: "panel-caption", text: t("لا توجد ضوابط مسجلة لهذه القضية.") }));
@@ -251,25 +298,55 @@ window.SOCifyCompliance = (() => {
           node("summary", { text: SOCifyLocale.template`ضوابط مقترحة (${data.suggested.length})` }),
           node("ul", {}, data.suggested.map((item) => node("li", {}, [
             node("bdi", { class: "mono", dir: "ltr", text: `${item.catalog} ${item.id}` }),
-            button(t("إضافة"), () => save({ controls: [...keep(data.controls), { catalog: item.catalog, id: item.id, source: "suggested", reason: item.reason }], dismissed: data.dismissed.filter((other) => !(other.catalog === item.catalog && other.id === item.id)) })),
+            autopsyRowAction(button(t("إضافة"), () => save({ controls: [...keep(data.controls), { catalog: item.catalog, id: item.id, source: "suggested", reason: item.reason }], dismissed: data.dismissed.filter((other) => !(other.catalog === item.catalog && other.id === item.id)) })), `${item.catalog} ${item.id}`),
           ]))),
         ]));
       }
       if (data.can_update) {
         const catalog = node("select", { name: "catalog" }, data.catalogs.map((item) => node("option", { value: item.id, text: `${item.code} | ${pair(item.name)}` })));
         const control = node("select", { name: "control" });
+        const refusal = node("p", { class: "notice", role: "alert", hidden: true });
+        const complete = node("p", { class: "panel-caption", hidden: true, text: t("ضوابط هذا الكتالوج كلها مسجلة لهذه القضية.") });
+        const added = (id) => data.controls.some((item) => item.catalog === catalog.value && item.id === id);
+        // The list offers only the controls the case does not have yet. A list that failed to load says so in the form
+        // and is asked for again when the section is reopened, the catalogue changed or the button pressed.
+        // Only the latest list counts: one asked for an earlier choice of catalogue never replaces it.
+        let asked = 0;
         const load = async () => {
-          const full = await api(`/api/compliance/catalogs/${encodeURIComponent(catalog.value)}`);
-          control.replaceChildren(...full.controls.filter((item) => item.level !== "domain").map((item) => node("option", { value: item.id, text: `${item.id} | ${pair(item.name || item.text).slice(0, 90)}` })));
+          const ask = ++asked;
+          refusal.hidden = true;
+          complete.hidden = true;
+          let full;
+          try { full = await api(`/api/compliance/catalogs/${encodeURIComponent(catalog.value)}`); }
+          catch (error) {
+            if (ask !== asked) return false;
+            control.replaceChildren();
+            refusal.textContent = `${t("تعذر تحميل ضوابط الكتالوج؛ أعد المحاولة.")} ${error.message}`;
+            refusal.hidden = false;
+            return false;
+          }
+          if (ask !== asked) return false;
+          const offered = full.controls.filter((item) => item.level !== "domain" && !added(item.id));
+          control.replaceChildren(...offered.map((item) => node("option", { value: item.id, text: `${item.id} | ${pair(item.name || item.text).slice(0, 90)}` })));
+          complete.hidden = offered.length > 0;
+          return true;
         };
-        catalog.addEventListener("change", () => load().catch(handleError));
-        const add = node("form", { class: "inline-action" }, [field(t("الكتالوج"), catalog), field(t("الضابط"), control), node("button", { type: "submit", class: "button", text: t("إضافة الضابط") })]);
-        onSubmit(add, () => {
-          if (!control.value || data.controls.some((item) => item.catalog === catalog.value && item.id === control.value)) return undefined;
+        catalog.addEventListener("change", () => { load(); });
+        const add = node("form", { class: "inline-action" }, [field(t("الكتالوج"), catalog), field(t("الضابط"), control), node("button", { type: "submit", class: "button", text: t("إضافة الضابط") }), refusal, complete]);
+        onSubmit(add, async () => {
+          // With no list yet (it failed, or every control is on the case) the button asks for it again and leaves the
+          // choice to the person: nothing is added that they did not pick.
+          if (!control.options.length) { if (await load()) control.focus(); return undefined; }
+          if (added(control.value)) {
+            refusal.textContent = t("هذا الضابط مضاف إلى القضية");
+            refusal.hidden = false;
+            control.focus();
+            return undefined;
+          }
           return save({ controls: [...keep(data.controls), { catalog: catalog.value, id: control.value, source: "manual" }] });
         });
         const details = node("details", {}, [node("summary", { text: t("إضافة ضابط من كتالوج") }), add]);
-        details.addEventListener("toggle", () => { if (details.open && !control.options.length) load().catch(handleError); }, { once: true });
+        details.addEventListener("toggle", () => { if (details.open && !control.options.length) load(); });
         parts.push(details);
       }
       const history = Object.entries(data.history || {}).flatMap(([gate, entries]) => entries.map((entry) => ({ gate, ...entry }))).sort((a, b) => a.recorded_at.localeCompare(b.recorded_at));
@@ -283,7 +360,15 @@ window.SOCifyCompliance = (() => {
           entry.note ? node("bdi", { "data-user-content": "true", text: entry.note }) : null,
         ], "")))),
       ]));
+      // A save redraws the panel in place: the sections that were open stay open, and focus goes back to the control
+      // that saved (or the panel heading when it went with its row).
+      const opened = new Set([...body.querySelectorAll("details[open] > summary")].map((summary) => summary.textContent));
+      for (const summary of parts.flatMap((part) => [...(part.matches?.("details") ? [part] : []), ...(part.querySelectorAll?.("details") || [])]).map((details) => details.querySelector(":scope > summary"))) {
+        if (summary && opened.has(summary.textContent)) summary.parentElement.open = true;
+      }
+      const settle = holdFocus(body);
       body.replaceChildren(...parts);
+      settle();
     };
     try { render(await api(`/api/cases/${caseId}/compliance`)); } catch (error) { body.replaceChildren(node("p", { class: "notice", role: "alert", text: error.message })); }
     const section = panel(t("الامتثال التنظيمي"), body, true);
@@ -305,14 +390,27 @@ window.SOCifyCompliance = (() => {
     if (!data.items.length) return null;
     const name = (item) => (english() ? item.title_en || item.title : item.title);
     // Each row: the case (its reference isolated left-to-right, then its title) and the nearest deadline's badge.
-    const list = node("ul", { class: "compliance-list" }, data.items.slice(0, 10).map((item) => node("li", {}, [
+    const row = (item) => node("li", {}, [
       node("a", { class: "compliance-case", href: `/cases/${item.case_id}?tab=compliance` }, [
         node("bdi", { class: "case-reference", dir: "ltr", text: item.reference }),
         node("span", { "data-user-content": "true", dir: "auto", text: name(item) }),
       ]),
       badge(item),
-    ])));
-    return panel(SOCifyLocale.template`مهل الجهات التنظيمية (${data.items.length})`, node("div", { class: "panel-body" }, list), true);
+    ]);
+    // The nearest ten first; the rest are one press away, and the count in the title is never more than can be reached.
+    const list = node("ul", { class: "compliance-list" }, data.items.slice(0, 10).map(row));
+    const body = node("div", { class: "panel-body" }, list);
+    const rest = data.items.length - 10;
+    if (rest > 0) {
+      const more = button(countText(rest, { one: "عرض مهلة أخرى", two: "عرض مهلتين أخريين", few: "عرض {0} مهل أخرى", other: "عرض {0} مهلة أخرى" }), () => {
+        list.append(...data.items.slice(10).map(row));
+        more.parentElement.remove();
+        list.children[10]?.querySelector("a")?.focus();
+      });
+      body.append(node("div", { class: "action-row" }, more));
+    }
+    if (data.truncated) body.append(node("p", { class: "field-hint", role: "note", text: t("تُعرض أقرب المهل فقط؛ افتح القضايا من قائمتها لرؤية بقية مهلها.") }));
+    return panel(SOCifyLocale.template`مهل الجهات التنظيمية (${data.items.length})`, body, true);
   }
 
   // The nearest regulatory deadline of each listed case: on a case card it goes into the card's own deadline slot
@@ -391,13 +489,23 @@ window.SOCifyCompliance = (() => {
           if (!file.files.length) return;
           const upload = new FormData();
           upload.append("file", file.files[0]);
-          try { await api("/api/compliance/catalogs", { method: "POST", body: upload }); render(await api("/api/compliance/settings")); showMessage(t("استُورد الكتالوج"), "success"); }
+          try {
+            const imported = await api("/api/compliance/catalogs", { method: "POST", body: upload });
+            render(await api("/api/compliance/settings"));
+            // A new edition that dropped controls cases still keep says how many and in how many cases: those cases show
+            // them marked as no longer in the catalogue.
+            const dropped = Number(imported?.controls_removed) || 0;
+            const cases = Number(imported?.cases_affected) || 0;
+            showMessage(dropped > 0 && cases > 0 ? countText(dropped, ORPHANED_CONTROL_FORMS).replace("{1}", countText(cases, CASE_FORMS)) : t("استُورد الكتالوج"), "success");
+          }
           catch (error) { handleError(error); }
           finally { file.value = ""; }
         });
         parts.push(node("p", { class: "field-hint", text: t("لإطار آخر يلزم فريقك (مثل ضوابط الأنظمة الحساسة)، استورد ملف كتالوج بصيغة SOCify تكتبه من النص الرسمي.") }), node("div", { class: "action-row" }, [button(t("استيراد كتالوج"), () => file.click()), file]));
       }
+      const settle = holdFocus(body);
       body.replaceChildren(...parts);
+      settle();
     };
     render(data);
     return panel(t("الامتثال التنظيمي"), body, true);

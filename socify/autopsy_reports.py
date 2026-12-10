@@ -1,38 +1,43 @@
 import hashlib
 import json
-from datetime import datetime
 from typing import Any
 
 from cryptography.fernet import InvalidToken
-from flask import Blueprint, Response, g, jsonify, request
+from flask import Blueprint, Response, current_app, g, jsonify, request
 
+from .api_contract import answers, integer, request_body, text
 from .api_tokens import accepts_token
 from .autopsy_api import case_summary, manager, record_view
 from .autopsy_domain import canonical, custody, text_value
-from .autopsy_pipeline import case_full_access
-from .autopsy_report_render import FORMATS
+from .autopsy_pipeline import CASE_ALERT_SQL, case_full_access
+from .autopsy_report_render import FORMATS, MEMBER_FIELDS
+from .case_policy import case_policy
 from .case_states import NO_NEW_WORK
-from .cases import _case_row, _history
+from .cases import _case_row, _history, set_case_owner
+from .chronology_time import sql_utc_key
 from .db import get_db, inserted_id, transaction
 from .file_names import attachment_disposition
+from .regulatory_reports import LANGUAGES, TEMPLATES
 from .security import actor_id, cipher, current_user, error_response, has_permission, require_permission
 from .timeutils import iso_now
 from .validation import ValidationError, public_error_message
 
 autopsy_reports_api = Blueprint("autopsy_reports", __name__)
-# A new case may go straight to the manager: an analyst escalates it with the quick report before any triage.
+# A new case may go straight to the manager: an analyst escalates it with the quick report before any triage. A false
+# positive is a verdict that can be reached at any point before containment, with the reason every transition carries.
 STATES = {
-    "new": {"open", "triaged", "investigating", "escalated", "cancelled"},
-    "open": {"triaged", "investigating", "escalated", "cancelled"},
-    "triaged": {"investigating", "escalated", "awaiting_review"},
-    "investigating": {"contained", "escalated", "awaiting_review"},
-    "escalated": {"investigating", "awaiting_review"},
+    "new": {"open", "triaged", "investigating", "escalated", "false_positive", "cancelled"},
+    "open": {"triaged", "investigating", "escalated", "false_positive", "cancelled"},
+    "triaged": {"investigating", "escalated", "false_positive", "awaiting_review"},
+    "investigating": {"contained", "escalated", "false_positive", "awaiting_review"},
+    "escalated": {"investigating", "false_positive", "awaiting_review"},
     "contained": {"remediated", "recovered", "awaiting_review"},
     "remediated": {"recovered", "awaiting_review"},
     "recovered": {"awaiting_review"},
     "false_positive": {"awaiting_review", "reopened"},
     "awaiting_review": {"investigating", "closed"},
     "closed": {"reopened"},
+    # A legacy state: no path creates a case in it now, and no transition leads to it. Cases stored in it still move on.
     "resolved": {"investigating", "awaiting_review"},
     "reopened": {"investigating", "contained", "awaiting_review"},
     "cancelled": {"reopened"},
@@ -44,38 +49,6 @@ def bounded_rows(sql, args, maximum):
     if len(rows) > maximum:
         raise ValidationError("حجم التقرير تجاوز الحد؛ قلل العناصر المكررة أو استخدم تصدير السجلات المنفصل")
     return [dict(row) for row in rows]
-
-
-def duration(start, end):
-    try:
-        seconds = (datetime.fromisoformat(end.replace("Z", "+00:00")) - datetime.fromisoformat(start.replace("Z", "+00:00"))).total_seconds()
-        return seconds if seconds >= 0 else None
-    except (TypeError, ValueError, AttributeError):
-        return None
-
-
-def case_metrics(records):
-    responses = records.get("response", [])
-    times = {}
-    for phase in ("detection", "acknowledgement", "containment", "recovery"):
-        candidates = [
-            row["payload"].get("performed_at")
-            for row in responses
-            if row["payload"].get("phase") == phase and row["payload"].get("status") == "succeeded" and row["payload"].get("evidence_id")
-        ]
-        times[phase] = min((value for value in candidates if value), default=None)
-    footholds = [row["payload"].get("first_observed_at") for row in records.get("foothold", []) if row["payload"].get("evidence_id")]
-    first = min((value for value in footholds if value), default=None)
-    return {
-        "basis": "أوقات موثقة بدليل؛ أقدم نشاط مثبت لا يثبت بداية الهجوم الفعلية. ليست متوسطات MTTD/MTTR عبر قضايا متعددة.",
-        "first_evidenced_activity": first,
-        **times,
-        "detection_delay_seconds": duration(first, times["detection"]),
-        "acknowledgement_delay_seconds": duration(times["detection"], times["acknowledgement"]),
-        "containment_delay_seconds": duration(times["detection"], times["containment"]),
-        "recovery_delay_seconds": duration(times["detection"], times["recovery"]),
-        "missing_or_inconsistent_times": "القيمة غير المسجلة تعني عدم إمكان الحساب، ولا تعني صفرًا",
-    }
 
 
 def build_snapshot(case, revision: int, profile: str, template: str = "investigation", language: str = "ar"):
@@ -126,8 +99,10 @@ def _build_snapshot(case, revision: int, profile: str, template: str, language: 
         }
     counts = {
         name: get_db().execute(f"SELECT COUNT(*) FROM {table} WHERE case_id = ?", (case_id,)).fetchone()[0]
-        for name, table in (("normalized_logs", "case_events"), ("evidence", "case_evidence"), ("alerts", "case_alerts"))
+        for name, table in (("normalized_logs", "case_events"), ("evidence", "case_evidence"))
     }
+    # The same alerts the snapshot lists and the case's alert tab shows.
+    counts["alerts"] = get_db().execute(f"SELECT COUNT(*) FROM alerts a WHERE {CASE_ALERT_SQL}", (case_id, case_id)).fetchone()[0]
     counts["historical_normalized_logs"] = counts["normalized_logs"]
     counts["normalized_logs"] = get_db().execute("SELECT COUNT(*) FROM case_events WHERE case_id=? AND active_event=1", (case_id,)).fetchone()[0]
     payload["summary"] = {
@@ -199,9 +174,49 @@ def _build_snapshot(case, revision: int, profile: str, template: str, language: 
         valid = valid and entry["previous_hash"] == previous and hashlib.sha256(canonical(material).encode()).hexdigest() == entry["entry_hash"]
         previous, count = entry["entry_hash"], count + 1
     payload["custody"] = {"entries": count, "head_sha256": previous, "integrity_valid": valid}
+    _name_members(payload, int(case["workspace_id"]))
     if len(canonical(payload).encode()) > 4 * 1024 * 1024:
         raise ValidationError("حجم التقرير يتجاوز 4 MiB؛ استخدم حزمة القضية للأرشيف الكامل")
     return payload
+
+
+def _name_members(payload, workspace):
+    """Record each member's name beside every field that holds their account (<field>_name), in the snapshot's language
+    and under the same rule as the members list, so the copy names people as they were named when it was prepared. An
+    account the team no longer holds is left unnamed (None); the reader's formats then print «عضو رقم N»."""
+    found: list[dict[str, Any]] = []
+
+    def collect(value):
+        if isinstance(value, dict):
+            if any(key in MEMBER_FIELDS and type(item) is int for key, item in value.items()):
+                found.append(value)
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    collect(payload)
+    accounts = sorted({item for record in found for key, item in record.items() if key in MEMBER_FIELDS and type(item) is int})
+    if not accounts:
+        return
+    names = dict(
+        get_db()
+        .execute(
+            "SELECT id, CASE WHEN trim(COALESCE(name,'') || COALESCE(name_ar,'') || COALESCE(name_en,'')) != '' "
+            "THEN socify_user_name(name,name_ar,name_en) END FROM users WHERE workspace_id = ? AND id IN (SELECT value FROM json_each(?))",
+            (workspace, json.dumps(accounts)),
+        )
+        .fetchall()
+    )
+    for record in found:
+        named: dict[str, Any] = {}
+        for key, item in record.items():
+            named[key] = item
+            if key in MEMBER_FIELDS and type(item) is int and f"{key}_name" not in record:
+                named[f"{key}_name"] = names.get(item)
+        record.clear()
+        record.update(named)
 
 
 def _snapshot_case_material(case, case_id, payload):
@@ -220,8 +235,8 @@ def _snapshot_case_material(case, case_id, payload):
         1000,
     )
     payload["alerts"] = bounded_rows(
-        "SELECT a.id, r.name AS title, a.severity, a.status, a.reason, a.evidence, a.detected_at, review.payload AS review FROM alerts a JOIN rules r ON r.id = a.rule_id JOIN case_alerts c ON c.alert_id = a.id LEFT JOIN autopsy_alert_reviews review ON review.alert_id=a.id WHERE c.case_id = ? ORDER BY a.id",
-        (case_id,),
+        f"SELECT a.id, r.name AS title, a.severity, a.status, a.reason, a.evidence AS matching_events, a.detected_at, review.payload AS review FROM alerts a JOIN rules r ON r.id = a.rule_id LEFT JOIN autopsy_alert_reviews review ON review.alert_id=a.id AND review.case_id=? WHERE {CASE_ALERT_SQL} ORDER BY a.id",
+        (case_id, case_id, case_id),
         2000,
     )
     from .quick_reports import _report_view
@@ -229,6 +244,12 @@ def _snapshot_case_material(case, case_id, payload):
     payload["investigation_assessment"] = _report_view(get_db().execute("SELECT * FROM case_quick_reports WHERE case_id=?", (case_id,)).fetchone())
     for alert in payload["alerts"]:
         alert["review"] = json.loads(alert["review"]) if alert["review"] else None
+        # The logs the alert matched, read from its stored evidence ({"event_ids": [...]}, and the watchlist entry
+        # behind a watchlist match), so the reader sees them as a labelled list rather than the stored JSON text.
+        evidence = _json_object(alert.pop("matching_events"))
+        alert["matching_events"] = [item for item in evidence.get("event_ids", []) if type(item) is int]
+        if type(evidence.get("watchlist_id")) is int:
+            alert["watchlist_entry"] = evidence["watchlist_id"]
     payload["observables"] = bounded_rows(
         "SELECT o.type,o.value,o.enrichment,(SELECT COUNT(*) FROM autopsy_observable_links l JOIN security_events e ON e.id=l.event_id WHERE l.observable_id=o.id AND e.autopsy_active=1) AS active_occurrences FROM autopsy_observables o WHERE o.case_id=? ORDER BY o.id",
         (case_id,),
@@ -245,7 +266,8 @@ def _snapshot_case_material(case, case_id, payload):
         1000,
     )
     payload["evidenced_timeline"] = bounded_rows(
-        "SELECT e.id, e.title, e.event_time, e.source, e.event_type, e.severity, e.raw_hash, e.provenance, e.normalized_fields FROM case_evidence ce JOIN security_events e ON e.id=CAST(ce.reference_id AS INTEGER) AND ce.reference_id=CAST(e.id AS TEXT) WHERE ce.case_id=? AND ce.evidence_type='event' ORDER BY e.event_time,e.id",
+        "SELECT e.id, e.title, e.event_time, e.source, e.event_type, e.severity, e.raw_hash, e.provenance, e.normalized_fields FROM case_evidence ce JOIN security_events e ON e.id=CAST(ce.reference_id AS INTEGER) AND ce.reference_id=CAST(e.id AS TEXT) WHERE ce.case_id=? AND ce.evidence_type='event' "
+        f"ORDER BY {sql_utc_key('e.event_time')},e.id",
         (case_id,),
         2000,
     )
@@ -266,6 +288,14 @@ def _snapshot_case_material(case, case_id, payload):
     payload["chronology"] = report_chronology(payload)
 
 
+def _json_object(text) -> dict[str, Any]:
+    try:
+        value = json.loads(text) if text else {}
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def report_queue_full(workspace):
     return (
         get_db()
@@ -278,15 +308,36 @@ def report_queue_full(workspace):
     )
 
 
+def person_report_queue_full(user_id: int) -> bool:
+    """Whether this person already has SOCIFY_REPORT_JOBS_PER_PERSON reports being prepared. Anyone who reads a case may
+    ask for its report, so without a limit of their own one account (a read-only role included) could fill the team's
+    whole queue; read inside the write transaction that adds the job."""
+    in_flight = (
+        get_db()
+        .execute("SELECT COUNT(*) FROM autopsy_jobs WHERE kind = 'report' AND created_by = ? AND state IN ('queued', 'processing')", (user_id,))
+        .fetchone()[0]
+    )
+    return int(in_flight) >= int(current_app.config["REPORT_JOBS_PER_PERSON"])
+
+
 @autopsy_reports_api.post("/api/cases/<int:case_id>/reports")
+@answers(202, 403, 404, 409, 422, 429)
 @require_permission("cases.read")
+@request_body(
+    {
+        "version": integer(1, description="The case version the request was made on"),
+        "profile": text(
+            choices=("full", "metadata_only_v1"), description="full when left out; the full report needs evidence.download and every batch of the case"
+        ),
+        "template": text(choices=TEMPLATES, description="investigation when left out; the regulatory templates need the full profile"),
+        "language": text(choices=LANGUAGES, description="ar when left out"),
+    },
+    required=("version",),
+)
 def create_report(case_id: int):
     data = request.get_json(silent=True)
-    from .regulatory_reports import LANGUAGES, TEMPLATES
-
     if (
         not isinstance(data, dict)
-        or set(data) - {"version", "profile", "template", "language"}
         or type(data.get("version")) is not int
         or not isinstance(data.get("profile", "full"), str)
         or data.get("profile", "full") not in {"full", "metadata_only_v1"}
@@ -310,6 +361,10 @@ def create_report(case_id: int):
             return error_response("BATCH_SCOPE_REQUIRED", "التقرير الكامل يحتاج الوصول إلى كل دفعات القضية", 403)
         if report_queue_full(case["workspace_id"]):
             return error_response("JOB_QUEUE_FULL", "طابور المعالجة ممتلئ؛ أعد المحاولة بعد انتهاء الأعمال الحالية", 429)
+        # Before the snapshot too, not only where the job is added: building it reads the whole case, and a person at
+        # their limit would otherwise have it built on every request only to be refused afterwards.
+        if person_report_queue_full(actor_id()):
+            return error_response("REPORT_JOBS_PER_PERSON", "لديك تقارير قيد الإعداد بالحد المسموح؛ انتظر انتهاء أحدها ثم أعد المحاولة", 429)
         revision = get_db().execute("SELECT COALESCE(MAX(revision), 0) + 1 FROM autopsy_reports WHERE case_id = ?", (case_id,)).fetchone()[0]
         try:
             payload = build_snapshot(case, revision, profile, template, language)
@@ -331,6 +386,8 @@ def create_report(case_id: int):
             return error_response("CASE_VERSION_CONFLICT", "تغيرت القضية أو إصدارات التقرير؛ حدّث قبل إعداد نسخة جديدة", 409)
         if report_queue_full(case["workspace_id"]):
             return error_response("JOB_QUEUE_FULL", "طابور المعالجة ممتلئ؛ أعد المحاولة بعد انتهاء الأعمال الحالية", 429)
+        if person_report_queue_full(actor_id()):
+            return error_response("REPORT_JOBS_PER_PERSON", "لديك تقارير قيد الإعداد بالحد المسموح؛ انتظر انتهاء أحدها ثم أعد المحاولة", 429)
         report_id = inserted_id(
             get_db().execute(
                 "INSERT INTO autopsy_reports(case_id, revision, payload, sha256, source_version, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -352,6 +409,7 @@ def create_report(case_id: int):
 
 
 @autopsy_reports_api.get("/api/cases/<int:case_id>/reports/<int:report_id>")
+@answers(200, 404)
 @accepts_token("reports:read")
 @require_permission("cases.read")
 def get_report(case_id: int, report_id: int):
@@ -379,6 +437,7 @@ def get_report(case_id: int, report_id: int):
 
 
 @autopsy_reports_api.get("/api/cases/<int:case_id>/reports/<int:report_id>/files/<report_format>")
+@answers(200, 403, 404, 409)
 @accepts_token("reports:read")
 @require_permission("cases.read")
 def download_report(case_id: int, report_id: int, report_format: str):
@@ -413,11 +472,19 @@ def download_report(case_id: int, report_id: int, report_format: str):
 
 
 @autopsy_reports_api.post("/api/cases/<int:case_id>/reports/<int:report_id>/approve")
+@answers(200, 403, 404, 409, 422)
 @require_permission("reports.approve")
+@request_body(
+    {
+        "version": integer(1, description="The case version the request was made on"),
+        "override_reason": text(1000, description="Why a manager approves a report they prepared themselves (10 characters at least)"),
+    },
+    required=("version",),
+)
 def approve_report(case_id: int, report_id: int):
     data = request.get_json(silent=True)
     try:
-        if not isinstance(data, dict) or set(data) - {"version", "override_reason"} or type(data.get("version")) is not int:
+        if not isinstance(data, dict) or type(data.get("version")) is not int:
             raise ValidationError("حدد إصدار القضية وسبب الاستثناء إن لزم")
         override = text_value(data.get("override_reason", ""), 1000)
     except ValueError as exc:
@@ -509,17 +576,96 @@ def closure_readiness(case):
 
 
 def record_case_transition(case_id, case, target, reason):
-    """Persist a validated transition inside the caller's write transaction."""
+    """Persist a validated transition inside the caller's write transaction. A case that starts taking work again (any
+    move out of closed, cancelled or false positive into a working state, a reopen or a false positive sent to review)
+    does not count the time it took none as response time, and comes back without an owner who has left it."""
     now = iso_now()
+    resuming = case["status"] in NO_NEW_WORK and target not in NO_NEW_WORK
+    stopped_at = _work_stopped(case) if resuming else None
     get_db().execute(
         "UPDATE incident_cases SET status = ?, closed_at = ?, updated_at = ?, version = version + 1 WHERE id = ?",
         (target, now if target == "closed" else None, now, case_id),
     )
     _history(get_db(), case_id, "status_changed", case["status"], target, reason)
     custody(case_id, "case_transition", {"from": case["status"], "to": target, "reason": reason, "source_version": case["version"]})
+    if stopped_at is not None:
+        _exclude_stopped_interval(case_id, stopped_at, now)
+    if resuming:
+        _release_departed_owner(case_id, case["assignee"], now)
     from .notifications import case_transition
 
     case_transition(case, target, actor_id())
+
+
+# The reason stored on the pause and resume a reopen writes, shown with the case's other SLA actions.
+STOPPED_INTERVAL_REASON = "المدة التي قضتها القضية منتهية لا تُحتسب من مهلة الاستجابة"
+# The reason of the history entry written when a case starts taking work again and its owner has left it.
+DEPARTED_OWNER_REASON = "أُعيد فتح القضية ومسؤولها السابق لم يعد عضوًا فيها؛ القضية بانتظار من يستلمها"
+
+
+def _release_departed_owner(case_id, assignee, now):
+    """A closed case keeps the name of the person who handled it, even after they are taken off it or their account is
+    deactivated (the record of finished work, and their figures). When it starts taking work again and that person is no
+    longer on it (a case with access by membership whose member they no longer are, or an account no longer active), it
+    comes back unassigned, in the claim queue, instead of owned by someone who cannot reach it."""
+    if assignee is None or not get_db().execute("SELECT 1 FROM autopsy_case_context WHERE case_id = ?", (case_id,)).fetchone():
+        return
+    user = get_db().execute("SELECT role, is_active FROM users WHERE id = ?", (assignee,)).fetchone()
+    # A manager or team administrator reaches every case by role, not by membership (they are never removed from one).
+    on_case = user is not None and (
+        user["role"] in {"admin", "soc_manager"}
+        or get_db().execute("SELECT 1 FROM autopsy_case_members WHERE case_id = ? AND user_id = ?", (case_id, assignee)).fetchone() is not None
+    )
+    if user is not None and user["is_active"] and on_case:
+        return
+    get_db().execute("UPDATE incident_cases SET assignee = NULL WHERE id = ?", (case_id,))
+    set_case_owner(get_db(), case_id, None, actor_id(), now)
+    _history(get_db(), case_id, "case_updated", {"assignee": assignee}, {"assignee": None}, DEPARTED_OWNER_REASON)
+
+
+def _work_stopped(case):
+    """When a case about to be reopened stopped taking work, as stored: its closing time, or for a cancelled case or one
+    given the false-positive verdict (which keep none) its move into that state; None when neither is recorded."""
+    if case["closed_at"]:
+        return case["closed_at"]
+    row = (
+        get_db()
+        .execute(
+            "SELECT created_at FROM case_history WHERE case_id = ? AND action = 'status_changed' AND new_value = ? ORDER BY id DESC LIMIT 1",
+            (case["id"], json.dumps(case["status"])),
+        )
+        .fetchone()
+    )
+    return row["created_at"] if row else None
+
+
+def _exclude_stopped_interval(case_id, stopped_at, now):
+    """On reopen, the time the case spent closed (or cancelled, or set aside as a false positive) is not response time:
+    on an SLA policy it is recorded as a pause from the stop to now and the due date follows the policy again; on the
+    fixed budget the due date moves later by the same interval, and the interval is added to the time the case keeps
+    excluded, so a later change of priority and the deadline sweep count the budget without it."""
+    from datetime import timedelta
+
+    from .autopsy_api import insert_record
+    from .autopsy_workflow import sla_status
+    from .team_sla import sync_due_date
+    from .timeutils import iso_stamp, parse_timestamp
+
+    if get_db().execute("SELECT 1 FROM autopsy_records WHERE case_id = ? AND kind = 'workflow_sla' LIMIT 1", (case_id,)).fetchone():
+        # A pause a person left open when the case was closed already covers the closed time, and its reason may still
+        # hold: it stays in force until a person resumes it, so nothing is written for it.
+        if sla_status(_case_row(case_id))["status"] != "paused":
+            for action, moment in (("pause", stopped_at), ("resume", now)):
+                insert_record(case_id, "workflow_sla_action", {"action": action, "reason": STOPPED_INTERVAL_REASON, "at": moment, "actor_id": actor_id()})
+        sync_due_date(_case_row(case_id))
+        return
+    due = get_db().execute("SELECT sla_due_at FROM incident_cases WHERE id = ?", (case_id,)).fetchone()["sla_due_at"]
+    if due:
+        interval = max(timedelta(0), parse_timestamp(now) - parse_timestamp(stopped_at))
+        get_db().execute(
+            "UPDATE incident_cases SET sla_due_at = ?, sla_excluded_seconds = sla_excluded_seconds + ? WHERE id = ?",
+            (iso_stamp(parse_timestamp(due) + interval), int(interval.total_seconds()), case_id),
+        )
 
 
 def transition_operational(case_id, row, target, reason, data):
@@ -529,6 +675,16 @@ def transition_operational(case_id, row, target, reason, data):
         reason = text_value(reason, 2000, True)
     except ValueError as exc:
         return error_response("INVALID_TRANSITION", public_error_message(exc, "انتقال الحالة غير مسموح"), 422)
+    from .autopsy_workspace import case_approved, selection_refusal
+
+    # The transition routes are open before approval for one move only: a pending or rejected case may be cancelled, so
+    # a request nobody will approve can be ended. Every other move waits for approval, and an approved case keeps the
+    # investigation-selection rule the request guard applies to its other work.
+    if not case_approved(case_id):
+        if target != "cancelled":
+            return error_response("CASE_APPROVAL_REQUIRED", "بانتظار اعتماد المدير؛ لا يُتاح قبله إلا إلغاء القضية", 409)
+    elif (refused := selection_refusal(case_id)) is not None:
+        return refused
     if target not in STATES.get(row["status"], set()):
         return error_response("ILLEGAL_CASE_TRANSITION", "الانتقال غير متاح من الحالة الحالية", 409)
     if target == "closed" and not has_permission(current_user(), "cases.close"):
@@ -541,12 +697,25 @@ def transition_operational(case_id, row, target, reason, data):
             gaps = closure_gaps(case_id, fresh["version"])
             if gaps:
                 return error_response("CASE_CLOSURE_INCOMPLETE", "أكمل متطلبات الإغلاق", 409, {"missing": gaps})
+        from .containment import unsettled_refusal
+
+        # Closure, cancellation and the false-positive verdict stop new work on the case, rollbacks and decisions
+        # included: containment is settled first.
+        refused = unsettled_refusal(case_id, target)
+        if refused is not None:
+            return refused
         record_case_transition(case_id, fresh, target, reason)
     return case_summary(case_id)
 
 
 @autopsy_reports_api.post("/api/cases/<int:case_id>/transitions")
+@case_policy(before_approval={"POST"})
+@answers(200, 403, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {"status": text(), "reason": text(2000, min_length=1), "version": integer(1, description="The case version the request was made on")},
+    required=("status", "reason", "version"),
+)
 def transition_case(case_id: int):
     case = _case_row(case_id)
     if not case:
@@ -558,6 +727,7 @@ def transition_case(case_id: int):
 
 
 @autopsy_reports_api.get("/api/cases/<int:case_id>/jobs/<int:job_id>")
+@answers(200, 404)
 @require_permission("cases.read")
 def get_job(case_id: int, job_id: int):
     case = _case_row(case_id)
@@ -588,6 +758,7 @@ def get_job(case_id: int, job_id: int):
 
 
 @autopsy_reports_api.post("/api/cases/<int:case_id>/jobs/<int:job_id>/<action>")
+@answers(200, 403, 404, 409, 429)
 @require_permission("cases.read")
 def job_action(case_id: int, job_id: int, action: str):
     if action not in {"cancel", "retry"}:
@@ -617,6 +788,15 @@ def job_action(case_id: int, job_id: int, action: str):
                 return error_response("ANALYSIS_NOT_ALLOWED", "إعادة التحليل تحتاج قضية مفتوحة وصلاحية تعديلها", 403)
             if job["state"] not in {"failed", "cancelled"} or job["attempts"] >= 3:
                 return error_response("JOB_STATE_CONFLICT", "راجع سبب الفشل ثم أنشئ طلب معالجة جديدًا", 409)
+            # A retry queues the job again, so it meets the limits a new request meets: the team's queue, and for a
+            # report its author's own limit. A job cancelled while queued keeps attempts at 0, so without them cancel and
+            # retry would fill the queue past both.
+            if report_queue_full(case["workspace_id"]):
+                return error_response("JOB_QUEUE_FULL", "طابور المعالجة ممتلئ؛ أعد المحاولة بعد انتهاء الأعمال الحالية", 429)
+            if job["kind"] == "report" and person_report_queue_full(job["created_by"]):
+                if job["created_by"] == actor_id():
+                    return error_response("REPORT_JOBS_PER_PERSON", "لديك تقارير قيد الإعداد بالحد المسموح؛ انتظر انتهاء أحدها ثم أعد المحاولة", 429)
+                return error_response("REPORT_JOBS_PER_PERSON", "لدى صاحب التقرير تقارير قيد الإعداد بالحد المسموح؛ انتظر انتهاء أحدها ثم أعد المحاولة", 429)
             get_db().execute("UPDATE autopsy_jobs SET state = 'queued', error_code = NULL, completed_at = NULL, available_at = NULL WHERE id = ?", (job_id,))
         custody(case_id, "job_" + action, {"job_id": job_id, "kind": job["kind"]})
     return jsonify({"id": job_id, "state": "cancelled" if action == "cancel" else "queued"})

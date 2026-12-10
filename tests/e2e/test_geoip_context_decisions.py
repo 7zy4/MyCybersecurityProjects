@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -83,18 +82,7 @@ def test_overlapping_geoip_claims_remain_context_not_a_security_verdict(app, mon
     folder = ARTIFACTS / "attempts" / f"{language}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}"
     folder.mkdir(parents=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", folder)
-    with review_session(app, language, "AFTER-44") as (j, manager, result):
-        result.update(
-            plan_id="AFTER-44",
-            human_participants=0,
-            interpretation_kind="Scripted decision hypothesis, not a human comprehension study",
-            hypothesis="Conflicting location claims and an unmatched control can be inspected without a malicious/benign verdict; qualified note retains source provenance.",
-            novelty="Overlapping geographic prefixes with unknown threat verdicts; earlier tests cover single-prefix service matching or conflicting threat verdicts.",
-            native_export_claim=False,
-            checked_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),  # noqa: S603,S607
-            production_sha256=hashlib.sha256(Path("static/autopsy_operations.js").read_bytes()).hexdigest(),
-            fixture_setup="Seeded isolated accounts only; case, source activation, evidence upload and note use UI; API reads verify persistence.",
-        )
+    with review_session(app, language, "geoip-overlapping-claims") as (j, manager, result):
         external = []
         for actor in (j, manager):
             actor.page.on(

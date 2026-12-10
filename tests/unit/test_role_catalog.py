@@ -10,7 +10,8 @@ from socify.security import ROLE_PERMISSIONS
 
 ROOT = Path(__file__).resolve().parents[2]
 # Verified against the framework's job role tables (NCA, SCyWF 1.5:2026, English main document tables 4 to 6) and
-# the Arabic edition. Pinned here so a title or code is never changed by accident.
+# the Arabic edition. Pinned here so a title or code is never changed by accident. The l1_analyst title is the
+# official PD-D-001 title with the product's own level added; the other eight are the framework's as written.
 OFFICIAL = {
     "soc_manager": ("LWD-L-002", "مدير الأمن السيبراني", "Cybersecurity Manager"),
     "admin": ("PD-D-002", "أخصائي البنية التحتية للأمن السيبراني", "Cybersecurity Infrastructure Specialist"),

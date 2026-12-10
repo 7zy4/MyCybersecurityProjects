@@ -32,7 +32,14 @@ _STREAM = bytes(((((low | 2) * ((low | 2) ^ 1)) >> 8) & 0xFF) for low in range(6
 
 
 def _encrypt(stream: bytes, password: bytes) -> bytes:
-    """ZipCrypto over ``stream`` (the 12-byte encryption header followed by the data), keys set from ``password``."""
+    """ZipCrypto over ``stream`` (the 12-byte encryption header followed by the data), keys set from ``password``.
+
+    One loop turn per byte, run inside the download request: measured in the application image at about 0.65 seconds
+    of one core per MiB of data that does not compress (a packed or encrypted sample, the usual case), so about 7
+    seconds for the largest sample (MAX_SAMPLE_BYTES, 10 MiB). The request is not cut off (the workers' timeout watches
+    the process, not one request), and the other requests of that worker are served more slowly meanwhile. Accepted
+    rather than kept: storing the wrapped archive would keep a second copy of the sample on disk under a public
+    password, and moving the work to another process is a job type for a rare action."""
     table, keystream = _TABLE, _STREAM
     key0, key1, key2 = 0x12345678, 0x23456789, 0x34567890
     for byte in password:

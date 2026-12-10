@@ -6,25 +6,25 @@ to reach the model server (docker compose profile "ai").
 
 import argparse
 import logging
-import os
-import time
 import uuid
 from pathlib import Path
 
 from flask import Flask
 
-from scripts.environment import load_environment
+from scripts.environment import load_checkout_environment
 from socify import create_app
 from socify.ai_triage import run_once
 from socify.db import get_db
-from socify.worker_health import Heartbeat
+from socify.worker_health import Heartbeat, StopRequest
 
 
-def serve(application: Flask, identity: str, poll_seconds: float, once: bool = False) -> None:
+def serve(application: Flask, identity: str, poll_seconds: float, once: bool = False, stop: StopRequest | None = None) -> None:
+    """Triage queued runs until stopped; a stop request ends the loop after the run in hand."""
+    stop = stop or StopRequest()
     heartbeat = Heartbeat("ai-worker", identity)
     with application.app_context():
         heartbeat.beat(get_db(), "ready", force=True)
-        while True:
+        while not stop():
             try:
                 handled = run_once(identity)
             except Exception as exc:  # A broken run must not stop the queue; its lease expires and it is retried.
@@ -34,7 +34,9 @@ def serve(application: Flask, identity: str, poll_seconds: float, once: bool = F
             if once:
                 break
             if handled is None:
-                time.sleep(poll_seconds)
+                stop.wait(poll_seconds)
+        if stop():
+            heartbeat.beat(get_db(), "stopped", force=True)
 
 
 def main() -> None:
@@ -44,12 +46,12 @@ def main() -> None:
     arguments = parser.parse_args()
     if not 0.1 <= arguments.poll_seconds <= 60:
         parser.error("poll seconds must be between 0.1 and 60")
-    if os.environ.get("SOCIFY_ENV", "development") != "production":
-        load_environment(Path(__file__).resolve().parent.parent)
+    # SOCIFY_ENV is read as the application reads it, so "Production" is production here too, not a checkout.
+    load_checkout_environment(Path(__file__).resolve().parent.parent)
     application = create_app()
     if application.config.get("AI_PROVIDER", "off") == "off":
         parser.error("SOCIFY_AI_PROVIDER is off; set it to offline or local to run the AI worker")
-    serve(application, f"ai-worker-{uuid.uuid4().hex}", arguments.poll_seconds, arguments.once)
+    serve(application, f"ai-worker-{uuid.uuid4().hex}", arguments.poll_seconds, arguments.once, StopRequest().install())
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import hashlib
 import sqlite3
 
 import pytest
+from cryptography.fernet import InvalidToken
 
 from socify import create_app
 from socify.key_rotation import ENCRYPTED_COLUMNS, RotationError, rotate, survey
@@ -106,3 +107,115 @@ def test_rotation_changes_nothing_when_a_value_fits_neither_key(app, database, u
     rows = dict(database.execute("SELECT user_id, secret_ciphertext FROM mfa_enrollments").fetchall())
     assert rows == {user_ids["analyst"]: good, user_ids["admin"]: foreign}
     assert not database.in_transaction
+
+
+class _CountingConnection:
+    """The connection rotate() is given, counting the rows each read of a column hands back."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.rows_per_read = []
+
+    def execute(self, sql, parameters=()):
+        cursor = self.connection.execute(sql, parameters)
+        return _CountingCursor(cursor, self.rows_per_read) if sql.startswith("SELECT rowid") else cursor
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+
+class _CountingCursor:
+    def __init__(self, cursor, counts):
+        self.cursor, self.counts = cursor, counts
+        counts.append(0)
+
+    def __iter__(self):
+        for row in self.cursor:
+            self.counts[-1] += 1
+            yield row
+
+    def fetchall(self):
+        rows = self.cursor.fetchall()
+        self.counts[-1] += len(rows)
+        return rows
+
+    def close(self):
+        self.cursor.close()
+
+
+def _samples(database, user_ids, key, count):
+    """``count`` quarantined samples encrypted with ``key``, in rowid order; the table refuses updates by trigger."""
+    database.execute("PRAGMA foreign_keys = OFF")  # the rows below stand alone; rotation never follows references
+    stored = []
+    for number in range(count):
+        evidence = f"sample {number}".encode()
+        value = fernet_for(key).encrypt(evidence)
+        database.execute(
+            "INSERT INTO autopsy_samples(case_id, evidence_id, filename, sha256, size, ciphertext, created_by, created_at) VALUES (1, 1, ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z')",
+            (f"page-{number}.bin", hashlib.sha256(evidence).hexdigest(), len(evidence), value, user_ids["admin"]),
+        )
+        stored.append((value, evidence))
+    return stored
+
+
+def _under(database, key):
+    """For each sample in rowid order, whether ``key`` opens it."""
+    opened = []
+    for (value,) in database.execute("SELECT ciphertext FROM autopsy_samples WHERE filename LIKE 'page-%' ORDER BY rowid"):
+        try:
+            fernet_for(key).decrypt(value)
+        except InvalidToken:
+            opened.append(False)
+        else:
+            opened.append(True)
+    return opened
+
+
+def test_rotation_reads_and_commits_in_bounded_pages_and_rotates_everything(app, database, user_ids):
+    key = app.config["CREDENTIAL_KEY"]
+    stored = _samples(database, user_ids, key, 7)
+    triggers = database.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall()
+    counting = _CountingConnection(database)
+    report = rotate(counting, NEW, key, batch_rows=2)
+    assert report["autopsy_samples.ciphertext"] == {"rotated": 7, "already_current": 0}
+    # No read of a column ever hands back more than one page: memory holds one page of values at a time.
+    assert counting.rows_per_read and max(counting.rows_per_read) <= 2
+    assert _under(database, NEW) == [True] * 7
+    rows = [
+        fernet_for(NEW).decrypt(value) for (value,) in database.execute("SELECT ciphertext FROM autopsy_samples WHERE filename LIKE 'page-%' ORDER BY rowid")
+    ]
+    assert rows == [evidence for _, evidence in stored]
+    assert database.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall() == triggers
+    assert not database.in_transaction
+
+
+def test_a_failure_in_a_later_page_keeps_earlier_pages_and_a_second_run_finishes(app, database, user_ids, monkeypatch):
+    from socify import key_rotation
+
+    key = app.config["CREDENTIAL_KEY"]
+    stored = _samples(database, user_ids, key, 7)
+    triggers = database.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall()
+    failing, split = stored[4][0], key_rotation._token
+
+    def broken(value):
+        # The fifth sample, the first row of the third page of two, cannot be handled this time.
+        if value == failing:
+            raise RotationError("autopsy_samples.ciphertext row 5 failed")
+        return split(value)
+
+    monkeypatch.setattr(key_rotation, "_token", broken)
+    with pytest.raises(RotationError, match="row 5"):
+        rotate(database, NEW, key, batch_rows=2)
+    # The first two pages are committed under the new key; the failed page and the ones after it are untouched.
+    assert _under(database, NEW) == [True, True, True, True, False, False, False]
+    assert _under(database, key) == [False, False, False, False, True, True, True]
+    # The immutability triggers are back after the failed page, and nothing is left open.
+    assert database.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall() == triggers
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        database.execute("UPDATE autopsy_samples SET filename = 'changed'")
+    assert not database.in_transaction
+    # Run again: what is already under the new key is skipped, and the rest is rotated.
+    monkeypatch.setattr(key_rotation, "_token", split)
+    assert rotate(database, NEW, key, batch_rows=2)["autopsy_samples.ciphertext"] == {"rotated": 3, "already_current": 4}
+    assert _under(database, NEW) == [True] * 7
+    assert database.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall() == triggers

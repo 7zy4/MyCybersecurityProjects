@@ -17,6 +17,22 @@ class ResolutionError(ValidationError):
     """The host name did not resolve: a network condition worth retrying, unlike a policy refusal."""
 
 
+# send_https sets this attribute on an error raised before any byte of the request left: the allowlist or address
+# policy refused the host, the name did not resolve, or the connection or its TLS handshake failed. The error itself is
+# raised unchanged, so a caller that does not need the distinction sees exactly what it saw before.
+NOT_SENT = "socify_request_not_sent"
+
+
+def request_not_sent(error: BaseException | None) -> bool:
+    """Whether ``error`` (or an error it was raised from) failed a send_https call before the request was sent: only
+    then may a request that changes something at the destination be sent again without risk of doing it twice."""
+    while error is not None:
+        if getattr(error, NOT_SENT, False):
+            return True
+        error = error.__cause__
+    return False
+
+
 @dataclass(frozen=True)
 class ExternalTarget:
     hostname: str
@@ -234,7 +250,7 @@ def fetch_source_bytes(endpoint: str, headers: dict[str, str], allowed_hosts: se
                     break
                 body.extend(chunk)
             if len(body) > limit:
-                raise ValidationError("Remote SIEM response exceeds 5 MiB limit")
+                raise ValidationError("رد المصدر يتجاوز الحجم المسموح للسحب")
             if response.length not in {None, 0}:
                 raise ValidationError("انقطع رد المصدر قبل اكتماله؛ أعد المحاولة")
             return bytes(body), str(response.headers.get("Content-Type", "application/octet-stream"))
@@ -267,14 +283,27 @@ def send_https(
 
     The host must be allowlisted and every DNS answer public; the connection is pinned to those addresses, TLS checks
     the certificate and host name, redirects are refused, one deadline covers the whole exchange, and the response is
-    capped at `limit` bytes. Any non-redirect status is returned for the caller to judge.
+    capped at `limit` bytes. Any non-redirect status is returned for the caller to judge. An error raised before the
+    request was sent carries the NOT_SENT mark (request_not_sent); any later one may have reached the destination.
     """
     if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
         raise ValueError("unsupported outbound method")
-    target = resolve_external_target(endpoint, allowed_hosts, private_hosts=private_hosts)
-    # A connector with an internal certificate authority names its CA file; verification and host checks stay on.
-    context = ssl.create_default_context(cafile=cafile) if cafile else None
+    try:
+        target = resolve_external_target(endpoint, allowed_hosts, private_hosts=private_hosts)
+        # A connector with an internal certificate authority names its CA file; verification and host checks stay on.
+        context = ssl.create_default_context(cafile=cafile) if cafile else None
+    except (OSError, ValidationError) as exc:
+        setattr(exc, NOT_SENT, True)
+        raise
     connection = _PinnedHTTPSConnection(target, time.monotonic() + timeout, context)
+    try:
+        # Connected (and the TLS handshake done) before the request is written, so a failure up to here is known to have
+        # sent nothing; request() then reuses this connection.
+        connection.connect()
+    except OSError as exc:
+        setattr(exc, NOT_SENT, True)
+        connection.close()
+        raise
     try:
         connection.request(method, target.path, body=body, headers={"Connection": "close", **(headers or {})})
         connection.limit_read_time()

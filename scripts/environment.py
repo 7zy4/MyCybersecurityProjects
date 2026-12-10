@@ -49,3 +49,16 @@ def load_environment(root: Path) -> None:
     legacy_database = root / "socify.db"
     os.environ.setdefault("SOCIFY_DATABASE", str(legacy_database if legacy_database.exists() else root / "instance" / "socify.db"))
     os.environ.setdefault("SOCIFY_PORT", "5000")
+
+
+def is_production() -> bool:
+    """Whether SOCIFY_ENV names production, read as socify.config reads it (case and surrounding spaces ignored)."""
+    return os.environ.get("SOCIFY_ENV", "development").strip().lower() == "production"
+
+
+def load_checkout_environment(root: Path) -> None:
+    """For an operator command run from a checkout: the keys and database path the checkout's server uses
+    (instance/codespaces.env), so the command reads and writes the same database with the same keys. Production
+    provides its own settings and reads nothing here."""
+    if not is_production():
+        load_environment(root)

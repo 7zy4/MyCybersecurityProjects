@@ -1,4 +1,4 @@
-"""The egress service: delivers outbox messages to allowlisted destinations, and relays allowlisted requests.
+"""The egress service: delivers outbox messages to allowlisted destinations.
 
 It is the only SOCify process with internet access. It mounts the outbox volume and nothing else: no case database,
 no credential key, no analysis socket. Webhook URLs and secrets and SMTP credentials come from its own environment.
@@ -7,34 +7,25 @@ no credential key, no analysis socket. Webhook URLs and secrets and SMTP credent
 """
 
 import argparse
-import base64
 import hashlib
 import hmac
-import io
 import json
 import logging
-import re
 import smtplib
 import socket
 import ssl
-import threading
 import time
 from email.message import EmailMessage
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from socify.config import EgressSettings, egress_settings
-from socify.outbound import DeadlineReader, ResolutionError, policy_address, send_https
+from socify.outbound import ResolutionError, policy_address, send_https
 from socify.outbox import claim, connect_outbox, finish
 from socify.timeutils import iso_now
 from socify.validation import ValidationError
-from socify.worker_health import Heartbeat
+from socify.worker_health import Heartbeat, StopRequest
 
 log = logging.getLogger("socify.egress")
-RELAY_TYPES = {"get_json", "post_form"}
-RELAY_BODY_LIMIT = 64 * 1024
-RELAY_READ_TIMEOUT = 10.0
-RELAY_WORKERS = 8
 
 
 class PermanentFailure(Exception):
@@ -174,14 +165,16 @@ def json_body(body: bytes, content_type: str | None) -> Any:
         return None
 
 
-def send_containment(settings: EgressSettings, message, payload: dict) -> tuple[int, dict]:
+def send_containment(settings: EgressSettings, message, payload: dict, progress=None) -> tuple[int, dict]:
+    """Run one containment order; ``progress`` (socify.containment.connectors.Progress) records whether a call that
+    changes something at the vendor may have been sent."""
     from socify.containment.connectors import ConnectorFailure, run
 
     config = settings.connectors.get(message["target"])
     if config is None:
         raise PermanentFailure("containment connector is not configured in the egress service")
     try:
-        result = run(config, connector_transport(settings, config), payload)
+        result = run(config, connector_transport(settings, config), payload, progress)
     except ConnectorFailure as failure:
         if failure.retry:
             raise RetryLater(failure.code) from failure
@@ -230,14 +223,19 @@ def send_enrichment(settings: EgressSettings, message, payload: dict) -> tuple[i
 
 def deliver_one(connection, settings: EgressSettings) -> bool:
     """Deliver the next due message, if any; returns whether one was handled."""
-    message = claim(connection)
+    from socify.containment.connectors import OUTCOME_UNKNOWN, Progress
+
+    message = claim(connection, max_attempts=settings.max_attempts)
     if message is None:
         return False
     payload = json.loads(message["payload"])
     detail = None
+    # This delivery's own record of whether a containment order may have reached the vendor: after that, no failure is
+    # retried or reported as SOCify's own, since the order may have run.
+    progress = Progress()
     try:
         if message["kind"] == "containment":
-            status, detail = send_containment(settings, message, payload)
+            status, detail = send_containment(settings, message, payload, progress)
         elif message["kind"] == "enrichment":
             status, detail = send_enrichment(settings, message, payload)
         else:
@@ -246,12 +244,32 @@ def deliver_one(connection, settings: EgressSettings) -> bool:
         outcome = finish(connection, message, sent=False, max_attempts=int(message["attempts"]), error=str(error))
     except ResolutionError as error:
         outcome = finish(connection, message, sent=False, max_attempts=settings.max_attempts, error="ResolutionError: " + error.public_message)
+    except ValidationError as error:
+        # SOCify's own refusal of the message or its destination: the same on every attempt, so it fails at once, in its
+        # own words.
+        reason = OUTCOME_UNKNOWN if progress.changed else delivery_error(error)
+        outcome = finish(connection, message, sent=False, max_attempts=int(message["attempts"]), error=reason)
+    except (OSError, smtplib.SMTPException, ConnectionError, TimeoutError) as error:
+        # Caught before ValueError: a certificate that fails verification is both, and it mends without a new message
+        # (a renewal a few hours late, a wrong clock, an inspection proxy being reconfigured), so it is retried.
+        # The error's class names the failure; its text can carry a destination's answer or address, so it stays out.
+        if progress.changed:
+            outcome = finish(connection, message, sent=False, max_attempts=int(message["attempts"]), error=OUTCOME_UNKNOWN)
+        else:
+            outcome = finish(connection, message, sent=False, max_attempts=settings.max_attempts, error=delivery_error(error))
     except (ValueError, TypeError, KeyError) as error:
         # A message that cannot be built (for example a header with a line break) fails alone; delivery goes on.
-        outcome = finish(connection, message, sent=False, max_attempts=int(message["attempts"]), error="invalid message: " + type(error).__name__)
-    except (OSError, smtplib.SMTPException, ValidationError, ConnectionError, TimeoutError) as error:
-        # The error's class names the failure; its text can carry a destination's answer or address, so it stays out.
-        outcome = finish(connection, message, sent=False, max_attempts=settings.max_attempts, error=delivery_error(error))
+        reason = OUTCOME_UNKNOWN if progress.changed else "invalid message: " + type(error).__name__
+        outcome = finish(connection, message, sent=False, max_attempts=int(message["attempts"]), error=reason)
+    except Exception as error:
+        # Anything else is a fault in SOCify, not in the destination (a reply it did not expect, a bug), and would fail
+        # the same way on every attempt. Left to stop the worker, the message would be leased again after each restart
+        # and hold up every other one; it fails alone, at once, with a fixed text, and delivery goes on. The traceback
+        # is logged; the payload is not.
+        log.exception("egress_delivery_error id=%s kind=%s attempt=%s", message["id"], message["kind"], message["attempts"])
+        # Raised after a containment order may have reached the vendor, the order may have run: that is what is recorded.
+        reason = OUTCOME_UNKNOWN if progress.changed else "internal error: " + type(error).__name__
+        outcome = finish(connection, message, sent=False, max_attempts=int(message["attempts"]), error=reason)
     else:
         outcome = finish(connection, message, sent=True, max_attempts=settings.max_attempts, status_code=status, detail=detail)
     log.info("egress_delivery id=%s kind=%s outcome=%s attempt=%s", message["id"], message["kind"], outcome, message["attempts"])
@@ -267,131 +285,22 @@ def delivery_error(error: BaseException) -> str:
     return type(error).__name__
 
 
-def relay(settings: EgressSettings, request: dict) -> dict:
-    """One allowlisted request for a component that needs an answer now (single sign-on discovery, keys and token exchange)."""
-    if not isinstance(request, dict) or request.get("type") not in RELAY_TYPES or not isinstance(request.get("url"), str):
-        raise ValueError("unsupported relay request")
-    if request["type"] == "get_json":
-        response = send_https("GET", request["url"], allowed_hosts=set(settings.allowlist), headers={"Accept": "application/json"})
-    else:
-        form = request.get("form")
-        if not isinstance(form, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in form.items()):
-            raise ValueError("post_form needs a form of text fields")
-        from urllib.parse import urlencode
-
-        response = send_https(
-            "POST",
-            request["url"],
-            allowed_hosts=set(settings.allowlist),
-            headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
-            body=urlencode(form).encode(),
-        )
-    return {"status": response.status, "content_type": response.content_type, "body": base64.b64encode(response.body).decode()}
-
-
-def relay_handler(settings: EgressSettings):
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "SOCify-egress"
-        timeout = RELAY_READ_TIMEOUT
-
-        def setup(self):
-            super().setup()
-            # One deadline for the whole request, headers and body, counted from the moment the connection was accepted.
-            # A socket timeout starts again with every byte received, so a client sending a byte just inside it could hold
-            # a relay slot for ever; this way one that sends nothing, less than its Content-Length, or a byte at a time,
-            # loses the connection when the deadline passes. Answers are written with the ordinary socket timeout.
-            self.rfile.close()
-            self.rfile = io.BufferedReader(DeadlineReader(self.connection, time.monotonic() + RELAY_READ_TIMEOUT))
-
-        def log_message(self, *_args):
-            return
-
-        def _answer(self, status: int, body: dict) -> None:
-            self.connection.settimeout(RELAY_READ_TIMEOUT)
-            encoded = json.dumps(body).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(encoded)))
-            self.end_headers()
-            self.wfile.write(encoded)
-
-        def do_POST(self):  # noqa: N802 - the http.server method name
-            scheme, _, supplied = self.headers.get("Authorization", "").partition(" ")
-            if self.path != "/relay" or scheme.lower() != "bearer" or not hmac.compare_digest(supplied.strip().encode(), str(settings.relay_token).encode()):
-                self._answer(401, {"error": "unauthorized"})
-                return
-            declared = self.headers.get("Content-Length")
-            if declared is None:
-                self._answer(411, {"error": "length required"})
-                return
-            if not re.fullmatch(r"[0-9]{1,9}", declared) or int(declared) == 0:
-                self._answer(400, {"error": "invalid request length"})
-                return
-            length = int(declared)
-            if length > RELAY_BODY_LIMIT:
-                self._answer(413, {"error": "request too large"})
-                return
-            try:
-                raw = self.rfile.read(length)
-            except TimeoutError:
-                # The body did not arrive in time; nothing is relayed and the connection is dropped.
-                self.close_connection = True
-                return
-            if len(raw) != length:
-                self._answer(400, {"error": "incomplete request body"})
-                return
-            try:
-                self._answer(200, relay(settings, json.loads(raw)))
-            except (ValueError, ValidationError) as error:
-                self._answer(422, {"error": getattr(error, "public_message", "invalid relay request")})
-            except (OSError, TimeoutError):
-                self._answer(502, {"error": "destination unavailable"})
-
-    return Handler
-
-
-class RelayServer(ThreadingHTTPServer):
-    """The relay with at most RELAY_WORKERS requests in progress; a connection beyond that is closed at once instead of
-    getting a thread of its own, so a flood of slow clients cannot exhaust the service's threads or memory."""
-
-    daemon_threads = True
-
-    def __init__(self, address, handler, workers: int = RELAY_WORKERS):
-        super().__init__(address, handler)
-        self._slots = threading.BoundedSemaphore(workers)
-
-    def process_request(self, request, client_address):
-        if not self._slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
-
-
-def serve(settings: EgressSettings, once: bool = False, sleep=time.sleep) -> None:
+def serve(settings: EgressSettings, once: bool = False, sleep=time.sleep, stop: StopRequest | None = None) -> None:
+    """Deliver due messages until stopped; a stop request ends the loop after the delivery in hand, so a message is never
+    left half-sent with its lease running."""
+    stop = stop or StopRequest()
     connection = connect_outbox(settings.outbox)
     heartbeat = Heartbeat("egress")
-    if settings.relay_token and not once:
-        server = RelayServer(("0.0.0.0", settings.relay_port), relay_handler(settings))  # noqa: S104  # nosec B104  # inside the container on the egress network only; no port is published and the relay token guards it
-        threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         heartbeat.beat(connection, "ready", force=True)
-        while True:
+        while not stop():
             handled = deliver_one(connection, settings)
             heartbeat.beat(connection, "active" if handled else "idle", force=handled)
             if once:
                 return
             if not handled:
-                sleep(1.0)
+                stop.wait(1.0, sleep)
+        heartbeat.beat(connection, "stopped", force=True)
     finally:
         connection.close()
 
@@ -402,10 +311,8 @@ def main() -> None:
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = egress_settings()
-    log.info(
-        "egress_started at=%s destinations=%s allowlist=%s relay=%s", iso_now(), len(settings.webhooks), len(settings.allowlist), bool(settings.relay_token)
-    )
-    serve(settings, arguments.once)
+    log.info("egress_started at=%s destinations=%s allowlist=%s", iso_now(), len(settings.webhooks), len(settings.allowlist))
+    serve(settings, arguments.once, stop=StopRequest().install())
 
 
 if __name__ == "__main__":

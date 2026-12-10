@@ -6,7 +6,8 @@
   <meta name="theme-color" content="#141415">
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand-mark.svg') }}">
   <link rel="preload" href="{{ url_for('static', filename='fonts/IBMPlexSansArabic-Regular.woff2') }}" as="font" type="font/woff2" crossorigin>
-  <script src="{{ url_for('static', filename='localization.js') }}"></script>
+  <link rel="preload" href="{{ url_for('static', filename='fonts/Kufam.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <script src="{{ url_for('static', filename='interface-language.js') }}" data-english-catalog="{{ url_for('static', filename='localization.js') }}"></script>
   <script src="{{ url_for('static', filename='theme.js') }}"></script>
   <script src="{{ url_for('static', filename='login.js') }}" defer></script>
   <link rel="stylesheet" href="{{ url_for('static', filename='fonts.css') }}">
@@ -27,7 +28,7 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="next" value="{{ next_path }}">
         <h1 id="auth-title" class="sr-only" data-ui-copy>تسجيل الدخول</h1>
-        {% if csrf_error %}<div class="notice" role="alert">{{ csrf_error }}<p><span class="meta-line"><bdi dir="ltr">CSRF: {{ csrf_reason }}</bdi><span class="meta-separator"> | </span><bdi dir="ltr">{{ csrf_correlation_id }}</bdi></span></p></div>{% endif %}
+        {% if csrf_error %}<div class="notice" role="alert" data-csrf-error="{{ csrf_reason }}"><span data-ui-copy>{{ csrf_error }}</span> <span data-ui-copy>الرمز يُنشأ تلقائيًا ولا تحتاج إلى إدخاله.</span><p><span class="meta-line"><bdi dir="ltr">CSRF: {{ csrf_reason }}</bdi><span class="meta-separator"> | </span><bdi dir="ltr">{{ csrf_correlation_id }}</bdi></span></p></div>{% endif %}
         {% if session_ended_idle %}<div class="notice" role="status" data-ui-copy>انتهت جلستك لعدم النشاط. سجّل الدخول للمتابعة.</div>{% endif %}
         {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="notice {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}" data-ui-copy>{{ message }}</div>{% endfor %}{% endwith %}
         <label for="email" data-ui-copy>البريد الإلكتروني</label>

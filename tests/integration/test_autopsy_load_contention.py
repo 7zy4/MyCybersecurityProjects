@@ -20,7 +20,9 @@ def test_worker_claims_back_off_without_claiming_or_crashing_while_another_write
             assert autopsy_worker.claim_job("must-back-off") is None
             assert import_worker.claim_import_job(get_db(), "must-back-off") is None
             assert get_db().execute("PRAGMA busy_timeout").fetchone()[0] == 15000
-        assert time.monotonic() - started < 1
+        # Backing off is immediate; the failure this guards against is waiting out the 15 s busy timeout, so the bound
+        # leaves a loaded runner plenty of room.
+        assert time.monotonic() - started < 5
         assert database.execute("SELECT attempts FROM autopsy_jobs WHERE id=?", (queued["job_id"],)).fetchone()[0] == 0
         assert database.execute("SELECT status FROM ingestion_jobs WHERE id=?", (imported["id"],)).fetchone()[0] == "queued"
     finally:

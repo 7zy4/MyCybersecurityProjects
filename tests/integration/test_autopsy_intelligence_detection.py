@@ -191,6 +191,13 @@ def test_sigma_publication_fixture_proof_backfill_and_alert_review(autopsy_case,
         assert visible["review"]["group"] == "Synthetic cluster"
     assert client.patch(path, json={**patch, "version": 1, "group": "", "suppressed_until": None}).status_code == 200
     assert client.get(base + "/alerts").json["items"][0]["review"]["group"] == ""
+    # A suppression the review refuses is refused in Arabic words, as the field is named on the screen.
+    for until, message in (
+        ((utc_now() + timedelta(hours=1)).isoformat(), "نهاية إخفاء الإشعار يجب أن تكون بتوقيت UTC"),
+        ((utc_now() + timedelta(days=31)).isoformat().replace("+00:00", "Z"), "يمكن إخفاء الإشعار من الآن وحتى 30 يومًا"),
+    ):
+        refused = client.patch(path, json={**patch, "version": 2, "suppressed_until": until})
+        assert refused.status_code == 422 and (refused.json["error"]["code"], refused.json["error"]["message"]) == ("INVALID_ALERT_REVIEW", message)
     assert client.get(base + "/custody").json["integrity_valid"] is True
     with pytest.raises(sqlite3.IntegrityError, match="immutable"):
         database.execute("DELETE FROM autopsy_sigma_sources")

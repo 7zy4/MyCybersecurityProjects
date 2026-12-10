@@ -133,7 +133,8 @@ def test_new_investigator_recovers_the_original_case(app, language, scenario):
             elif scenario == "case-queue-colleague-claim":
                 manager.login("manager@socify.local")
                 claim = manager.page.locator("section.panel tr").filter(has=manager.page.get_by_role("cell", name=TITLE, exact=True))
-                manager.click("button", "استلام الملكية", claim)
+                claim.get_by_role("button", name=f"{manager.text('استلام الملكية')}: {TITLE}", exact=True).click()
+                manager.settle()
             with j.page.expect_response(lambda r: r.url.endswith("/api/cases") and r.request.method == "POST") as response:
                 j.click("button", "حفظ", dialog)
             assert response.value.status == 201

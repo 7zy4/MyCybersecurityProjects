@@ -90,6 +90,32 @@ def test_openapi_operation_ids_and_error_contract():
     assert set(error["properties"]["error"]["required"]) == {"code", "message"}
 
 
+def test_openapi_names_the_credentials_each_operation_takes():
+    from tools.generate_openapi import generate
+
+    contract = generate()
+    schemes = contract["components"]["securitySchemes"]
+    assert {"cookieSession", "bearerToken", "sourceIngestKey", "signedIntake"} <= set(schemes)
+    assert schemes["sourceIngestKey"]["name"] == "X-SOCify-Source-Key" and schemes["bearerToken"]["scheme"] == "bearer"
+    assert contract["security"] == [{"cookieSession": []}]
+    paths = contract["paths"]
+    assert paths["/api/sources/{source_id}/ingest"]["post"]["security"] == [{"sourceIngestKey": []}]
+    assert paths["/api/intake/{integration_id}/alerts"]["post"]["security"][0] == {"signedIntake": []}
+    assert paths["/api/auth/login"]["post"]["security"] == [] and paths["/health/ready"]["get"]["security"] == []
+    assert paths["/api/tokens"]["post"]["security"] == [{"cookieSession": []}]
+    # An endpoint that takes API tokens lists the token beside the session, with its scope.
+    tokened = [
+        operation["security"]
+        for path in paths.values()
+        for operation in path.values()
+        if {"cookieSession": []} in operation["security"] and len(operation["security"]) == 2
+    ]
+    assert tokened and all(next(iter(entry[1]["bearerToken"]), "").count(":") == 1 for entry in tokened)
+    # Every error answer the contract names has the error schema behind it.
+    for name in ("BadRequest", "Unauthorized", "Forbidden"):
+        assert contract["components"]["responses"][name]["content"]["application/json"]["schema"] == {"$ref": "#/components/schemas/Error"}
+
+
 @pytest.mark.parametrize("payload", [{"title": "Stale edit"}, {"status": "investigating", "reason": "Stale transition"}])
 def test_case_compare_and_swap_preserves_interleaved_write(client, login_as, database, monkeypatch, payload):
     from contextlib import contextmanager

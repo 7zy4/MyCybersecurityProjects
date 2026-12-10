@@ -2,7 +2,6 @@
 
 import argparse
 import base64
-import hashlib
 import json
 import os
 import re
@@ -20,70 +19,39 @@ try:
 except ImportError:  # pragma: no cover - Windows compatibility
     fcntl = None  # type: ignore[assignment]
 
+from scripts import analysis_image
 from scripts.prepare_demo import TEAM, provision
 from socify import create_app
 from socify.autopsy_worker import compute_artifacts
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = "socify-analysis"
-LABEL = "io.socify.analysis-source"
-# Fixed, validated service IPC; no application data is mounted in this backend.
-SOCKET = "/tmp/socify-local-analysis-ipc/analysis.sock"  # noqa: S108 # nosec B108
+
+
+def analysis_container() -> str:
+    """The container scripts/start_analysis.sh starts, under the same setting it reads."""
+    return os.environ.get("SOCIFY_ANALYSIS_CONTAINER_NAME", "socify-local-analysis")
+
+
+def start_analysis() -> str:
+    """Start (or find) the analysis service and return the socket it listens on. scripts/start_analysis.sh prints that
+    path last, and honours SOCIFY_ANALYSIS_IPC_DIRECTORY, so the demo never assumes one; its progress goes to stderr."""
+    started = subprocess.run(["bash", "scripts/start_analysis.sh"], cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)  # noqa: S603,S607 # nosec B603, B607
+    lines = started.stdout.strip().splitlines()
+    path = lines[-1] if lines else ""
+    if not path.startswith("/") or not path.endswith("/analysis.sock"):
+        raise RuntimeError("scripts/start_analysis.sh did not report the analysis socket")
+    return path
 
 
 def command(arguments, *, capture=False):
     return subprocess.run(arguments, cwd=ROOT, check=True, text=True, capture_output=capture)  # noqa: S603 # nosec B603
 
 
-def image_fingerprint():
-    paths = [ROOT / "Dockerfile", ROOT / ".dockerignore", ROOT / "requirements.txt", ROOT / "scripts/run_analysis_service.py", ROOT / "static/report.css"]
-    paths += sorted((ROOT / "socify").glob("*.py"))
-    paths += sorted(path for path in (ROOT / "static/fonts").rglob("*") if path.is_file())
-    digest = hashlib.sha256()
-    for path in paths:
-        digest.update(str(path.relative_to(ROOT)).encode() + b"\0" + path.read_bytes())
-    return digest.hexdigest()
-
-
-def build_analysis(fingerprint):
-    options = ["--target", "analysis", "--label", f"{LABEL}={fingerprint}", "-t", IMAGE]
-    if os.environ.get("SOCIFY_BUILD_CA"):
-        options += ["--secret", "id=build_ca,src=" + os.environ["SOCIFY_BUILD_CA"]]
-    # The daemon builder uses its configured registry proxy/CA trust. Only a
-    # corrupt snapshot store triggers the independently stored Buildx fallback.
-    lines: list[str] = []
-    with subprocess.Popen(["docker", "build", *options, "."], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:  # nosec B603, B607 # noqa: S603,S607
-        if process.stdout is None:
-            raise RuntimeError("Docker build output is unavailable")
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            lines = [*lines[-99:], line]
-        result = process.wait()
-    if result == 0:
-        return
-    if "parent snapshot" not in "".join(lines) or "does not exist" not in "".join(lines):
-        raise RuntimeError("Analysis image build failed; inspect the build output above")
-    print("Detected a corrupt Docker snapshot cache; rebuilding with a separate Buildx store.", flush=True)
-    builder = "socify-builder"
-    found = subprocess.run(["docker", "buildx", "inspect", builder], capture_output=True, check=False)  # nosec B603, B607 # noqa: S603,S607
-    if found.returncode:
-        command(["docker", "buildx", "create", "--name", builder, "--driver", "docker-container"])
-    command(["docker", "buildx", "build", "--builder", builder, "--load", *options, "."])
-
-
 def ensure_analysis():
     command(["docker", "info"], capture=True)
-    fingerprint = image_fingerprint()
-    inspected = subprocess.run(  # nosec B603, B607 # noqa: S603,S607
-        ["docker", "image", "inspect", "--format", '{{index .Config.Labels "' + LABEL + '"}}', IMAGE],  # nosec B607 # noqa: S607
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if inspected.returncode or inspected.stdout.strip() != fingerprint:
-        build_analysis(fingerprint)
-    command(["bash", "scripts/start_analysis.sh"])
-    os.environ["SOCIFY_ANALYSIS_SOCKET"] = SOCKET
+    # Rebuilt when any file the image is made from changed since its last build (scripts/analysis_image.py).
+    analysis_image.ensure()
+    os.environ["SOCIFY_ANALYSIS_SOCKET"] = start_analysis()
     preflight_analysis()
 
 
@@ -104,13 +72,15 @@ def incomplete_demo(directory):
     """Recognize the old failed synthetic seeder without claiming arbitrary data."""
     try:
         accounts = json.loads((directory / "accounts.json").read_text(encoding="utf-8"))
-        expected = {f"{handle}@socify.test" for handle, _name, _name_en, _role in TEAM}
-        if {account["email"] for account in accounts} != expected or not (directory / "runtime.env").is_file():
+        saved = {account["email"] for account in accounts}
+        team = {f"{handle}@socify.test" for handle, _name, _name_en, _role in TEAM}
+        # A seeder from before the team administrator joined the demo made the other four accounts only.
+        if saved not in (team, team - {"admin@socify.test"}) or not (directory / "runtime.env").is_file():
             return False
         with closing(sqlite3.connect((directory / "socify.db").as_uri() + "?mode=ro", uri=True)) as database:
             actual = {row[0] for row in database.execute("SELECT u.email FROM demo_accounts d JOIN users u ON u.id=d.user_id")}
             all_users = {row[0] for row in database.execute("SELECT email FROM users")}
-        return actual == expected == all_users
+        return actual == saved == all_users
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
         return False
 
@@ -143,6 +113,8 @@ def verify_accounts(directory):
             "DATABASE": str(directory / "socify.db"),
             "ENV_NAME": "development",
             "DEMO_MODE": True,
+            # As in scripts/run_demo.py: the demo's saved accounts sign in without the server-wide MFA requirement.
+            "REQUIRE_MFA_FOR_MANAGERS": False,
             "SECRET_KEY": keys["SOCIFY_SECRET_KEY"],
             "CREDENTIAL_KEY": keys["SOCIFY_CREDENTIAL_KEY"],
         }
@@ -154,7 +126,19 @@ def verify_accounts(directory):
         if not token:
             raise RuntimeError("Login page did not provide a CSRF token")
         response = client.post("/login", data={"email": account["email"], "password": account["password"], "csrf_token": token[1]})
-        if response.status_code != 302 or response.location != "/cases" or client.get("/api/auth/me").status_code != 200:
+        # The account asks for its MFA code: the password step passed, so the saved password is right. Someone trying
+        # the demo enrolled MFA on it, which is no fault; its session cannot be opened here without the code, so the
+        # demo starts and says how to take MFA off it again.
+        if response.status_code == 302 and response.location == "/login?mfa=1":
+            print(
+                f"MFA is enrolled on {account['email']}: sign-in asks for its code and the account menu cannot switch to it. "
+                f"To remove MFA: python -m scripts.recover_demo --email {account['email']}",
+                flush=True,
+            )
+            continue
+        identity = client.get("/api/auth/me")
+        # A session held to the profile page (a temporary password) signs in but can do nothing else in the demo.
+        if response.status_code != 302 or response.location != "/cases" or identity.status_code != 200 or identity.get_json().get("session_restriction"):
             raise RuntimeError(f"Saved credentials did not pass real login: {account['email']}. Use scripts.recover_demo for this directory.")
         token = client.get("/api/auth/csrf").get_json()["csrf_token"]
         client.post("/api/auth/logout", headers={"X-CSRFToken": token})
@@ -183,7 +167,8 @@ def main(argv=None):
         try:
             ensure_analysis()
         except Exception:
-            subprocess.run(["docker", "logs", "--tail", "20", "socify-local-analysis"], check=False)  # nosec B603, B607 # noqa: S603,S607
+            container = analysis_container()
+            subprocess.run(["docker", "logs", "--tail", "20", container], check=False)  # nosec B603, B607 # noqa: S603,S607
             raise
         prepare(directory)
         verify_accounts(directory)

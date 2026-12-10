@@ -46,11 +46,51 @@ def _linked_account_setup(connection: sqlite3.Connection) -> None:
     retire_linked_account_setup(connection)
 
 
+def _job_links_and_lookup_indexes(connection: sqlite3.Connection) -> None:
+    from .schema import job_links_and_lookup_indexes
+
+    job_links_and_lookup_indexes(connection)
+
+
+def _reviews_owners_and_rule_evaluations(connection: sqlite3.Connection) -> None:
+    from .schema import reviews_owners_and_rule_evaluations
+
+    reviews_owners_and_rule_evaluations(connection)
+
+
+def _temporary_passwords_and_retirements(connection: sqlite3.Connection) -> None:
+    from .schema import temporary_passwords_and_retirements
+
+    temporary_passwords_and_retirements(connection)
+
+
+def _excluded_response_time_and_case_members(connection: sqlite3.Connection) -> None:
+    from .schema import excluded_response_time_and_case_members
+
+    excluded_response_time_and_case_members(connection)
+
+
+def _rule_hashes_and_techniques(connection: sqlite3.Connection) -> None:
+    from .schema import rule_hashes_and_techniques
+
+    rule_hashes_and_techniques(connection)
+
+
 MIGRATIONS: list[tuple[int, str, Step]] = [
     (1, "Baseline schema and start-up reconciliation", _baseline),
     (2, "Number case references per team", _team_case_references),
     (3, "Retire ingest keys and intake integrations set up by linked accounts", _linked_account_setup),
     (4, "One account per email address, whatever its letter case", _unique_account_emails),
+    (5, "Team imports remember their events; task and sign-in lookup indexes; wrong MFA codes in a row", _job_links_and_lookup_indexes),
+    (6, "Task reviewers kept apart from completers; alert reviews per case; one owner per case; rule evaluation counts", _reviews_owners_and_rule_evaluations),
+    (7, "Temporary operator-set passwords; retired sources and intake integrations; grants withdrawn by the client", _temporary_passwords_and_retirements),
+    (8, "Response time excluded while a case was closed; no case member recorded as analyst", _excluded_response_time_and_case_members),
+    (
+        9,
+        "Rule conditions on labelled file hashes compare the hashes field; the built-in audit log clearing rule's ATT&CK technique; "
+        "the kind of each sign-in limiter attempt",
+        _rule_hashes_and_techniques,
+    ),
 ]
 
 

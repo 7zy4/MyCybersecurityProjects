@@ -6,11 +6,12 @@ from typing import Any
 from flask import Blueprint, Response, jsonify, render_template, request
 from markupsafe import Markup
 
+from .api_contract import answers, integer, query, request_body, structure, text
 from .audit import record_audit
 from .autopsy_domain import custody, touch_case
 from .autopsy_pipeline import visibility_sql
 from .case_counts import consistent_read
-from .case_states import NO_NEW_WORK
+from .case_states import NO_NEW_WORK, SQL_NO_NEW_WORK
 from .case_titles import localized_case_title
 from .cases import _case_row
 from .db import get_db, transaction
@@ -23,117 +24,120 @@ quick_reports_api = Blueprint("quick_reports", __name__)
 QUICK_REPORT_QUESTIONS: list[dict[str, Any]] = [
     {
         "id": "incident_classification",
-        "label": "1. تصنيف الحادثة (Incident Classification)",
+        "label": "1. تصنيف الحادثة (Incident classification)",
         "default": "",
         "options": [
             {"value": "phishing_bec", "label": "تصيد احتيالي / انتحال بريد (Phishing / BEC)"},
-            {"value": "malware_execution", "label": "برمجية خبيثة / ملف مشبوه (Malware / Suspicious File)"},
-            {"value": "unauthorized_access", "label": "وصول غير مصرح / تخمين كلمات مرور (Unauthorized Access / Brute Force)"},
-            {"value": "web_application_attack", "label": "هجوم على تطبيق ويب / استغلال ثغرة (Web Attack / Exploitation)"},
-            {"value": "ransomware_sabotage", "label": "فدية / تخريب أو مسح سجلات (Ransomware / Log Tampering)"},
-            {"value": "data_exfiltration", "label": "تسريب بيانات أو اتصال C2 مشبوه (Data Exfiltration / C2)"},
-            {"value": "policy_violation_recon", "label": "استطلاع شبكي / مخالفة سياسة أمنية (Reconnaissance / Policy Violation)"},
-            {"value": "benign_activity", "label": "نشاط تشغيلي سليم / فحص مصرح (Authorized / Benign Activity)"},
-            {"value": "undetermined_pending_evidence", "label": "لم يتحدد التصنيف بعد (Classification Pending Evidence)"},
+            {"value": "malware_execution", "label": "برمجية خبيثة / ملف مشبوه (Malware / suspicious file)"},
+            {"value": "unauthorized_access", "label": "وصول غير مصرح / تخمين كلمات مرور (Unauthorized access / brute force)"},
+            {"value": "web_application_attack", "label": "هجوم على تطبيق ويب / استغلال ثغرة (Web attack / exploitation)"},
+            {"value": "ransomware_sabotage", "label": "فدية / تخريب أو مسح سجلات (Ransomware / log tampering)"},
+            {"value": "data_exfiltration", "label": "تسريب بيانات أو اتصال C2 مشبوه (Data exfiltration / C2)"},
+            {"value": "policy_violation_recon", "label": "استطلاع شبكي / مخالفة سياسة أمنية (Reconnaissance / policy violation)"},
+            {"value": "benign_activity", "label": "نشاط تشغيلي سليم / فحص مصرح (Authorized / benign activity)"},
+            {"value": "undetermined_pending_evidence", "label": "لم يتحدد التصنيف بعد (Classification pending evidence)"},
         ],
     },
     {
         "id": "initial_vector",
-        "label": "2. مدخل الهجوم أو مصدر التنبيه (Initial Vector & Source)",
+        "label": "2. مدخل الهجوم أو مصدر التنبيه (Initial vector and source)",
         "default": "",
         "options": [
-            {"value": "email_attachment_or_link", "label": "مرفق أو رابط في بريد إلكتروني (Email Attachment / Link)"},
-            {"value": "siem_builtin_rule", "label": "تنبيه قواعد SIEM المدمجة (Built-in SIEM Detection Rule)"},
-            {"value": "watchlist_ioc_match", "label": "تطابق مع قائمة مراقبة IPs/الإيميلات المشبوهة (Watchlist IOC Match)"},
-            {"value": "external_web_endpoint", "label": "واجهة ويب أو خدمة مواجهة للإنترنت (Public Web / API Endpoint)"},
-            {"value": "endpoint_process_activity", "label": "نشاط مشبوه على جهاز طرفي أو خادم (Endpoint / Server Process)"},
-            {"value": "identity_vpn_login", "label": "تسجيل دخول هوية أو VPN (Identity / VPN Authentication)"},
-            {"value": "ctf_or_offline_log_pack", "label": "حزمة سجلات خارجية / فرز سريع خارج الدوام (Offline Log Pack / Rapid Triage)"},
+            {"value": "email_attachment_or_link", "label": "مرفق أو رابط في بريد إلكتروني (Email attachment / link)"},
+            {"value": "siem_builtin_rule", "label": "تنبيه قواعد SIEM المدمجة (Built-in SIEM detection rule)"},
+            {"value": "watchlist_ioc_match", "label": "تطابق مع قائمة مراقبة IPs/الإيميلات المشبوهة (Watchlist IOC match)"},
+            {"value": "external_web_endpoint", "label": "واجهة ويب أو خدمة مواجهة للإنترنت (Public web / API endpoint)"},
+            {"value": "endpoint_process_activity", "label": "نشاط مشبوه على جهاز طرفي أو خادم (Endpoint / server process)"},
+            {"value": "identity_vpn_login", "label": "تسجيل دخول هوية أو VPN (Identity / VPN authentication)"},
+            {"value": "ctf_or_offline_log_pack", "label": "حزمة سجلات خارجية / فرز سريع خارج الدوام (Offline log pack / rapid triage)"},
         ],
     },
     {
         "id": "triage_verdict",
-        "label": "3. حكم الفرز والتحقيق الأولي (Triage Determination)",
+        "label": "3. حكم الفرز والتحقيق الأولي (Triage determination)",
         "default": "",
         "options": [
-            {"value": "confirmed_true_positive", "label": "حادثة أمنية مؤكدة (Confirmed True Positive)"},
-            {"value": "suspicious_needs_deep_forensics", "label": "اشتباه مرتفع يتطلب أدوات جنائية ثقيلة (Suspicious - Needs Deep Forensics)"},
-            {"value": "benign_true_positive", "label": "تنبيه صحيح لنشاط مصرح به (Benign True Positive / Authorized)"},
-            {"value": "false_positive", "label": "إنذار كاذب / ضجيج قاعدة (False Positive)"},
-            {"value": "undetermined_pending_evidence", "label": "غير محدد بانتظار أدلة إضافية (Undetermined - Awaiting Evidence)"},
+            {"value": "confirmed_true_positive", "label": "حادثة أمنية مؤكدة (Confirmed true positive)"},
+            {"value": "suspicious_needs_deep_forensics", "label": "اشتباه مرتفع يتطلب أدوات جنائية ثقيلة (Suspicious - needs deep forensics)"},
+            {"value": "benign_true_positive", "label": "تنبيه صحيح لنشاط مصرح به (Benign true positive / authorized)"},
+            {"value": "false_positive", "label": "إيجابي كاذب / ضجيج قاعدة (False positive)"},
+            {"value": "undetermined_pending_evidence", "label": "غير محدد بانتظار أدلة إضافية (Undetermined - awaiting evidence)"},
         ],
     },
     {
         "id": "impact_scope",
-        "label": "4. نطاق التأثير المرصود (Observed Impact Scope)",
+        "label": "4. نطاق التأثير المرصود (Observed impact scope)",
         "default": "",
         "options": [
-            {"value": "no_compromise_blocked", "label": "لم يحدث اختراق - تم الرصد أو الإحباط مبكرًا (Blocked / No Compromise)"},
-            {"value": "single_user_or_host", "label": "محصور في مستخدم واحد أو جهاز واحد (Single User / Host)"},
-            {"value": "multiple_hosts_or_accounts", "label": "ممتد لعدة أجهزة أو حسابات داخلية (Multiple Hosts / Accounts)"},
-            {"value": "critical_server_or_domain", "label": "يمس خادمًا حساسًا أو البنية التحتية للهوية (Critical Server / Identity Infra)"},
-            {"value": "scope_under_assessment", "label": "قيد الحصر الميداني الأولي (Scope Under Assessment)"},
+            {"value": "no_compromise_blocked", "label": "لم يحدث اختراق - تم الرصد أو الإحباط مبكرًا (Blocked / no compromise)"},
+            {"value": "single_user_or_host", "label": "محصور في مستخدم واحد أو جهاز واحد (Single user / host)"},
+            {"value": "multiple_hosts_or_accounts", "label": "ممتد لعدة أجهزة أو حسابات داخلية (Multiple hosts / accounts)"},
+            {"value": "critical_server_or_domain", "label": "يمس خادمًا حساسًا أو البنية التحتية للهوية (Critical server / identity infrastructure)"},
+            {"value": "scope_under_assessment", "label": "قيد الحصر الميداني الأولي (Scope under assessment)"},
         ],
     },
     {
         "id": "data_exposure",
-        "label": "5. تأثر البيانات الحساسة (Sensitive Data Exposure)",
+        "label": "5. تأثر البيانات الحساسة (Sensitive data exposure)",
         "default": "",
         "options": [
-            {"value": "none_observed", "label": "لا توجد مؤشرات تسريب بيانات (No Exposure Observed)"},
-            {"value": "credentials_at_risk", "label": "احتمالية انكشاف بيانات اعتماد تتطلب التدوير (Credentials at Risk)"},
-            {"value": "internal_business_data", "label": "وصول محتمل لبيانات عمل داخلية (Internal Data Accessed)"},
-            {"value": "confirmed_exfiltration", "label": "مؤشرات تسريب بيانات خارج الشبكة (Confirmed Exfiltration Indicators)"},
-            {"value": "not_applicable", "label": "غير منطبق على طبيعة التنبيه (Not Applicable)"},
+            {"value": "none_observed", "label": "لا توجد مؤشرات تسريب بيانات (No exposure observed)"},
+            {"value": "credentials_at_risk", "label": "احتمالية انكشاف بيانات اعتماد تتطلب التدوير (Credentials at risk)"},
+            {"value": "internal_business_data", "label": "وصول محتمل لبيانات عمل داخلية (Internal data accessed)"},
+            {"value": "confirmed_exfiltration", "label": "مؤشرات تسريب بيانات خارج الشبكة (Confirmed exfiltration indicators)"},
+            {"value": "not_applicable", "label": "غير منطبق على طبيعة التنبيه (Not applicable)"},
         ],
     },
     {
         "id": "file_and_email_assessment",
-        "label": "6. نتيجة الفحص الساكن للملفات والبريد (File & Email Static Assessment)",
+        "label": "6. نتيجة الفحص الساكن للملفات والبريد (File and email static assessment)",
         "default": "",
         "options": [
-            {"value": "malicious_artifact_identified", "label": "رُصد ملف/مرفق خبيث أو متنكر بالفحص الساكن (Malicious / Disguised Artifact)"},
-            {"value": "suspicious_headers_or_links", "label": "انتحال مرسل أو روابط تصيد مشبوهة في البريد (Spoofed Headers / Phishing URLs)"},
-            {"value": "static_clean_needs_sandbox", "label": "الفحص الساكن منخفض الإشارة ويتطلب Sandbox معزول (Needs Dynamic Sandbox)"},
-            {"value": "no_files_involved", "label": "لا يتضمن التحقيق ملفات أو رسائل بريد (No Files / Emails Involved)"},
+            {"value": "malicious_artifact_identified", "label": "رُصد ملف/مرفق خبيث أو متنكر بالفحص الساكن (Malicious / disguised artifact)"},
+            {"value": "suspicious_headers_or_links", "label": "انتحال مرسل أو روابط تصيد مشبوهة في البريد (Spoofed headers / phishing URLs)"},
+            {"value": "static_clean_needs_sandbox", "label": "الفحص الساكن منخفض الإشارة ويتطلب Sandbox معزول (Needs dynamic sandbox)"},
+            {"value": "no_files_involved", "label": "لا يتضمن التحقيق ملفات أو رسائل بريد (No files / emails involved)"},
         ],
     },
     {
         "id": "containment_status",
-        "label": "7. إجراء الاحتواء المنفذ (Containment Action Taken)",
+        "label": "7. إجراء الاحتواء المنفذ (Containment action taken)",
         "default": "",
         "options": [
-            {"value": "indicators_added_to_watchlist_and_block", "label": "أُضيفت المؤشرات لقائمة المراقبة وأوصي بالحظر الفوري (Watchlisted & Block Requested)"},
-            {"value": "host_isolated_or_account_disabled", "label": "تم عزل الجهاز أو تجميد الحساب المتأثر (Host Isolated / Account Disabled)"},
-            {"value": "monitoring_enhanced", "label": "تعزيز المراقبة دون حاجة لعزل فوري (Enhanced Monitoring)"},
-            {"value": "pending_manager_authorization", "label": "بانتظار توجيه واعتماد مدير الأمن السيبراني (Pending Cybersecurity Manager Approval)"},
-            {"value": "no_action_needed", "label": "لا يلزم إجراء احتواء (No Containment Needed)"},
-            {"value": "not_performed_pending_evidence", "label": "لم يُنفذ احتواء بانتظار الأدلة (No Containment Performed - Awaiting Evidence)"},
+            {
+                "value": "indicators_added_to_watchlist_and_block",
+                "label": "أُضيفت المؤشرات لقائمة المراقبة وأوصي بالحظر الفوري (Watchlisted and block requested)",
+            },
+            {"value": "host_isolated_or_account_disabled", "label": "تم عزل الجهاز أو تجميد الحساب المتأثر (Host isolated / account disabled)"},
+            {"value": "monitoring_enhanced", "label": "تعزيز المراقبة دون حاجة لعزل فوري (Enhanced monitoring)"},
+            {"value": "pending_manager_authorization", "label": "بانتظار توجيه واعتماد مدير الأمن السيبراني (Pending cybersecurity manager approval)"},
+            {"value": "no_action_needed", "label": "لا يلزم إجراء احتواء (No containment needed)"},
+            {"value": "not_performed_pending_evidence", "label": "لم يُنفذ احتواء بانتظار الأدلة (No containment performed - awaiting evidence)"},
         ],
     },
     {
         "id": "recommended_next_step",
-        "label": "8. التوصية والخطوة التالية (Recommended Next Step)",
+        "label": "8. التوصية والخطوة التالية (Recommended next step)",
         "default": "",
         "options": [
-            {"value": "escalate_ir_deep_dive", "label": "تصعيد لفريق الاستجابة للحوادث للتحليل الجنائي العميق (Escalate to Deep DFIR)"},
-            {"value": "block_iocs_and_reset_credentials", "label": "حظر المؤشرات المشبوهة وإعادة تعيين كلمات المرور (Block IOCs & Reset Credentials)"},
-            {"value": "tune_detection_rule", "label": "ضبط قاعدة الكشف لتقليل الضجيج (Tune Detection Rule)"},
-            {"value": "close_after_manager_review", "label": "إغلاق القضية بعد مراجعة واعتماد المدير (Close After Manager Review)"},
+            {"value": "escalate_ir_deep_dive", "label": "تصعيد لفريق الاستجابة للحوادث للتحليل الجنائي العميق (Escalate to deep DFIR)"},
+            {"value": "block_iocs_and_reset_credentials", "label": "حظر المؤشرات المشبوهة وإعادة تعيين كلمات المرور (Block IOCs and reset credentials)"},
+            {"value": "tune_detection_rule", "label": "ضبط قاعدة الكشف لتقليل الضجيج (Tune detection rule)"},
+            {"value": "close_after_manager_review", "label": "إغلاق القضية بعد مراجعة واعتماد المدير (Close after manager review)"},
             {
                 "value": "collect_and_validate_evidence",
-                "label": "جمع الأدلة والتحقق منها قبل اتخاذ قرار الاستجابة (Collect and Validate Evidence Before Response)",
+                "label": "جمع الأدلة والتحقق منها قبل اتخاذ قرار الاستجابة (Collect and validate evidence before response)",
             },
         ],
     },
     {
         "id": "urgency_level",
-        "label": "9. أولوية التصعيد الإداري (Manager Escalation Priority)",
+        "label": "9. أولوية التصعيد الإداري (Manager escalation priority)",
         "default": "",
         "options": [
-            {"value": "immediate_p1", "label": "فورية وحرجة (P1 - Immediate Executive Action)"},
-            {"value": "high_p2", "label": "عالية خلال المناوبة الحالية (P2 - High Shift Priority)"},
-            {"value": "routine_p3", "label": "اعتيادية للمراجعة والتوثيق (P3 - Routine Manager Review)"},
+            {"value": "immediate_p1", "label": "فورية وحرجة (P1 - Immediate executive action)"},
+            {"value": "high_p2", "label": "عالية خلال المناوبة الحالية (P2 - High shift priority)"},
+            {"value": "routine_p3", "label": "اعتيادية للمراجعة والتوثيق (P3 - Routine manager review)"},
             {"value": "informational_p4", "label": "للعلم والإغلاق (P4 - Informational)"},
         ],
     },
@@ -145,6 +149,12 @@ MANAGER_DECISIONS = {"approved", "needs_followup", "closed"}
 QUICK_REPORT_ALERT_LIMIT = 20
 QUICK_REPORT_NOTE_LIMIT = 10
 QUICK_REPORT_TEXT_LIMIT = 2000
+# The body the analyst saves or escalates: every question answered from its list, and a short note.
+QUICK_REPORT = {
+    "answers": structure({question: text(choices=options) for question, options in QUESTION_OPTION_MAP.items()}, required=QUESTION_OPTION_MAP),
+    "executive_note": text(280, nullable=True, description="Direction-control characters are removed before the length is checked"),
+    "case_version": integer(description="The case's current version; a different one is refused with 409"),
+}
 
 
 def migrate(connection: sqlite3.Connection) -> None:
@@ -291,14 +301,19 @@ def _shared_evidence_notes(case_row: sqlite3.Row) -> tuple[list[dict[str, Any]],
 
 
 def _collect_case_auto_summary(case_row: sqlite3.Row) -> dict[str, Any]:
+    from .watchlist import WATCHLIST_MARKER, match_view
+
     case_id = int(case_row["id"])
     db = get_db()
-    owner_row = db.execute(
-        "SELECT COALESCE(socify_user_name(name,name_ar,name_en), email) AS name, role FROM users WHERE id = ?", (case_row["assignee"] or case_row["creator"],)
-    ).fetchone()
+    # The person responsible is the case's assignee: a case nobody owns is reported unassigned, never as its creator's.
+    owner_row = (
+        db.execute("SELECT COALESCE(socify_user_name(name,name_ar,name_en), email) AS name, role FROM users WHERE id = ?", (case_row["assignee"],)).fetchone()
+        if case_row["assignee"] is not None
+        else None
+    )
     logs_count = int(db.execute("SELECT COUNT(*) FROM case_events WHERE case_id = ? AND active_event = 1", (case_id,)).fetchone()[0])
     alerts_rows = db.execute(
-        """SELECT a.id, a.alert_id, a.severity, a.reason, a.status, a.detected_at,
+        """SELECT a.id, a.alert_id, a.severity, a.reason, a.trace, a.status, a.detected_at,
                   review.payload AS review,review.changed_at AS reviewed_at
            FROM case_alerts ca
            JOIN alerts a ON a.id = ca.alert_id
@@ -308,6 +323,14 @@ def _collect_case_auto_summary(case_row: sqlite3.Row) -> dict[str, Any]:
         (case_id, case_row["workspace_id"], QUICK_REPORT_ALERT_LIMIT),
     ).fetchall()
     alerts_total = int(db.execute("SELECT COUNT(*) FROM case_alerts WHERE case_id = ?", (case_id,)).fetchone()[0])
+    # Counted over every alert of the case, as the alert count beside it is, not over the ones the report lists. A
+    # watchlist alert's reason starts with the marker socify.watchlist writes.
+    watchlist_total = int(
+        db.execute(
+            "SELECT COUNT(*) FROM case_alerts ca JOIN alerts a ON a.id = ca.alert_id WHERE ca.case_id = ? AND a.workspace_id = ? AND substr(a.reason, 1, ?) = ?",
+            (case_id, case_row["workspace_id"], len(WATCHLIST_MARKER), WATCHLIST_MARKER),
+        ).fetchone()[0]
+    )
 
     analysis_rows = db.execute(
         "SELECT id, payload, created_at FROM autopsy_records WHERE case_id = ? AND kind = 'analysis' ORDER BY id DESC LIMIT 20",
@@ -347,6 +370,8 @@ def _collect_case_auto_summary(case_row: sqlite3.Row) -> dict[str, Any]:
     alerts = []
     for row in alerts_rows:
         item = dict(row)
+        # A watchlist alert's reason is a fixed English sentence: the report puts what it matched in its own words.
+        item["watchlist_match"] = match_view(item.pop("trace"))
         review = json.loads(item.pop("review") or "{}")
         item["review"] = {
             "verdict": _report_excerpt(review.get("verdict", "undetermined"), 30),
@@ -355,7 +380,7 @@ def _collect_case_auto_summary(case_row: sqlite3.Row) -> dict[str, Any]:
         }
         alerts.append(item)
     evidence_notes, evidence_notes_count = _shared_evidence_notes(case_row)
-    watchlist_alerts = [r for r in alerts if str(r["reason"]).startswith("[Watchlist Match]")]
+    watchlist_alerts = [r for r in alerts if str(r["reason"]).startswith(WATCHLIST_MARKER)]
     return {
         "case": {
             "id": case_id,
@@ -376,13 +401,14 @@ def _collect_case_auto_summary(case_row: sqlite3.Row) -> dict[str, Any]:
         "evidence_notes": evidence_notes,
         "evidence_notes_count": evidence_notes_count,
         "evidence_notes_limit": QUICK_REPORT_NOTE_LIMIT,
-        "watchlist_hits_count": len(watchlist_alerts),
+        "watchlist_hits_count": watchlist_total,
         "watchlist_hits": watchlist_alerts,
         "static_triage_items": static_items,
     }
 
 
 @quick_reports_api.get("/api/cases/<int:case_id>/quick-report")
+@answers(200, 404)
 @require_permission("cases.read")
 @consistent_read
 def get_quick_report(case_id: int):
@@ -415,7 +441,9 @@ def _ai_suggestions(case_id: int) -> dict[str, str]:
 
 
 @quick_reports_api.put("/api/cases/<int:case_id>/quick-report")
+@answers(200, 400, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(QUICK_REPORT, required=("answers",))
 def save_quick_report(case_id: int):
     case = _case_row(case_id)
     if not case:
@@ -463,7 +491,9 @@ def save_quick_report(case_id: int):
 
 
 @quick_reports_api.post("/api/cases/<int:case_id>/quick-report/escalate")
+@answers(200, 400, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(QUICK_REPORT, optional=True, description="Without answers the report saved before is escalated as it stands")
 def escalate_quick_report(case_id: int):
     from .autopsy_reports import STATES, record_case_transition
 
@@ -534,14 +564,44 @@ def escalate_quick_report(case_id: int):
     return jsonify({"report": _report_view(updated_row)}), 200
 
 
+# Reports a page of the escalated-reports inbox holds by default and at most.
+INBOX_PAGE, INBOX_PAGE_MAX = 25, 100
+
+
 @quick_reports_api.get("/api/reports/escalated")
+@answers(200, 422)
+@query(
+    {
+        "page": integer(1, 1000000, default=1),
+        "page_size": integer(1, INBOX_PAGE_MAX, default=INBOX_PAGE),
+        "include_closed": text(description="1 also lists reports whose case takes no new work (closed, canceled or a false positive)"),
+    }
+)
 @require_permission("cases.read")
 def list_escalated_reports():
     from .soc_insights import authorized_cases
 
+    try:
+        page = int(request.args.get("page", 1))
+        page_size = int(request.args.get("page_size", INBOX_PAGE))
+        if not 1 <= page <= 1000000 or not 1 <= page_size <= INBOX_PAGE_MAX:
+            raise ValueError
+    except ValueError:
+        return error_response("INVALID_PAGINATION", "قيم الترقيم غير صالحة", 422)
+    # The inbox is a work list: a report whose case takes no new work (closed, cancelled, a false positive) needs nothing
+    # from the manager, so it is listed only when asked for; the case page still shows it.
+    include_closed = request.args.get("include_closed") == "1"
     # The cases every case list shows the person: their membership, batches they may open, the session's selection and,
     # when the team requires it, approval.
     scope, scope_args = authorized_cases()
+    where = f"qr.workspace_id = ? AND qr.status IN ('escalated', 'acknowledged') AND {scope}"
+    if not include_closed:
+        where += f" AND c.status NOT IN {SQL_NO_NEW_WORK}"
+    total = int(
+        get_db()
+        .execute(f"SELECT COUNT(*) FROM case_quick_reports qr JOIN incident_cases c ON c.id = qr.case_id WHERE {where}", (workspace_id(), *scope_args))
+        .fetchone()[0]
+    )
     rows = (
         get_db()
         .execute(
@@ -550,10 +610,10 @@ def list_escalated_reports():
                FROM case_quick_reports qr
                JOIN incident_cases c ON c.id = qr.case_id
                LEFT JOIN users u ON u.id = COALESCE(qr.escalated_by, qr.prepared_by)
-               WHERE qr.workspace_id = ? AND qr.status IN ('escalated', 'acknowledged') AND {scope}
-               ORDER BY CASE WHEN qr.status = 'escalated' THEN 0 ELSE 1 END, qr.escalated_at DESC, qr.updated_at DESC
-               LIMIT 100""",
-            (workspace_id(), *scope_args),
+               WHERE {where}
+               ORDER BY CASE WHEN qr.status = 'escalated' THEN 0 ELSE 1 END, qr.escalated_at DESC, qr.updated_at DESC, qr.case_id DESC
+               LIMIT ? OFFSET ?""",
+            (workspace_id(), *scope_args, page_size, (page - 1) * page_size),
         )
         .fetchall()
     )
@@ -582,11 +642,29 @@ def list_escalated_reports():
                 "print_url": f"/cases/{row['case_id']}/quick-report/print",
             }
         )
-    return jsonify({"items": items, "total": len(items), "can_acknowledge": _is_manager_user()})
+    return jsonify(
+        {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "has_more": page * page_size < total,
+            "can_acknowledge": _is_manager_user(),
+        }
+    )
 
 
 @quick_reports_api.post("/api/cases/<int:case_id>/quick-report/acknowledge")
+@answers(200, 400, 403, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "decision": text(choices=MANAGER_DECISIONS, description="Read case-insensitively, surrounding spaces ignored"),
+        "comment": text(500, nullable=True),
+        "case_version": integer(description="The case's current version; required to close the case"),
+    },
+    required=("decision",),
+)
 def acknowledge_escalated_report(case_id: int):
     from .autopsy_reports import closure_readiness, record_case_transition
 
@@ -623,12 +701,21 @@ def acknowledge_escalated_report(case_id: int):
         existing = get_db().execute("SELECT * FROM case_quick_reports WHERE case_id = ?", (case_id,)).fetchone()
         if not existing:
             return error_response("QUICK_REPORT_MISSING", "لا يوجد تقرير سريع محفوظ لهذه القضية", 404)
+        if existing["status"] not in ("escalated", "acknowledged"):
+            # A draft is the analyst's unfinished work: deciding it would put a report nobody sent in the inbox. A case
+            # without an escalated report is closed through its normal transition.
+            return error_response("QUICK_REPORT_NOT_ESCALATED", "لم يُصعَّد التقرير السريع بعد", 409)
         if decision == "closed":
             readiness = closure_readiness(case)
             if not readiness["can_close"]:
                 return error_response("PERMISSION_DENIED", "إغلاق القضية يتطلب صلاحية الإغلاق", 403)
             if not readiness["ready"]:
                 return error_response("CASE_CLOSURE_INCOMPLETE", "أكمل متطلبات الإغلاق", 409, {"missing": readiness["missing"]})
+            from .containment import unsettled_refusal
+
+            refused = unsettled_refusal(case_id, "closed")
+            if refused is not None:
+                return refused
             record_case_transition(case_id, case, "closed", comment or "اعتماد إغلاق القضية بعد المراجعة")
         get_db().execute(
             """UPDATE case_quick_reports
@@ -642,7 +729,15 @@ def acknowledge_escalated_report(case_id: int):
         record_audit(get_db(), "acknowledge_quick_report", "case", case_id, details={"decision": decision})
         from .notifications import notify
 
-        notify([existing["escalated_by"]], "escalation_decided", workspace=int(case["workspace_id"]), case_id=case_id, actor=user_id)
+        # The person who escalated and the one who prepared the report (one may have left the team since); notify()
+        # leaves out the manager who decided, and each person is notified once.
+        notify(
+            {existing["escalated_by"], existing["prepared_by"]} - {None},
+            "escalation_decided",
+            workspace=int(case["workspace_id"]),
+            case_id=case_id,
+            actor=user_id,
+        )
 
     updated = get_db().execute("SELECT * FROM case_quick_reports WHERE case_id = ?", (case_id,)).fetchone()
     return jsonify({"report": _report_view(updated)}), 200
@@ -656,7 +751,12 @@ def _bilingual(value: object) -> str:
         language = request.headers.get("X-SOCify-Language", request.cookies.get("socify-language")) or request.accept_languages.best_match(
             ("ar", "en"), default="ar"
         )
-        return parts[2] if language == "en" else parts[1]
+        if language != "en":
+            return parts[1]
+        # A question's number («1. ») belongs to both halves, so the English one keeps it ("1. Incident classification"),
+        # as the quick report form and the investigation report show it.
+        number = re.match(r"\d+\.\s", parts[1])
+        return (number.group(0) if number else "") + parts[2]
     return raw
 
 
@@ -704,9 +804,17 @@ def print_quick_report(case_id: int):
 
     if not report:
         return error_response("REPORT_ANSWERS_REQUIRED", "احفظ إجابات التحقيق قبل طباعة التقرير", 409)
-    from .autopsy_report_render import ENUM_LABELS, network_report_content, report_table
+    from .autopsy_report_render import (
+        ENUM_LABELS,
+        FIELD_ENUM_LABELS,
+        MANAGER_DECISION_LABELS,
+        QUICK_REPORT_STATUS_LABELS,
+        network_report_content,
+        report_table,
+    )
     from .content_inspection import inspection_snapshot
     from .network_insights import telemetry_report
+    from .watchlist import ATTACHMENT_WORDS, INDICATOR_WORDS, NOTE_WORDS
 
     try:
         inspected = inspection_snapshot(get_db(), case_id, case["workspace_id"])
@@ -738,15 +846,20 @@ def print_quick_report(case_id: int):
         cmeta=cmeta,
         summary=summary,
         report=report,
-        status_label={"draft": "مسودة", "escalated": "أُحيل للمراجعة", "acknowledged": "تمت المراجعة"}.get(report["status"], report["status"]),
+        status_label=QUICK_REPORT_STATUS_LABELS.get(report["status"], report["status"]),
         status_tone=_badge_tone(report["status"]),
-        manager_label={"approved": "معتمد", "needs_followup": "يتطلب متابعة", "closed": "تم الحل"}.get(report["manager_decision"], ""),
+        manager_label=MANAGER_DECISION_LABELS.get(report["manager_decision"], ""),
         generated_at=iso_now()[:19].replace("T", " "),
         inspected=inspected_tables,
         telemetry_sections=telemetry_sections,
         bilingual=_bilingual,
-        label=lambda value: ENUM_LABELS.get(value, value),
+        # The page words a case status, severities and verdicts; a case status reads as the case screen words it, so an
+        # open case is «فرز أولي» here too (the report snapshot words it the same way).
+        label=lambda value: FIELD_ENUM_LABELS["case_status"].get(value) or ENUM_LABELS.get(value, value),
         tone=_badge_tone,
+        indicator_words=INDICATOR_WORDS,
+        note_words=NOTE_WORDS,
+        attachment_words=ATTACHMENT_WORDS,
     )
     response = Response(document, status=200, mimetype="text/html; charset=utf-8")
     # The page carries case evidence: never kept by a shared or browser cache.

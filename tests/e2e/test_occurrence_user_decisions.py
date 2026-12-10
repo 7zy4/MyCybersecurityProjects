@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,18 +17,9 @@ from tests.e2e.test_review_workflow import review_session
 from tests.e2e.test_scope_continuity_decision_journeys import save_note, stored_logs
 
 ARTIFACTS = Path("artifacts/e2e/occurrence-user")
-PRODUCTION = (
-    "socify/event_identity.py",
-    "socify/autopsy_ingestion.py",
-    "socify/ingestion.py",
-    "socify/events.py",
-    "socify/autopsy_reports.py",
-    "static/autopsy_data.js",
-    "static/autopsy.js",
-)
 GOALS = {
-    "AFTER-40": "Retain conflicting provider observations under one identifier and prepare a qualified new report snapshot without rewriting earlier facts.",
-    "AFTER-41": "Review and export a shared event through my permitted origin, lose that origin safely, and resume after explicit restoration.",
+    "occurrence-conflicting-observations": "Retain conflicting provider observations under one identifier and prepare a qualified new report snapshot without rewriting earlier facts.",
+    "occurrence-origin-scope": "Review and export a shared event through my permitted origin, lose that origin safely, and resume after explicit restoration.",
 }
 
 
@@ -38,37 +28,9 @@ def occurrence_session(app, monkeypatch, language, scenario):
     folder = ARTIFACTS / "attempts" / f"{scenario}-{language}-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}"
     folder.mkdir(parents=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", folder)
-    try:
-        with review_session(app, language, scenario) as (j, manager, result):
-            result.update(
-                plan_id=scenario,
-                goal=GOALS[scenario],
-                human_participants=0,
-                semantic_conditions=1,
-                interpretation_kind="Scripted simulated task with visible evidence; not a human comprehension study",
-                initial_interpretation=None,
-                checked_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),  # noqa: S603,S607
-                production_hashes={name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in PRODUCTION},
-                evidence_folder=str(folder),
-                setup_provenance="Isolated seeded accounts and harmless provider exports; user actions use visible controls. Read-only service checks assess retained facts and access.",
-                native_output_claim=False,
-            )
-            try:
-                yield j, manager, result, folder
-                result["outcome_classification"] = "completed simulated decision"
-            except Exception as error:
-                result["outcome_classification"] = "product failure" if "PRODUCT:" in str(error) else "unclassified failure pending review"
-                raise
-            finally:
-                result["production_hashes_after"] = {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in PRODUCTION}
-    finally:
-        path = folder / f"{scenario}-{language}.json"
-        if path.exists():
-            saved = json.loads(path.read_text(encoding="utf-8"))
-            row = {key: saved.get(key) for key in ("scenario", "language", "status", "outcome_classification", "error", "checked_revision")}
-            row["evidence"] = str(path)
-            with (ARTIFACTS / "attempt-ledger.jsonl").open("a", encoding="utf-8") as output:
-                output.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with review_session(app, language, scenario) as (j, manager, result):
+        result["goal"] = GOALS[scenario]
+        yield j, manager, result, folder
 
 
 def observation(**changes):
@@ -127,7 +89,7 @@ def preserve_as_evidence(j, title):
 
 def original(j, filename):
     row = j.page.get_by_role("row").filter(has=j.page.get_by_role("cell", name=filename, exact=True))
-    link = row.get_by_role("link", name=j.text("تنزيل الأصل"), exact=True)
+    link = row.get_by_role("link", name=j.row_action("تنزيل الأصل"), exact=True)
     href = link.get_attribute("href")
     with j.page.expect_download() as downloaded:
         link.click()
@@ -172,7 +134,7 @@ def read_snapshot_note(j, note):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_corrected_provider_facts_remain_distinct_and_support_a_qualified_report(app, monkeypatch, language):
-    with occurrence_session(app, monkeypatch, language, "AFTER-40") as (j, _manager, result, folder):
+    with occurrence_session(app, monkeypatch, language, "occurrence-conflicting-observations") as (j, _manager, result, folder):
         first = observation()
         first_job, first_bytes = upload(j, "gateway-before.json", first)
         before = stored_logs(j)
@@ -240,7 +202,6 @@ def test_corrected_provider_facts_remain_distinct_and_support_a_qualified_report
                 "Both changed source observations retained",
                 "Earlier alert, original and snapshot unchanged",
                 "Qualified new report snapshot prepared from both receipts",
-                "No native PDF or closure claimed",
             ],
         )
 
@@ -248,7 +209,7 @@ def test_corrected_provider_facts_remain_distinct_and_support_a_qualified_report
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_shared_event_keeps_only_permitted_origin_through_revocation_and_restoration(app, monkeypatch, language):
-    with occurrence_session(app, monkeypatch, language, "AFTER-41") as (j, manager, result, folder):
+    with occurrence_session(app, monkeypatch, language, "occurrence-origin-scope") as (j, manager, result, folder):
         case_id, case_url = j.case_id, j.case_url
         analyst_name = j.page.evaluate("state.user.name")
         manager.login("manager@socify.local")
@@ -296,7 +257,9 @@ def test_shared_event_keeps_only_permitted_origin_through_revocation_and_restora
         denied_original = j.page.request.get(j.base + original_url)
         denied_event = j.page.request.get(f"{j.base}/api/cases/{case_id}/logs/{viewed['id']}")
         empty_export = j.page.request.get(j.base + export_url)
-        assert denied_original.status in {403, 404} and denied_event.status in {403, 404}
+        # With no batch left to them, the file and the record are as unknown as ones that never existed.
+        assert (denied_original.status, denied_original.json()["error"]["code"]) == (404, "IMPORT_NOT_FOUND")
+        assert (denied_event.status, denied_event.json()["error"]["code"]) == (404, "EVENT_NOT_FOUND")
         assert empty_export.status == 200 and empty_export.json() == [], "PRODUCT: a saved export URL exposed an unauthorized occurrence"
         capture(j, folder, "all-occurrences-withheld")
         result["revocation_oracle"] = {"original_status": denied_original.status, "event_status": denied_event.status, "export_count": len(empty_export.json())}
@@ -325,7 +288,6 @@ def test_shared_event_keeps_only_permitted_origin_through_revocation_and_restora
             allowed_receipt=allowed_job["id"],
             restricted_receipt_oracle=hidden_job["id"],
             source_hashes={"allowed": allowed_hash, "restricted": hidden_hash},
-            permission_scope="Partial batch review/export only; no partial investigation note or report claimed",
             outcomes=[
                 "One shared event presented through the permitted receipt",
                 "Original bytes and export provenance remain scoped",

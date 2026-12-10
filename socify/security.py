@@ -17,7 +17,7 @@ from flask import current_app, g, jsonify, redirect, request, session, url_for
 
 from .db import get_db
 from .outbound import resolve_external_target
-from .timeutils import iso_now, utc_now
+from .timeutils import iso_now, iso_stamp, utc_now
 from .validation import ValidationError
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {
@@ -149,7 +149,8 @@ def redact(value: object) -> object:
 
 
 def _touch_session(record, now: str) -> None:
-    cutoff = (utc_now() - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    # Fixed-width like the stored stamp it is compared with as text (socify.timeutils.iso_stamp).
+    cutoff = iso_stamp(utc_now() - timedelta(minutes=1))
     if record["last_seen_at"] >= cutoff:
         return
     connection = get_db()
@@ -203,7 +204,7 @@ def _session_valid(user_id: int) -> bool:
             g.session_end_reason = "idle"
         return False
     idle = int(current_app.config.get("SESSION_IDLE_SECONDS") or 0)
-    if idle > 0 and record["last_seen_at"] <= (utc_now() - timedelta(seconds=idle)).isoformat().replace("+00:00", "Z"):
+    if idle > 0 and record["last_seen_at"] <= iso_stamp(utc_now() - timedelta(seconds=idle)):
         _end_idle_session(record)
         g.session_end_reason = "idle"
         return False
@@ -240,7 +241,7 @@ def load_principal(user_id: int) -> dict[str, Any] | None:
         get_db()
         .execute(
             "SELECT u.id, u.email, socify_user_name(u.name,u.name_ar,u.name_en) AS name, u.name AS account_name, u.name_ar, u.name_en, u.role, u.team, "
-            "u.workspace_id, u.leaderboard_opt_in, u.is_active, u.delegate_of FROM users u JOIN workspaces w ON w.id = u.workspace_id AND w.is_active = 1 "
+            "u.workspace_id, u.leaderboard_opt_in, u.is_active, u.delegate_of, u.must_change_password FROM users u JOIN workspaces w ON w.id = u.workspace_id AND w.is_active = 1 "
             "WHERE u.id = ? AND u.is_active = 1",
             (user_id,),
         )
@@ -328,6 +329,8 @@ def require_permission[F: Callable[..., Any]](permission: str) -> Callable[[F], 
                 return error_response("PERMISSION_DENIED", "ليست لديك الصلاحية اللازمة لهذا الإجراء", 403)
             return function(*args, **kwargs)
 
+        # Read by the API document generator, which lists the 403 this check can answer.
+        wrapped.permission = permission  # type: ignore[attr-defined]
         return cast(F, wrapped)
 
     return decorator
@@ -440,19 +443,42 @@ def verify_totp(secret: str, candidate: str, moment: int | None = None) -> bool:
     return matching_totp_counter(secret, candidate, moment) is not None
 
 
-def password_error(password: object) -> str | None:
-    if not isinstance(password, str) or not 12 <= len(password) <= 128:
-        return "يجب أن تتكون كلمة المرور من 12 إلى 128 محرفًا"
+def password_error(password: object, *, email: object = None, name: object = None, team: object = None) -> str | None:
+    """Why ``password`` cannot be used, or None. ``email``, ``name`` and ``team`` describe the account it is for, so a
+    password built from them is refused too (socify.password_policy); pass every one the caller knows."""
+    # The minimum and the distinct-character rule count the password without white space, the text every other rule
+    # reads (socify.password_policy.guessable): five letters padded with spaces to twelve would pass them all. The
+    # password is still stored, and checked at sign-in, exactly as typed; a pass phrase of words still passes.
+    if not isinstance(password, str):
+        return "يجب ألا تقل كلمة المرور عن 12 محرفًا دون احتساب المسافات"
+    letters = "".join(password.split())
+    if len(letters) < 12:
+        return "يجب ألا تقل كلمة المرور عن 12 محرفًا دون احتساب المسافات"
+    # The upper bound is the hash function's 72 bytes: 72 Latin letters, 36 Arabic ones. More than 128 characters is
+    # over it whatever they are, so such a value is refused before it is encoded.
+    if len(password) > 128:
+        return "يجب ألا تتجاوز كلمة المرور 72 بايت بترميز UTF-8"
     try:
         size = len(password.encode())
     except UnicodeError:
         return "كلمة المرور تحتوي ترميزًا غير صالح"
     if size > 72:
         return "يجب ألا تتجاوز كلمة المرور 72 بايت بترميز UTF-8"
-    normalized = password.casefold().strip()
+    normalized = letters.casefold()
     if normalized in {"password1234", "administrator", "socifypassword", "qwertyuiop12"} or len(set(normalized)) < 5:
         return "كلمة المرور شائعة أو سهلة التخمين"
-    return None
+    from .password_policy import guessable
+
+    return guessable(password, email=email, name=name, team=team)
+
+
+def password_context(user: dict[str, Any]) -> dict[str, object]:
+    """What password_error should know about a signed-in account (a principal from load_principal): its email, every
+    form of its name and its team's name, current and as it was when the person joined."""
+    names = " ".join(str(user.get(key) or "") for key in ("account_name", "name", "name_ar", "name_en"))
+    workspace = get_db().execute("SELECT name FROM workspaces WHERE id = ?", (user.get("workspace_id"),)).fetchone()
+    team = " ".join(str(value or "") for value in (user.get("team"), workspace["name"] if workspace else None))
+    return {"email": user.get("email"), "name": names, "team": team}
 
 
 def safe_external_endpoint(endpoint: str, allowed_hosts: set[str]) -> tuple[bool, str]:

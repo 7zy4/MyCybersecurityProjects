@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect
@@ -28,8 +29,11 @@ def files(j):
     j.settle()
 
 
-def upload(j, content=CONTENT, name="maintenance.txt", *, quarantine=False):
-    j.page.locator("input[name=sample]").set_input_files({"name": name, "mimeType": "application/octet-stream", "buffer": content})
+def upload(j, content: bytes | Path = CONTENT, name="maintenance.txt", *, quarantine=False):
+    """Choose the file and send it. ``content`` is the file's bytes, or the path of a file on disk for a large one."""
+    j.page.locator("input[name=sample]").set_input_files(
+        content if isinstance(content, Path) else {"name": name, "mimeType": "application/octet-stream", "buffer": content}
+    )
     if quarantine:
         j.click("button", "حجر العينة")
     else:
@@ -155,7 +159,7 @@ def test_sample_user_reads_results_and_recovers_from_failure(app, monkeypatch, l
         "file-rule-selection-retained",
     ],
 )
-def test_retained_file_edge_conditions(app, database, user_ids, language, scenario):
+def test_retained_file_edge_conditions(app, database, user_ids, tmp_path, language, scenario):
     if scenario == "file-rule-selection-retained":
         source = 'rule Retained_Marker { strings: $a = "RETAINED_MARKER" condition: $a }'
         validation = validate_yara(
@@ -205,7 +209,11 @@ def test_retained_file_edge_conditions(app, database, user_ids, language, scenar
             upload(j, quarantine=True)
             assert samples(j) == before and analyses(j) == []
         elif scenario == "file-oversized-recovery":
-            upload(j, b"x" * (10 * 1024 * 1024 + 1))
+            # From disk, not as a buffer: the browser reads a local file itself, while a 10 MiB buffer crosses Playwright's
+            # connection in one message, which a busy machine can hold past the action's timeout.
+            oversized = tmp_path / "maintenance.txt"
+            oversized.write_bytes(b"x" * (10 * 1024 * 1024 + 1))
+            upload(j, oversized)
             expect(j.page.locator(".sample-upload [role=alert]")).to_be_visible()
             assert samples(j) == []
             upload(j)

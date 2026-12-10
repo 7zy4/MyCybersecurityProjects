@@ -12,11 +12,17 @@ window.SOCifyTelemetry = (() => {
       autopsyModal(t("تفاصيل السجل","Event details"),node("pre",{dir:"auto",tabindex:0,"data-user-content":"true",text:JSON.stringify(event,null,2)}));
     } catch(error){handleError(error);}
   }
+  // Focus that was inside a redrawn result list (a pager button) and went with it is put back inside the new list.
+  function keepFocus(memory,results) {
+    if(memory&&results.isConnected&&(document.activeElement===document.body||!document.activeElement?.isConnected))restoreFocus(memory,results);
+  }
+  // Previous and Next with the page shown between them, as the other pagers say where the reader is.
   function pages(data,load) {
-    const nav=node("nav",{class:"pagination","aria-label":t("صفحات النتائج","Result pages")});
+    if(data.page<=1&&data.page*data.page_size>=data.total)return null;
+    const nav=node("nav",{class:"pagination","aria-label":t("صفحات النتائج","Result pages")},node("p",{"data-page-indicator":"",text:`${t("الصفحة","Page")} ${n(data.page)} / ${n(Math.max(1,Math.ceil(data.total/data.page_size)))}`}));
     if(data.page>1)nav.append(button(t("السابق","Previous"),()=>load(data.page-1)));
     if(data.page*data.page_size<data.total)nav.append(button(t("التالي","Next"),()=>load(data.page+1)));
-    return nav.childNodes.length?nav:null;
+    return nav;
   }
   async function network(caseId) {
     const root=node("div",{class:"telemetry-view"});
@@ -47,6 +53,7 @@ window.SOCifyTelemetry = (() => {
     }
     async function load(page=1) {
       const version=++generation;
+      const memory=rememberFocus(results);
       try {
         const data=await api(`/api/cases/${caseId}/network-insights?`+new URLSearchParams({page,q:search.value}));
         if(version!==generation)return;
@@ -54,12 +61,14 @@ window.SOCifyTelemetry = (() => {
         const counters=node("div",{class:"insight-counters"},[[t("الاتصالات","Connections"),data.connection_count],[t("أزواج الاتصال","Connection pairs"),data.pair_count],[t("اتصال دوري","Periodic connections"),data.periodic_count]].map(([label,value])=>node("div",{class:"insight-counter"},[node("span",{text:label}),node("strong",{text:n(value)})])));
         results.replaceChildren(counters,data.items.length?table([
           {label:t("المصدر","Source"),value:r=>text(r.source_ip)},
-          {label:t("الوجهة","Destination"),value:r=>button(r.destination_ip,()=>select(r),"ghost")},
+          // One destination can sit on several rows (other sources, other ports): the button names its whole row.
+          {label:t("الوجهة","Destination"),value:r=>autopsyRowAction(button(r.destination_ip,()=>select(r),"ghost"),`${t("من","from")} ${r.source_ip} ${t("المنفذ","port")} ${r.destination_port ?? "—"}`)},
           {label:t("المنفذ","Port"),value:r=>n(r.destination_port)},
           {label:t("الاتصالات","Connections"),value:r=>n(r.connection_count)},
           {label:t("النمط","Pattern"),value:r=>r.periodic?t("دوري","Periodic"):"—"},
         ],data.items):node("p",{class:"compact-empty",text:t("لا اتصالات","No connections")}));
         const nav=pages(data,load);if(nav)results.append(nav);
+        keepFocus(memory,results);
       }catch(error){handleError(error);}
     }
     form.addEventListener("submit",event=>{event.preventDefault();load();});
@@ -76,6 +85,7 @@ window.SOCifyTelemetry = (() => {
     let generation=0;
     async function load(page=1){
       const version=++generation;
+      const memory=rememberFocus(results);
       try{
         const data=await api(`/api/cases/${caseId}/endpoint-queries?`+new URLSearchParams({page,host:host.value.trim(),action:action.value}));
         if(version!==generation)return;
@@ -87,6 +97,7 @@ window.SOCifyTelemetry = (() => {
         results.replaceChildren(...items);
         if(!items.length)results.append(node("p",{class:"compact-empty",text:t("لا نتائج","No results")}));
         const nav=pages(data,load);if(nav)results.append(nav);
+        keepFocus(memory,results);
       }catch(error){handleError(error);}
     }
     form.addEventListener("submit",event=>{event.preventDefault();load();});

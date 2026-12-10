@@ -6,6 +6,7 @@ check accepts either a recent heartbeat or a job the worker is still leasing.
 """
 
 import os
+import signal
 import socket
 import sqlite3
 import time
@@ -18,6 +19,46 @@ WORKER_NAMES = ("import-worker", "autopsy-worker", "backup", "egress", "ai-worke
 
 # The job tables a worker leases, keyed by worker name: (table, state column).
 LEASED_JOBS = {"import-worker": ("ingestion_jobs", "status"), "autopsy-worker": ("autopsy_jobs", "state")}
+
+
+class StopRequest:
+    """A stop asked for by the container (SIGTERM on ``docker compose stop``, ``down`` or a restart; Ctrl+C in a terminal).
+
+    A worker never stops in the middle of a job: it finishes the one it holds (the import worker hands its file back at
+    the next committed batch, so another worker resumes it from there), writes its last heartbeat and leaves its loop.
+    Without this the stop signal killed it at once, mid-write, and its job waited for the lease to run out. The
+    services' stop_grace_period (docker-compose.yml) gives it the time. A second signal is not caught: a second Ctrl+C
+    (or SIGTERM) stops the worker at once, for the person who does not want to wait for the job in hand."""
+
+    def __init__(self) -> None:
+        self.requested = False
+        self._installed = False
+
+    def install(self) -> "StopRequest":
+        """Catch the stop signals; called from the worker's main thread, never from a test."""
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, self._ask)
+        self._installed = True
+        return self
+
+    def _ask(self, _signum, _frame) -> None:
+        self.requested = True
+        if self._installed:
+            # The next signal gets Python's own handling again: SIGINT raises KeyboardInterrupt, SIGTERM ends the process.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    def __call__(self) -> bool:
+        return self.requested
+
+    def wait(self, seconds: float, sleep=time.sleep) -> None:
+        """Wait up to ``seconds`` while idle, waking within a quarter of a second once a stop is asked for. The wait is
+        counted in the steps slept, so a test's stand-in for ``sleep`` returns at once."""
+        left = seconds
+        while left > 0 and not self.requested:
+            step = min(left, 0.25)
+            sleep(step)
+            left -= step
 
 
 def _busy(error: sqlite3.Error) -> bool:
@@ -77,9 +118,11 @@ def heartbeat_ages(connection: sqlite3.Connection) -> dict[str, float]:
 
 
 def worker_healthy(connection: sqlite3.Connection, name: str, max_age: float) -> bool:
-    """A recent heartbeat, or a job the reporting worker still holds an unexpired lease on."""
-    row = connection.execute("SELECT instance, last_beat_at FROM worker_heartbeats WHERE name = ?", (name,)).fetchone()
-    if row is None:
+    """A recent heartbeat, or a job the reporting worker still holds an unexpired lease on. A worker whose last beat
+    says it stopped (``stopped``, written as it leaves its loop) is not running, however recent that beat is; its state
+    tells it apart from one that died without a word."""
+    row = connection.execute("SELECT instance, last_beat_at, state FROM worker_heartbeats WHERE name = ?", (name,)).fetchone()
+    if row is None or row[2] == "stopped":
         return False
     if (utc_now() - parse_timestamp(row[1])).total_seconds() <= max_age:
         return True

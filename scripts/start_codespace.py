@@ -23,7 +23,9 @@ def main() -> None:
     app = create_app()
     with local_worker_services(app.config):
         if sys.platform == "win32":
-            app.run(host=os.environ.get("SOCIFY_HOST", "127.0.0.1"), port=int(os.environ.get("SOCIFY_PORT", "5001")))
+            # load_environment has settled the port (5000 unless set), the one the trusted Codespace host and the
+            # forwarded port name; a default of its own here could only ever disagree with them.
+            app.run(host=os.environ.get("SOCIFY_HOST", "127.0.0.1"), port=int(os.environ["SOCIFY_PORT"]))
         else:
             from gunicorn.app.wsgiapp import WSGIApplication
 

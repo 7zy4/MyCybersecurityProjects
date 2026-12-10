@@ -102,8 +102,8 @@ def capture_result(j, dialog, result):
     assert dialog.evaluate("e=>e.scrollWidth <= e.clientWidth")
     for table in dialog.locator("table").all():
         assert table.evaluate("e=>e.scrollWidth <= e.clientWidth")
-    if dialog.get_by_role("button", name=j.text("عرض السجل"), exact=True).count():
-        evidence = dialog.get_by_role("button", name=j.text("عرض السجل"), exact=True).first
+    if dialog.get_by_role("button", name=j.row_action("عرض السجل")).count():
+        evidence = dialog.get_by_role("button", name=j.row_action("عرض السجل")).first
         evidence.scroll_into_view_if_needed()
         expect(evidence).to_be_in_viewport(ratio=1)
         dialog.evaluate("e=>e.scrollTop=0")
@@ -124,7 +124,19 @@ def test_analyst_follows_retained_log_analysis(app, language, scenario):
             j.page.reload()
             j.settle()
             j.click("button", "متابعة الفحص")
+        job_dialog = j.page.get_by_role("dialog").last
+        state_label = "s => autopsyDetectionState(s)"
+        if scenario == "detection-readable-result":
+            # The dialog's status line is one element, read out as the scan moves on, and a control that leaves with the
+            # change hands focus to the dialog rather than the page.
+            status = job_dialog.locator(".detection-job > [role=status]")
+            expect(status).to_have_text(j.page.evaluate(state_label, "queued"))
+            status.evaluate("element => { element.dataset.kept = 'yes'; }")
+            job_dialog.get_by_role("button", name=j.row_action("إلغاء المعالجة")).focus()
         result["observed_job"] = finish(j, app, identifier)
+        if scenario == "detection-readable-result":
+            expect(job_dialog.locator(".detection-job > [role=status][data-kept=yes]")).to_have_text(j.page.evaluate(state_label, "completed"))
+            assert job_dialog.evaluate("dialog => dialog.contains(document.activeElement)")
         dialog = j.page.get_by_role("dialog").last
         j.click("button", "عرض النتيجة", dialog)
         dialog = j.page.get_by_role("dialog").last
@@ -246,7 +258,7 @@ def test_analyst_completes_analysis_under_changed_conditions(app, language, scen
             j.click("button", "إغلاق", dialog)
             j.page.reload()
             j.settle()
-            j.page.get_by_role("button", name=j.text("متابعة الفحص"), exact=True).nth(1).click()
+            j.page.get_by_role("button", name=j.row_action("متابعة الفحص")).nth(1).click()
             j.settle()
             dialog = read_result(j)
             expect(result_value(j, dialog, "السجلات المفحوصة")).to_have_text("2")

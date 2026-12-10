@@ -12,7 +12,9 @@ function autopsyAction(label, action, style = "ghost") {
 async function autopsyReadJSON(input, maximum = 2 * 1024 * 1024) {
   const file = input.files?.[0];
   if (!file || file.size > maximum) throw new Error(SOCifyLocale.text("اختر ملف JSON محليًا ضمن حد الحجم المعلن"));
-  return JSON.parse(await file.text());
+  // The browser's own parser message is English engine text ("Unexpected token…"): the form shows the sentence instead.
+  try { return JSON.parse(await file.text()); }
+  catch (error) { if (error instanceof SyntaxError) throw new Error(SOCifyLocale.text("الملف ليس JSON صالحًا")); throw error; }
 }
 
 function autopsyIntelligenceVerdict(value) {
@@ -76,7 +78,7 @@ window.SOCifyAutopsy.library = async ({ refresh = false, savedForm = null } = {}
   if (!refresh) begin("analysis-library");
   const root = node("div", {}, pageHead(SOCifyLocale.text("مكتبة القواعد"), null));
   const bundles = await api("/api/autopsy/intelligence");
-  root.append(panel(SOCifyLocale.text("إصدارات مصادر TI و GeoIP"), table([{ label: SOCifyLocale.text("الاسم"), value: "name" }, { label: SOCifyLocale.text("الإصدار"), value: "version" }, { label: SOCifyLocale.text("المصدر والرخصة"), value: (row) => metaLine([node("bdi", { dir: "auto", text: row.source }), node("bdi", { dir: "auto", text: row.license })], "") }, { label: SOCifyLocale.text("المؤشرات"), value: "entries" }, { label: SOCifyLocale.text("الصلاحية"), value: (row) => timeNode(row.expires_at) }, { label: SOCifyLocale.text("التفعيل"), value: (row) => row.active ? SOCifyLocale.text("الإصدار المختار") : permission("intel.manage") ? autopsyAction(SOCifyLocale.text("تفعيل الإصدار"), async () => { await api(`/api/autopsy/intelligence/${row.id}/activate`, { method: "POST", body: {} }); await window.SOCifyAutopsy.library({ refresh: true }); }) : SOCifyLocale.text("غير مختار") }], bundles.items), true));
+  root.append(panel(SOCifyLocale.text("إصدارات مصادر TI و GeoIP"), table([{ label: SOCifyLocale.text("الاسم"), value: (row) => userText(row.name) }, { label: SOCifyLocale.text("الإصدار"), value: (row) => ltrText(row.version) }, { label: SOCifyLocale.text("المصدر والرخصة"), value: (row) => metaLine([node("bdi", { dir: "auto", text: row.source }), node("bdi", { dir: "auto", text: row.license })], "") }, { label: SOCifyLocale.text("المؤشرات"), value: "entries" }, { label: SOCifyLocale.text("الصلاحية"), value: (row) => timeNode(row.expires_at) }, { label: SOCifyLocale.text("التفعيل"), value: (row) => row.active ? SOCifyLocale.text("الإصدار المختار") : permission("intel.manage") ? autopsyAction(SOCifyLocale.text("تفعيل الإصدار"), async () => { await api(`/api/autopsy/intelligence/${row.id}/activate`, { method: "POST", body: {} }); await window.SOCifyAutopsy.library({ refresh: true }); }) : SOCifyLocale.text("غير مختار") }], bundles.items), true));
   if (permission("intel.manage")) {
     const file = node("input", { type: "file", accept: ".json,application/json", required: true, "aria-label": SOCifyLocale.text("حزمة TI المحلية") });
     const form = autopsyForm({ name: { required: true, max: 160 }, version: { required: true, max: 80 }, source: { required: true, max: 500 }, license: { required: true, max: 500 }, expires_at: { required: true, timestamp: true }, format: { required: true, choices: bundles.formats } }, async (body) => {
@@ -92,7 +94,7 @@ window.SOCifyAutopsy.library = async ({ refresh = false, savedForm = null } = {}
   }
   if (permission("rules.manage")) {
     const rules = await api("/api/autopsy/sigma/rules");
-    root.append(panel(SOCifyLocale.text("قواعد Sigma المنشورة"), table([{ label: SOCifyLocale.text("الاسم"), value: "name" }, { label: SOCifyLocale.text("الوصف"), value: row => row.description || "—" }, { label: SOCifyLocale.text("الحالة"), value: row => SOCifyLocale.text(row.is_active ? "مفعّلة" : "غير مفعّلة") }], rules.items), true));
+    root.append(panel(SOCifyLocale.text("قواعد Sigma المنشورة"), table([{ label: SOCifyLocale.text("الاسم"), value: (row) => userText(row.name) }, { label: SOCifyLocale.text("الوصف"), value: row => row.description ? userText(row.description) : "—" }, { label: SOCifyLocale.text("الحالة"), value: row => SOCifyLocale.text(row.is_active ? "مفعّلة" : "غير مفعّلة") }], rules.items), true));
     const source = node("input", { type: "file", accept: ".yml,.yaml,text/yaml", required: true, "aria-label": SOCifyLocale.text("ملف Sigma") });
     const fixtures = node("input", { type: "file", accept: ".json,application/json", required: true, "aria-label": SOCifyLocale.text("اختبارات القاعدة") });
     const preview = node("div", { "aria-live": "polite", class: "span-2 sigma-preview" });
@@ -158,11 +160,15 @@ window.SOCifyAutopsy.library = async ({ refresh = false, savedForm = null } = {}
     root.append(panel(SOCifyLocale.text("اختبار قاعدة ونشرها"), node("div", { class: "panel-body" }, form), true));
   }
   const yara = await api("/api/autopsy/yara");
-  const yaraBody = node("div", { class: "panel-body" }, [node("p", { text: SOCifyLocale.text("حزم محلية ثابتة بإصدارات ورخص وبصمات. تنشر بعد تجميع معزول ونجاح أمثلة إيجابية وسلبية؛ لا تنزيل أو تحديث خارجي. لا يثبت غياب التطابق سلامة العينة.") }), table([{ label: SOCifyLocale.text("الاسم"), value: "name" }, { label: SOCifyLocale.text("الإصدار"), value: "version" }, { label: SOCifyLocale.text("المصدر والرخصة"), value: (row) => metaLine([node("bdi", { dir: "auto", text: row.origin }), node("bdi", { dir: "auto", text: row.license })], "") }, { label: "SHA-256", value: "sha256" }], yara.items)]);
+  const yaraBody = node("div", { class: "panel-body" }, [node("p", { text: SOCifyLocale.text("حزم محلية ثابتة بإصدارات ورخص وبصمات. تنشر بعد تجميع معزول ونجاح أمثلة إيجابية وسلبية؛ لا تنزيل أو تحديث خارجي. لا يثبت غياب التطابق سلامة العينة.") }), table([{ label: SOCifyLocale.text("الاسم"), value: (row) => userText(row.name) }, { label: SOCifyLocale.text("الإصدار"), value: (row) => ltrText(row.version) }, { label: SOCifyLocale.text("المصدر والرخصة"), value: (row) => metaLine([node("bdi", { dir: "auto", text: row.origin }), node("bdi", { dir: "auto", text: row.license })], "") }, { label: "SHA-256", value: (row) => ltrText(row.sha256) }], yara.items)]);
   if (permission("rules.manage")) {
     const packFile = node("input", { type: "file", accept: ".yar,.yara,text/plain", required: true, "aria-label": SOCifyLocale.text("ملف قواعد YARA") });
     const fixtureFile = node("input", { type: "file", accept: ".json,application/json", required: true, "aria-label": SOCifyLocale.text("أمثلة YARA الاصطناعية") });
-    const form = autopsyForm({ name: { required: true, max: 120 }, version: { required: true, integer: true, min: 1, max: 1000000 }, origin: { required: true, max: 1000 }, license: { required: true, max: 500 } }, async (body) => { if (!packFile.files[0] || packFile.files[0].size > 65536) throw new Error(SOCifyLocale.text("ملف YARA مطلوب بحد 64 KiB")); await api("/api/autopsy/yara", { method: "POST", body: { ...body, source: await packFile.files[0].text(), fixtures: await autopsyReadJSON(fixtureFile, 768 * 1024) } }); await window.SOCifyAutopsy.library({ refresh: true, savedForm: form }); });
+    const form = autopsyForm({ name: { required: true, max: 120 }, version: { required: true, integer: true, min: 1, max: 1000000 }, origin: { required: true, max: 1000 }, license: { required: true, max: 500 } }, async (body) => { if (!packFile.files[0] || packFile.files[0].size > 65536) throw new Error(SOCifyLocale.text("ملف YARA مطلوب بحد 64 KiB")); await api("/api/autopsy/yara", { method: "POST", body: { ...body, source: await packFile.files[0].text(), fixtures: await autopsyReadJSON(fixtureFile, 768 * 1024) } });
+      // Saved: a failed reload says so rather than inviting a second save, which the server refuses as an existing version.
+      try { await window.SOCifyAutopsy.library({ refresh: true, savedForm: form }); }
+      catch (_) { throw new Error(SOCifyLocale.text("حُفظت الحزمة. تعذر تحديث القائمة؛ أعد المحاولة.")); }
+    });
     form.dataset.libraryForm = "yara";
     form.prepend(field(metaLine([SOCifyLocale.text("قواعد YARA محلية"), SOCifyLocale.text("حتى 64 KiB")], ""), packFile), field(SOCifyLocale.text("fixtures JSON: positive و negative، كل قائمة عينات base64 اصطناعية"), fixtureFile));
     yaraBody.append(form);
@@ -172,7 +178,7 @@ window.SOCifyAutopsy.library = async ({ refresh = false, savedForm = null } = {}
     const file = node("input", { type: "file", accept: ".zip,application/zip", required: true, "aria-label": SOCifyLocale.text("حزمة قضية محلية") });
     const errors = node("p", { class: "notice span-2", role: "alert", hidden: true });
     const form = node("form", { class: "form-grid" }, [field(metaLine([SOCifyLocale.text("حزمة ZIP محلية"), SOCifyLocale.text("حتى 64 MiB موسعة")], ""), file), errors, node("button", { type: "submit", class: "button primary", text: SOCifyLocale.text("استعادة كقضية جديدة") })]);
-    form.addEventListener("submit", async (event) => { event.preventDefault(); const control = form.querySelector("button"); control.disabled = true; errors.hidden = true; try { if (!file.files[0] || file.files[0].size > 64 * 1024 * 1024 + 524288) throw new Error(SOCifyLocale.text("حجم الحزمة يتجاوز الحد")); const body = new FormData(); body.set("file", file.files[0]); const result = await api("/api/cases/import-capsule", { method: "POST", body }); window.location.assign(`/cases/${result.case_id}?tab=reports`); } catch (error) { errors.textContent = error.message; errors.hidden = false; control.disabled = false; } });
+    form.addEventListener("submit", async (event) => { event.preventDefault(); const control = form.querySelector("button"); control.disabled = true; errors.hidden = true; try { if (!file.files[0] || file.files[0].size > 64 * 1024 * 1024 + 524288) throw new Error(SOCifyLocale.text("حجم الحزمة يتجاوز الحد")); const body = new FormData(); body.set("file", file.files[0]); const result = await api("/api/cases/import-capsule", { method: "POST", body }); capsuleNoteRestore(result); window.location.assign(`/cases/${result.case_id}?tab=reports`); } catch (error) { errors.textContent = error.message; errors.hidden = false; control.disabled = false; } });
     form.dataset.libraryForm = "capsule";
     root.append(panel(SOCifyLocale.text("استعادة حزمة قضية"), node("div", { class: "panel-body" }, [node("p", { text: SOCifyLocale.text("تُفحص البصمات والمسارات والحدود قبل الاستعادة. تحفظ إفادات واعتمادات المالك السابق في أرشيف ثابت للمراجعة ولا تمنح صلاحية أو اعتمادًا محليًا تلقائيًا.") }), form]), true));
   }
@@ -232,10 +238,10 @@ function autopsyDetectionResult(record, caseId, changed = () => {}) {
   else if(result.mode === "anomaly" && !result.findings?.length) root.append(node("p", { text: t("لا اختلافات عن السجلات السابقة ضمن النطاق المفحوص") }));
   if(result.mode === "anomaly" && result.findings?.length) {
     root.append(node("p", { class: "notice", text: t("الاختلاف لا يثبت نشاطًا خبيثًا") }));
-    for(const item of result.findings)root.append(autopsyDetectionFacts(t("اختلاف يحتاج المراجعة"), [[t("عنوان IP"), item.source_ip], [t("اسم الجهاز"), item.hostname], [t("الدليل"), autopsyAction(t("عرض السجل"), async () => {
+    for(const item of result.findings)root.append(autopsyDetectionFacts(t("اختلاف يحتاج المراجعة"), [[t("عنوان IP"), item.source_ip], [t("اسم الجهاز"), item.hostname], [t("الدليل"), autopsyRowAction(autopsyAction(t("عرض السجل"), async () => {
       const event = await api(`/api/cases/${caseId}/logs/${item.event_id}`);
       autopsyModal(t("تفاصيل السجل"), node("div", { class: "detection-result" }, [autopsyDetectionFacts(event.title, [[t("وقت الحدث"), event.normalized_fields?.event_time_known === false ? t("غير معروف") : timeNode(event.event_time)], [t("المصدر"), event.source], [t("الخطورة"), autopsyBadge(event.severity)]]), node("details", {}, [node("summary", { text: t("السجل الخام") }), node("pre", { dir: "auto", text: typeof event.raw_data === "string" ? event.raw_data : JSON.stringify(event.raw_data, null, 2) })])]));
-    })]]));
+    }), SOCifyLocale.template`سجل ${item.event_id}`)]]));
   }
   if(result.alert_ids?.length) root.append(linkedButton(t("عرض التنبيهات"), `/monitoring?case_id=${caseId}`));
   if(result.next_after_id && autopsy.current?.can_update && autopsy.current.status !== "closed") root.append(autopsyAction(t("استكمال فحص الدفعة التالية"), async () => {
@@ -245,38 +251,20 @@ function autopsyDetectionResult(record, caseId, changed = () => {}) {
   return root;
 }
 
+// A log scan followed in its dialog (autopsyJobView): its state, why it stopped, and its result.
 function autopsyDetectionJob(caseId, initial, changed = () => {}) {
-  const t = SOCifyLocale.text, root = node("div", { class: "detection-job" });
-  let signature = null, timer;
-  async function refresh() {
-    if(!root.isConnected)return;
-    try { render(await api(`/api/cases/${caseId}/jobs/${initial.id}`, { background: true })); }
-    catch(error) { clearTimeout(timer); signature = null; root.replaceChildren(node("p", { role: "status", text: error.message }), autopsyAction(t("إعادة المحاولة"), refresh)); }
-  }
-  function render(job) {
-    clearTimeout(timer);
-    const next = JSON.stringify(job);
-    if(next !== signature) {
-      signature = next;
-      root.replaceChildren(node("p", { role: "status", text: autopsyDetectionState(job.state) }));
-      if(job.scope_changed) root.append(node("p", { class: "notice", text: t("تغيرت القضية؛ ابدأ فحصًا جديدًا لمراجعة السجلات الحالية") }));
-      else if(job.error_code) root.append(node("p", { class: "notice", text: t(job.error_code === "ACCESS_REVOKED" ? "تغيرت صلاحيات الفحص أو نطاق القضية" : "تعذر إكمال الفحص") }));
-      const action = (label, route) => autopsyAction(t(label), async () => { await api(`/api/cases/${caseId}/jobs/${job.id}/${route}`, { method: "POST", body: {} }); await refresh(); await changed(); });
-      if(job.can_cancel)root.append(action("إلغاء المعالجة", "cancel"));
-      if(job.can_retry)root.append(action("إعادة المحاولة", "retry"));
-      if(job.state === "completed" && job.result_record_id)root.append(autopsyAction(t("عرض النتيجة"), async () => {
-        const records = await api(`/api/cases/${caseId}/records?kind=analysis&limit=1&before=${job.result_record_id + 1}`);
-        const record = records.items.find(item => item.id === job.result_record_id);
-        if(!record)throw new Error(t("النتيجة غير متاحة"));
-        root.closest("dialog")?.close();
-        autopsyModal(t("نتيجة فحص السجلات"), autopsyDetectionResult(record, caseId, changed));
-      }));
-      if(["completed", "cancelled", "failed"].includes(job.state))Promise.resolve(changed()).catch(handleError);
-    }
-    if(["queued", "processing"].includes(job.state))timer = setTimeout(refresh, 1500);
-  }
-  render(initial);
-  return root;
+  const t = SOCifyLocale.text;
+  return autopsyJobView(caseId, initial, {
+    classes: { root: "detection-job", body: "detection-job-body" },
+    state: (job) => autopsyDetectionState(job.state),
+    notices: (job) => {
+      if (job.scope_changed) return [node("p", { class: "notice", text: t("تغيرت القضية؛ ابدأ فحصًا جديدًا لمراجعة السجلات الحالية") })];
+      if (job.error_code) return [node("p", { class: "notice", text: t(job.error_code === "ACCESS_REVOKED" ? "تغيرت صلاحيات الفحص أو نطاق القضية" : "تعذر إكمال الفحص") })];
+      return [];
+    },
+    result: { title: t("نتيجة فحص السجلات"), view: (record) => autopsyDetectionResult(record, caseId, changed) },
+    changed,
+  });
 }
 
 window.SOCifyAutopsy.localDetection = async (caseId) => {
@@ -293,12 +281,24 @@ window.SOCifyAutopsy.localDetection = async (caseId) => {
     if(nav.childNodes.length)root.append(nav);
   };
   root.append(linkedButton(SOCifyLocale.text("مكتبة المصادر والقواعد"), "/analysis-library"));
-  root.append(table([{ label: SOCifyLocale.text("القيمة"), value: "value" }, { label: SOCifyLocale.text("النوع"), value: "type" }, { label: SOCifyLocale.text("السجلات الفعالة"), value: "occurrences" }, { label: SOCifyLocale.text("نتيجة آخر فحص"), value: (row) => metaLine([autopsyIntelligenceStatus(row.enrichment.status), autopsyIntelligenceVerdict(row.enrichment.verdict)], "") }, { label: SOCifyLocale.text("المصدر والتحقق"), value: (row) => autopsyAction(SOCifyLocale.text("تفاصيل الإثراء"), async () => { const content = autopsyEnrichmentDetails(row.enrichment); if (autopsy.current.can_update && autopsy.current.status !== "closed") content.append(autopsyAction(SOCifyLocale.text("إثراء محلي بالإصدارات الحالية"), async () => { await api(base + `/observables/${row.id}/enrich`, { method: "POST", body: {} }); await autopsyCase(caseId); })); autopsyModal(SOCifyLocale.text("مصدر نتيجة الإثراء وحدودها"), content); }) }], observables.items));
+  root.append(table([{ label: SOCifyLocale.text("القيمة"), value: (row) => ltrText(row.value) }, { label: SOCifyLocale.text("النوع"), value: "type" }, { label: SOCifyLocale.text("السجلات الفعالة"), value: "occurrences" }, { label: SOCifyLocale.text("نتيجة آخر فحص"), value: (row) => metaLine([autopsyIntelligenceStatus(row.enrichment.status), autopsyIntelligenceVerdict(row.enrichment.verdict)], "") }, { label: SOCifyLocale.text("المصدر والتحقق"), value: (row) => autopsyRowAction(autopsyAction(SOCifyLocale.text("تفاصيل الإثراء"), async () => {
+    const content = autopsyEnrichmentDetails(row.enrichment);
+    let dialog = null;
+    // The dialog shows the result it was opened with: it closes before the case is redrawn with the new one, and a status
+    // line says the run finished, as the other actions of this tab do.
+    if (autopsy.current.can_update && autopsy.current.status !== "closed") content.append(autopsyAction(SOCifyLocale.text("إثراء محلي بالإصدارات الحالية"), async () => {
+      await api(base + `/observables/${row.id}/enrich`, { method: "POST", body: {} });
+      dialog.close();
+      await autopsyCase(caseId);
+      showMessage(SOCifyLocale.text("اكتمل الإثراء"), "success");
+    }));
+    dialog = autopsyModal(SOCifyLocale.text("مصدر نتيجة الإثراء وحدودها"), content);
+  }), isolated(row.value)) }], observables.items));
   paging("observables_page",observables);
   const history = node("div");
   const refreshHistory = async () => {
     const scans = await api(base + `/detection?page=${pageOf("detections_page")}`);
-    history.replaceChildren(node("h3", { text: SOCifyLocale.text("فحوص السجلات") }), table([{ label: SOCifyLocale.text("نوع الفحص"), value: item => autopsyDetectionMode(item.mode) }, { label: SOCifyLocale.text("وقت الطلب"), value: item => timeNode(item.created_at) }, { label: SOCifyLocale.text("الحالة"), value: item => autopsyDetectionState(item.state) }, { label: SOCifyLocale.text("فتح"), value: item => autopsyAction(SOCifyLocale.text("متابعة الفحص"), async () => { const current = await api(base + `/jobs/${item.id}`); autopsyModal(SOCifyLocale.text("حالة فحص السجلات"), autopsyDetectionJob(caseId, current, refreshHistory)); }) }], scans.items));
+    history.replaceChildren(node("h3", { text: SOCifyLocale.text("فحوص السجلات") }), table([{ label: SOCifyLocale.text("نوع الفحص"), value: item => autopsyDetectionMode(item.mode) }, { label: SOCifyLocale.text("وقت الطلب"), value: item => timeNode(item.created_at) }, { label: SOCifyLocale.text("الحالة"), value: item => autopsyDetectionState(item.state) }, { label: SOCifyLocale.text("فتح"), value: item => autopsyRowAction(autopsyAction(SOCifyLocale.text("متابعة الفحص"), async () => { const current = await api(base + `/jobs/${item.id}`); autopsyModal(SOCifyLocale.text("حالة فحص السجلات"), autopsyDetectionJob(caseId, current, refreshHistory)); }), SOCifyLocale.template`فحص ${item.id}`) }], scans.items));
     const navigation = node("nav", { class: "pagination", "aria-label": SOCifyLocale.text("فحوص السجلات") });
     for(const [page, label] of [[scans.page > 1 ? scans.page - 1 : null, "السابق"], [scans.has_next ? scans.page + 1 : null, "التالي"]])if(page) { const target = new URL(location.href); target.searchParams.set("detections_page", String(page)); navigation.append(linkedButton(SOCifyLocale.text(label), target.pathname + target.search)); }
     if(navigation.childNodes.length)history.append(navigation);
@@ -353,29 +353,76 @@ window.SOCifyAutopsy.localDetection = async (caseId) => {
       autopsyModal(SOCifyLocale.text("مراجعة التنبيه"), content);
     });
     control.dataset.alertReviewId = row.id;
-    return control;
+    return autopsyRowAction(control, isolated(row.reason));
   };
-  root.append(table([{ label: SOCifyLocale.text("التنبيه"), value: "reason" }, { label: SOCifyLocale.text("الخطر"), value: (row) => autopsyBadge(row.severity) }, { label: SOCifyLocale.text("تقييم المحقق"), value: (row) => metaLine([autopsyLabel(row.review.verdict), autopsyLabel(row.review.attack_outcome)], "") }, { label: SOCifyLocale.text("مجموعة / نطاق"), value: (row) => metaLine([node("bdi", { dir: "auto", "data-user-content": true, text: row.review.group || "—" }), row.historical_derivation ? SOCifyLocale.text("نسخة تاريخية") : null, row.suppressed ? SOCifyLocale.text("إشعار مكبوت مؤقتًا") : null], "") }, { label: SOCifyLocale.text("المراجعة"), value: reviewControl }], alerts.items));
+  root.append(table([{ label: SOCifyLocale.text("التنبيه"), value: "reason" }, { label: SOCifyLocale.text("الخطر"), value: (row) => autopsyBadge(row.severity) }, { label: SOCifyLocale.text("تقييم المحقق"), value: (row) => metaLine([autopsyLabel(row.review.verdict), autopsyLabel(row.review.attack_outcome)], "") }, { label: SOCifyLocale.text("مجموعة / نطاق"), value: (row) => metaLine([node("bdi", { dir: "auto", "data-user-content": true, text: row.review.group || "—" }), row.historical_derivation ? SOCifyLocale.text("نسخة تاريخية") : null, row.suppressed ? SOCifyLocale.text("إشعار مخفي مؤقتًا") : null], "") }, { label: SOCifyLocale.text("المراجعة"), value: reviewControl }], alerts.items));
   paging("alerts_page",alerts);
   return panel(SOCifyLocale.text("الإثراء والكشف ومراجعة التنبيهات"), root, true);
 };
 
+// Stray control characters in a capsule's event text are replaced on restore, not refused: the count is said once on the
+// new case's page (which the restore opens), kept for this tab only until then.
+const CAPSULE_RESTORE_NOTICE = "socify:capsule-restored";
+const CHARACTERS_REPLACED_FORMS = {
+  one: "استُبدل محرف تحكم واحد في نص السجلات عند استعادة الحزمة",
+  two: "استُبدل محرفا تحكم في نص السجلات عند استعادة الحزمة",
+  few: "استُبدلت {0} محارف تحكم في نص السجلات عند استعادة الحزمة",
+  other: "استُبدل {0} محرف تحكم في نص السجلات عند استعادة الحزمة",
+};
+function capsuleNoteRestore(result) {
+  if (!(result.characters_replaced > 0)) return;
+  try { sessionStorage.setItem(CAPSULE_RESTORE_NOTICE, JSON.stringify({ case_id: result.case_id, replaced: result.characters_replaced })); } catch (_) { /* Without storage the restore still opens the case. */ }
+}
+function capsuleShowRestoreNotice(caseId) {
+  let notice = null;
+  try { notice = JSON.parse(sessionStorage.getItem(CAPSULE_RESTORE_NOTICE)); } catch (_) { /* Storage may be blocked. */ }
+  if (!notice || String(notice.case_id) !== String(caseId)) return;
+  try { sessionStorage.removeItem(CAPSULE_RESTORE_NOTICE); } catch (_) { /* Shown once either way. */ }
+  showMessage(countText(notice.replaced, CHARACTERS_REPLACED_FORMS), "success");
+}
+
 window.SOCifyAutopsy.capsules = async (caseId) => {
+  capsuleShowRestoreNotice(caseId);
   const root = node("div", { class: "panel-body" }, [node("p", { text: SOCifyLocale.text("حزمة الفريق تستبعد الملاحظات الخاصة والعينات وملفات التقارير الأصلية. النسخة الكاملة تحفظها وتتطلب المدير وصلاحية تنزيل العينات. SHA-256 يثبت اتساق المحتوى ولا يثبت هوية المصدر الخارجي.") }), linkedButton(SOCifyLocale.text("استعادة حزمة كقضية جديدة"), "/analysis-library")]);
   if (permission("cases.export") && permission("evidence.download")) {
     root.append(linkedButton(SOCifyLocale.text("تصدير حزمة الفريق"), `/api/cases/${caseId}/capsule?profile=team`));
     if (autopsy.current.can_manage && permission("samples.download")) root.append(linkedButton(SOCifyLocale.text("تنزيل نسخة كاملة حساسة"), `/api/cases/${caseId}/capsule?profile=backup`));
   }
   const archives = await api(`/api/cases/${caseId}/capsules`);
-  root.append(table([{ label: SOCifyLocale.text("مرجع المصدر"), value: "source_reference" }, { label: SOCifyLocale.text("السياسة"), value: "profile" }, { label: SOCifyLocale.text("البصمة"), value: "sha256" }, { label: SOCifyLocale.text("الأرشيف الأجنبي"), value: (row) => autopsyAction(SOCifyLocale.text("فحص الأرشيف"), async () => {
-    const select = autopsySelect("section", ["case", "context", "autopsy_records", "revisions", "autopsy_custody", "autopsy_reports", "case_tasks", "case_history", "actors", "manifest"]);
-    const display = node("pre");
-    let page = 1;
-    const show = async () => { const data = await api(`/api/cases/${caseId}/capsules/${row.id}/snapshot?section=${select.value}&page=${page}`); display.textContent = JSON.stringify(data, null, 2); };
-    select.addEventListener("change", () => { page = 1; show().catch(handleError); });
-    autopsyModal(SOCifyLocale.text("أرشيف ثابت غير معتمد محليًا"), node("div", {}, [field(SOCifyLocale.text("القسم التاريخي"), select), autopsyAction(SOCifyLocale.text("السابق"), async () => { page = Math.max(1, page - 1); await show(); }), autopsyAction(SOCifyLocale.text("التالي"), async () => { page += 1; await show(); }), display]));
-    await show();
-  }) }], archives.items));
+  const t = SOCifyLocale.text;
+  const profiles = { team: () => t("حزمة الفريق"), backup: () => t("نسخة كاملة") };
+  root.append(table([{ label: t("مرجع المصدر"), value: (row) => ltrText(row.source_reference) }, { label: t("السياسة"), value: (row) => (profiles[row.profile] ? profiles[row.profile]() : ltrText(row.profile)) }, { label: t("البصمة"), value: (row) => ltrText(row.sha256) }, { label: t("الأرشيف الأجنبي"), value: (row) => autopsyRowAction(autopsyAction(t("فحص الأرشيف"), async () => {
+    // Each stored section in the reader's words; the JSON itself is machine text and reads left to right.
+    const sections = { case: t("القضية"), context: t("سياق القضية"), autopsy_records: t("سجلات التحليل"), revisions: t("إصدارات السجلات"), autopsy_custody: t("سلسلة الحيازة"), autopsy_reports: t("التقارير"), case_tasks: t("المهام"), case_history: t("تاريخ القضية"), actors: t("المستخدمون"), manifest: t("محتويات الحزمة") };
+    const select = node("select", { name: "section" }, Object.entries(sections).map(([value, label]) => node("option", { value, text: label })));
+    const display = node("pre", { dir: "ltr", class: "capsule-snapshot" });
+    const position = node("p", { class: "cell-meta", "aria-live": "polite" });
+    let page = 1, pages = 1, busy = false;
+    // The page moves only once the server has answered, and Next stops at the last page, so a failed or empty request
+    // never leaves the counter ahead of what is shown.
+    const show = async (target) => {
+      const data = await api(`/api/cases/${caseId}/capsules/${row.id}/snapshot?section=${select.value}&page=${target}`);
+      page = data.page;
+      pages = Math.max(1, Math.ceil(data.total / data.limit));
+      display.textContent = JSON.stringify(data, null, 2);
+      position.textContent = SOCifyLocale.template`الصفحة ${page} من ${pages}`;
+      const focused = document.activeElement;
+      previous.disabled = page <= 1;
+      next.disabled = page >= pages;
+      if (focused === next && next.disabled && !previous.disabled) previous.focus();
+      else if (focused === previous && previous.disabled && !next.disabled) next.focus();
+    };
+    const step = (label, delta) => button(label, async () => {
+      if (busy) return;
+      busy = true;
+      try { await show(page + delta); } catch (error) { handleError(error); } finally { busy = false; }
+    });
+    const previous = step(t("السابق"), -1);
+    const next = step(t("التالي"), 1);
+    select.addEventListener("change", () => { show(1).catch(handleError); });
+    autopsyModal(t("أرشيف ثابت غير معتمد محليًا"), node("div", {}, [field(t("القسم التاريخي"), select), node("nav", { class: "pagination", "aria-label": t("صفحات قسم الأرشيف") }, [previous, position, next]), display]));
+    await show(1);
+  }), isolated(row.source_reference)) }], archives.items));
   return panel(SOCifyLocale.text("حزم القضية والاستعادة والأرشيف"), root, true);
 };
 
@@ -445,10 +492,48 @@ function autopsyResponseMetrics(metrics) {
   return root;
 }
 
+// The sources a collection recipe asks for (RECIPES in socify/autopsy_workflow.py), by name in the documenting dialog and
+// in the collected and missing tables (the investigation report prints the same names: ARTIFACT_LABELS). The stored
+// identifier stays the option's value; one with no name (a recipe added later) is shown as written, left to right.
+const autopsyArtifactLabels = Object.assign(Object.create(null), {
+  security_evtx: SOCifyLocale.text("سجل الأمان (EVTX)"),
+  sysmon_evtx: SOCifyLocale.text("سجل Sysmon (EVTX)"),
+  collection_manifest: SOCifyLocale.text("بيان الجمع"),
+  auth_logs: SOCifyLocale.text("سجلات المصادقة"),
+  system_logs: SOCifyLocale.text("سجلات النظام"),
+  access_logs: SOCifyLocale.text("سجلات الوصول إلى خادم الويب"),
+  application_logs: SOCifyLocale.text("سجلات التطبيق"),
+  security_control_logs: SOCifyLocale.text("سجلات الضوابط الأمنية"),
+  pcap_or_pcapng: SOCifyLocale.text("تسجيل حزم الشبكة (PCAP أو PCAPNG)"),
+  sensor_metadata: SOCifyLocale.text("البيانات الوصفية للمستشعر"),
+});
+Object.assign(autopsyLabels, autopsyArtifactLabels);
+function autopsyArtifactName(value) {
+  return autopsyArtifactLabels[value] ? node("span", { text: autopsyArtifactLabels[value] }) : ltrText(String(value));
+}
+
+// The earliest observation the case holds, read as a record card reads it: the asset and the evidence by name beside
+// their numbers, the time in the reader's zone, the confidence and the stated limits. The server sends nothing when no
+// observation qualifies.
+function autopsyEarliestObservation(observation) {
+  if (!observation) return node("p", { text: SOCifyLocale.text("لا ملاحظة محفوظة") });
+  const asset = (autopsy.assets || []).find((record) => String(record.id) === String(observation.asset_id));
+  const evidence = (autopsy.current?.evidence || []).find((item) => String(item.id) === String(observation.evidence_id));
+  const reference = (name, id) => metaLine([name ? userText(name, "bdi") : null, id == null ? null : ltrText(String(id))], "");
+  const rows = [
+    [autopsyLabel("asset_id"), reference(asset?.payload?.name, observation.asset_id)],
+    [autopsyLabel("evidence_id"), reference(evidence?.title, observation.evidence_id)],
+    [autopsyLabel("first_observed_at"), timeNode(observation.first_observed_at)],
+    [autopsyLabel("confidence"), node("span", { text: observation.confidence ?? "—" })],
+    [autopsyLabel("limitations"), observation.limitations ? userText(observation.limitations) : node("span", { text: "—" })],
+  ];
+  return node("table", { class: "alert-property-table scope-observation", "aria-label": SOCifyLocale.text("أقدم ملاحظة وأدلتها") }, node("tbody", {}, rows.map(([label, value]) => node("tr", {}, [node("th", { scope: "row", text: label }), node("td", {}, value)]))));
+}
+
 window.SOCifyAutopsy.workflow = async (caseId) => {
   const data = await api(`/api/cases/${caseId}/workflow`), current = autopsy.current, base = `/api/cases/${caseId}`;
   const root = node("div", { class: "panel-body" }, [autopsySLASummary(data.sla), autopsyResponseMetrics(data.metrics)]);
-  if (data.scope) root.append(node("details", {}, [node("summary", { text: SOCifyLocale.text("نطاق الفحص وحدوده") }), node("p", { text: SOCifyLocale.text(data.scope.limitations) }), table([{ label: SOCifyLocale.text("تقييم الأصل"), value: (row) => autopsyLabel(row.assessment) }, { label: SOCifyLocale.text("الأصول الموثقة"), value: "count" }], Object.entries(data.scope.counts_by_assessment).map(([assessment, count]) => ({ assessment, count }))), node("details", {}, [node("summary", {}, metaLine([SOCifyLocale.text("أقدم ملاحظة وأدلتها"), SOCifyLocale.text("لا تثبت بداية الهجوم")], "")), node("pre", { text: JSON.stringify(data.scope.earliest_retained_observation, null, 2) })])]));
+  if (data.scope) root.append(node("details", {}, [node("summary", { text: SOCifyLocale.text("نطاق الفحص وحدوده") }), node("p", { text: SOCifyLocale.text(data.scope.limitations) }), table([{ label: SOCifyLocale.text("تقييم الأصل"), value: (row) => autopsyLabel(row.assessment) }, { label: SOCifyLocale.text("الأصول الموثقة"), value: "count" }], Object.entries(data.scope.counts_by_assessment).map(([assessment, count]) => ({ assessment, count }))), node("details", {}, [node("summary", {}, metaLine([SOCifyLocale.text("أقدم ملاحظة وأدلتها"), SOCifyLocale.text("لا تثبت بداية الهجوم")], "")), autopsyEarliestObservation(data.scope.earliest_retained_observation)])]));
   if (current.can_manage && current.status !== "closed") {
     const policy = data.sla.policy, calendar = policy?.calendar;
     const form = autopsyForm({ minutes: { required: true, integer: true, min: 1, max: 525600 }, mode: { required: true, choices: ["24x7", "business"] }, timezone: { required: true, choices: autopsy.catalog.source_timezones }, weekdays: { required: true, choices: ["mon_fri", "sun_thu"] }, start_hour: { required: true, integer: true, min: 0, max: 23 }, end_hour: { required: true, integer: true, min: 1, max: 24 }, reason: { required: true, max: 1000 } }, async (body) => { const calendar = { mode: body.mode, timezone: body.timezone }; if (body.mode === "business") Object.assign(calendar, { weekdays: body.weekdays === "sun_thu" ? [6, 0, 1, 2, 3] : [0, 1, 2, 3, 4], start_hour: body.start_hour, end_hour: body.end_hour, holidays: [] }); await api(base + "/sla", { method: "POST", body: { version: current.version, minutes: body.minutes, calendar, reason: body.reason } }); await autopsyCase(caseId); }, { minutes: policy?.minutes, mode: calendar?.mode || "24x7", timezone: calendar?.timezone || "Asia/Riyadh", weekdays: calendar?.weekdays && !calendar.weekdays.includes(6) ? "mon_fri" : "sun_thu", start_hour: calendar?.start_hour ?? 9, end_hour: calendar?.end_hour ?? 17 });
@@ -462,12 +547,12 @@ window.SOCifyAutopsy.workflow = async (caseId) => {
   for (const item of data.collections) {
     const body = item.payload;
     const card = node("article", { class: "card" }, [node("h4", { text: SOCifyLocale.text(body.recipe_snapshot.title) }), node("p", {}, metaLine([autopsyWorkflowState(body.state), node("bdi", { dir: "auto", "data-user-content": true, text: body.reason })], "")), node("details", {}, [node("summary", { text: SOCifyLocale.text("نطاق الجمع") }), node("p", { text: SOCifyLocale.text(body.recipe_snapshot.guidance) })])]);
-    if (current.can_manage && body.state === "pending_approval") for (const action of ["approve", "reject"]) card.append(autopsyAction(action === "approve" ? SOCifyLocale.text("اعتماد نطاق الجمع") : SOCifyLocale.text("رفض نطاق الجمع"), async () => { let dialog; dialog = autopsyModal(SOCifyLocale.text("توثيق قرار نطاق الجمع"), autopsyForm({ reason: { required: true, max: 1000 } }, async (values) => { await api(base + `/collections/${item.id}/${action}`, { method: "POST", body: { ...values, version: item.version, case_version: current.version } }); dialog.close(); await autopsyCase(caseId); })); }));
-    if (body.artifacts?.length) card.append(table([{ label: SOCifyLocale.text("المصادر المجمعة فعليًا"), value: "value" }], body.artifacts.map((value) => ({ value }))));
-    if (body.missing_artifacts?.length) card.append(table([{ label: SOCifyLocale.text("المصادر التي لم تُجمع"), value: "value" }], body.missing_artifacts.map((value) => ({ value }))));
+    if (current.can_manage && body.state === "pending_approval") for (const action of ["approve", "reject"]) card.append(autopsyRowAction(autopsyAction(action === "approve" ? SOCifyLocale.text("اعتماد نطاق الجمع") : SOCifyLocale.text("رفض نطاق الجمع"), async () => { let dialog; dialog = autopsyModal(SOCifyLocale.text("توثيق قرار نطاق الجمع"), autopsyForm({ reason: { required: true, max: 1000 } }, async (values) => { await api(base + `/collections/${item.id}/${action}`, { method: "POST", body: { ...values, version: item.version, case_version: current.version } }); dialog.close(); await autopsyCase(caseId); })); }), SOCifyLocale.text(body.recipe_snapshot.title)));
+    if (body.artifacts?.length) card.append(table([{ label: SOCifyLocale.text("المصادر المجمعة فعليًا"), value: (row) => autopsyArtifactName(row.value) }], body.artifacts.map((value) => ({ value }))));
+    if (body.missing_artifacts?.length) card.append(table([{ label: SOCifyLocale.text("المصادر التي لم تُجمع"), value: (row) => autopsyArtifactName(row.value) }], body.missing_artifacts.map((value) => ({ value }))));
     if (current.can_update && current.status !== "closed" && ["approved", "documented_with_gaps"].includes(body.state) && (current.can_manage || body.collector_id === state.user.id)) card.append(autopsyAction(SOCifyLocale.text(body.state === "documented_with_gaps" ? "استكمال توثيق الجمع" : "توثيق الجمع المنفذ محليًا"), async () => {
       let dialog;
-      const artifacts = node("select", { multiple: true, required: true, "aria-label": SOCifyLocale.text("المصادر المجمعة فعليًا") }, body.recipe_snapshot.artifacts.map((value) => node("option", { value, text: value, selected: body.artifacts?.includes(value) })));
+      const artifacts = node("select", { multiple: true, required: true, "aria-label": SOCifyLocale.text("المصادر المجمعة فعليًا") }, body.recipe_snapshot.artifacts.map((value) => node("option", { value, text: autopsyArtifactLabels[value] || value, dir: autopsyArtifactLabels[value] ? null : "ltr", selected: body.artifacts?.includes(value) })));
       const form = autopsyForm({ evidence_id: { required: true, evidence: true }, tool: { required: true, max: 255 }, source: { required: true, max: 500 }, collected_at: { required: true, timestamp: true } }, async (values) => { await api(base + `/collections/${item.id}/document`, { method: "POST", body: { ...values, artifacts: [...artifacts.selectedOptions].map((option) => option.value), version: item.version, case_version: current.version } }); dialog.close(); await autopsyCase(caseId); }, body);
       form.prepend(field(metaLine([SOCifyLocale.text("المصادر التي جُمعت فعليًا"), SOCifyLocale.text("يمكن اختيار عدة عناصر")], ""), artifacts));
       dialog = autopsyModal(SOCifyLocale.text("توثيق جمع أدلة مخول؛ لا تنفيذ أوامر على الأجهزة"), form);
@@ -476,7 +561,7 @@ window.SOCifyAutopsy.workflow = async (caseId) => {
   }
   if (current.can_update && ["closed", "awaiting_review", "recovered", "remediated", "contained"].includes(current.status)) root.append(autopsyAction(SOCifyLocale.text("إنشاء مسودة مراجعة ما بعد الحادثة"), async () => { await api(base + "/postmortems", { method: "POST", body: { version: current.version } }); await autopsyCase(caseId); }));
   for (const item of data.postmortems) {
-    const card = node("article", { class: "card" }, [node("h4", {}, metaLine([SOCifyLocale.text("مراجعة ما بعد الحادثة"), autopsyWorkflowState(item.payload.state)], "")), node("p", { text: item.payload.executive_summary }), node("p", { text: item.payload.lessons || SOCifyLocale.text("الدروس تحتاج مراجعة المحقق") }), node("p", { text: item.payload.limitations })]);
+    const card = node("article", { class: "card" }, [node("h4", {}, metaLine([SOCifyLocale.text("مراجعة ما بعد الحادثة"), autopsyWorkflowState(item.payload.state)], "")), userText(item.payload.executive_summary, "p"), item.payload.lessons ? userText(item.payload.lessons, "p") : node("p", { text: SOCifyLocale.text("الدروس تحتاج مراجعة المحقق") }), userText(item.payload.limitations, "p")]);
     if (current.can_approve && item.payload.state === "draft") card.append(autopsyAction(SOCifyLocale.text("مراجعة المسودة"), async () => { let dialog; dialog = autopsyModal(SOCifyLocale.text("مراجعة مستقلة للدروس والقيود"), autopsyForm({ executive_summary: { required: true, max: 5000 }, lessons: { required: true, max: 5000 }, limitations: { required: true, max: 5000 }, override_reason: { max: 1000 } }, async (values) => { await api(base + `/postmortems/${item.id}/review`, { method: "POST", body: { ...values, version: item.version, case_version: current.version } }); dialog.close(); await autopsyCase(caseId); }, item.payload)); }));
     root.append(card);
   }

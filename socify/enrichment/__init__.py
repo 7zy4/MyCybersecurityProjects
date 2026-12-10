@@ -20,12 +20,13 @@ from typing import Any
 
 from flask import Blueprint, current_app, jsonify, request
 
+from ..api_contract import answers, array, boolean, form, request_body, structure, text, upload
 from ..audit import record_audit
 from ..case_states import NO_NEW_WORK
 from ..db import get_db, transaction
 from ..outbound import policy_address
 from ..security import actor_id, current_user, error_response, has_permission, require_permission, workspace_id
-from ..timeutils import iso_now, parse_timestamp, utc_now
+from ..timeutils import iso_now, iso_stamp, parse_timestamp, utc_now
 from .providers import CVE, PROVIDERS, RESERVED_SUFFIXES, parse_kev, sendable
 
 enrichment_api = Blueprint("enrichment", __name__)
@@ -33,6 +34,10 @@ logger = logging.getLogger(__name__)
 
 MANAGER_ROLES = {"soc_manager", "admin"}
 MAX_VALUES_PER_REQUEST = 25
+# Lookups one team may have waiting for the egress service, which delivers for every team: every indicator of one case
+# (case_values keeps at most 200) at every provider that answers its type (four for an IP address). A request that would
+# go past it is refused whole, so one team's lookups cannot pile up in front of everyone's outbound messages.
+MAX_PENDING_LOOKUPS = 800
 PENDING_RETRY_AFTER = timedelta(hours=1)
 # A KEV sync still pending after this long is treated as lost (the egress service retries for well under an hour).
 KEV_PENDING_TIMEOUT = timedelta(hours=1)
@@ -121,9 +126,11 @@ def normalize(indicator_type: str, value: str) -> tuple[str, str] | None:
             return None
     if indicator_type == "ip":
         try:
-            return "ip", str(ipaddress.ip_address(value))
+            address = ipaddress.ip_address(value)
         except ValueError:
             return None
+        # An address with a zone (fe80::1%eth0) is never looked up: the zone is text of the case's, not part of an address.
+        return None if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None else ("ip", str(address))
     if indicator_type == "sha256":
         return "sha256", value.lower()
     if indicator_type == "cve":
@@ -136,6 +143,9 @@ def skip_reason(indicator_type: str, value: str, internal_domains: list[str]) ->
     if indicator_type == "cve":
         return None if CVE.fullmatch(value) else "invalid_value"
     if indicator_type == "ip":
+        if "%" in value:
+            # policy_address drops a zone; what would leave is the whole value, zone and all.
+            return "invalid_value"
         try:
             address = policy_address(value)
         except ValueError:
@@ -183,8 +193,8 @@ def case_values(case_id: int) -> list[tuple[str, str]]:
 def _expire_stale_claims(workspace: int) -> int:
     """Claims that never got (or lost) their outbox message: a lookup claimed but not linked within the retry window,
     and a KEV sync pending past its timeout, end as failed instead of showing "pending" for ever."""
-    lookup_cutoff = (utc_now() - PENDING_RETRY_AFTER).isoformat().replace("+00:00", "Z")
-    kev_cutoff = (utc_now() - KEV_PENDING_TIMEOUT).isoformat().replace("+00:00", "Z")
+    lookup_cutoff = iso_stamp(utc_now() - PENDING_RETRY_AFTER)
+    kev_cutoff = iso_stamp(utc_now() - KEV_PENDING_TIMEOUT)
     stale = (
         get_db()
         .execute(
@@ -241,7 +251,7 @@ def sync_results(workspace: int) -> int:
             now = iso_now()
             with transaction():
                 if status == "sent" and isinstance(detail, dict) and detail.get("state") in {"found", "not_found"}:
-                    expires = (utc_now() + timedelta(hours=int(current_app.config.get("ENRICHMENT_TTL_HOURS", 24)))).isoformat().replace("+00:00", "Z")
+                    expires = iso_stamp(utc_now() + timedelta(hours=int(current_app.config.get("ENRICHMENT_TTL_HOURS", 24))))
                     updated = get_db().execute(
                         "UPDATE enrichment_results SET state = ?, summary = ?, error_code = NULL, completed_at = ?, expires_at = ? WHERE id = ? AND state = 'pending'",
                         (detail["state"], json.dumps(detail.get("summary") or {}), now, expires, row["id"]),
@@ -319,11 +329,13 @@ def parse_kev_detail(detail: dict[str, Any]) -> dict[str, Any]:
 
 def _store_kev(workspace: int, catalog: dict[str, Any], source: str, actor: int | None) -> None:
     digest = hashlib.sha256(json.dumps(catalog["entries"], sort_keys=True).encode()).hexdigest()
+    rows = [(workspace, item["cve"], json.dumps(item, ensure_ascii=False)) for item in catalog["entries"]]
+    for row in rows:
+        # Text a column cannot take (half of a surrogate pair) fails here, before the team's copy is deleted: the sync's
+        # caller records the failure and commits, so a failure inside the insert below would leave no catalogue at all.
+        row[2].encode()
     get_db().execute("DELETE FROM kev_entries WHERE workspace_id = ?", (workspace,))
-    get_db().executemany(
-        "INSERT OR REPLACE INTO kev_entries(workspace_id, cve_id, entry) VALUES (?, ?, ?)",
-        [(workspace, item["cve"], json.dumps(item, ensure_ascii=False)) for item in catalog["entries"]],
-    )
+    get_db().executemany("INSERT OR REPLACE INTO kev_entries(workspace_id, cve_id, entry) VALUES (?, ?, ?)", rows)
     get_db().execute(
         "INSERT INTO kev_catalogs(workspace_id, state, source, catalog_version, date_released, entry_count, sha256, outbox_id, error_code, updated_by, updated_at) "
         "VALUES (?, 'ready', ?, ?, ?, ?, ?, NULL, NULL, ?, ?) ON CONFLICT(workspace_id) DO UPDATE SET state = 'ready', source = excluded.source, "
@@ -374,6 +386,7 @@ def _fresh(row: sqlite3.Row | None) -> bool:
 
 
 @enrichment_api.get("/api/cases/<int:case_id>/enrichment")
+@answers(200, 404)
 @require_permission("cases.read")
 def case_enrichment(case_id: int):
     """Every indicator of the case with what may be sent, the cached provider claims, local intelligence and KEV."""
@@ -425,7 +438,17 @@ def case_enrichment(case_id: int):
 
 
 @enrichment_api.post("/api/cases/<int:case_id>/enrichment")
+@answers(202, 404, 409, 422, 429)
 @require_permission("cases.update")
+@request_body(
+    variants={
+        "every indicator": structure({"all": boolean(description="Must be true")}, required=("all",)),
+        "one indicator": structure(
+            {"type": text(description="domain, hostname, ip, sha256 or cve; any other type matches no indicator of the case"), "value": text()},
+            required=("type", "value"),
+        ),
+    }
+)
 def request_enrichment(case_id: int):
     """Look up one indicator of the case ({"type", "value"}) or all of them ({"all": true}) at the team's providers."""
     case = _case(case_id)
@@ -451,7 +474,11 @@ def request_enrichment(case_id: int):
     else:
         return error_response("INVALID_ENRICHMENT_REQUEST", "حدد مؤشرًا من القضية أو كل المؤشرات", 422)
     sendable_values = [(kind, value) for kind, value in chosen if kind != "cve" and skip_reason(kind, value, settings["internal_domains"]) is None]
+    # Lookups that have answered since the last read no longer count as waiting (MAX_PENDING_LOOKUPS).
+    sync_results(workspace)
     fresh = 0
+    wanted: list[tuple[str, str, str]] = []
+    newly_pending = 0
     claimed: list[tuple[int, str, str, str]] = []
     now = iso_now()
     # The lookups are claimed in SOCify's database first and committed; only then do they go to the outbox (a separate
@@ -476,22 +503,31 @@ def request_enrichment(case_id: int):
                 if _fresh(existing):
                     fresh += 1
                     continue
-                get_db().execute(
-                    "INSERT INTO enrichment_results(workspace_id, provider, indicator_type, indicator_value, state, outbox_id, requested_by, requested_at) "
-                    "VALUES (?, ?, ?, ?, 'pending', NULL, ?, ?) ON CONFLICT(workspace_id, provider, indicator_type, indicator_value) DO UPDATE SET "
-                    "state = 'pending', summary = NULL, error_code = NULL, outbox_id = NULL, requested_by = excluded.requested_by, "
-                    "requested_at = excluded.requested_at, completed_at = NULL, expires_at = NULL",
-                    (workspace, provider, kind, value, actor_id(), now),
+                wanted.append((provider, kind, value))
+                if existing is None or existing["state"] != "pending":
+                    # A stale claim asked again is already counted among the pending ones.
+                    newly_pending += 1
+        # Counted where the claims are written, so two requests at once cannot both slip under the cap.
+        pending = get_db().execute("SELECT COUNT(*) FROM enrichment_results WHERE workspace_id = ? AND state = 'pending'", (workspace,)).fetchone()[0]
+        if pending + newly_pending > MAX_PENDING_LOOKUPS:
+            return error_response("ENRICHMENT_QUEUE_FULL", "طابور الإثراء ممتلئ؛ أعد المحاولة بعد انتهاء عمليات البحث الحالية", 429)
+        for provider, kind, value in wanted:
+            get_db().execute(
+                "INSERT INTO enrichment_results(workspace_id, provider, indicator_type, indicator_value, state, outbox_id, requested_by, requested_at) "
+                "VALUES (?, ?, ?, ?, 'pending', NULL, ?, ?) ON CONFLICT(workspace_id, provider, indicator_type, indicator_value) DO UPDATE SET "
+                "state = 'pending', summary = NULL, error_code = NULL, outbox_id = NULL, requested_by = excluded.requested_by, "
+                "requested_at = excluded.requested_at, completed_at = NULL, expires_at = NULL",
+                (workspace, provider, kind, value, actor_id(), now),
+            )
+            row = (
+                get_db()
+                .execute(
+                    "SELECT id FROM enrichment_results WHERE workspace_id = ? AND provider = ? AND indicator_type = ? AND indicator_value = ?",
+                    (workspace, provider, kind, value),
                 )
-                row = (
-                    get_db()
-                    .execute(
-                        "SELECT id FROM enrichment_results WHERE workspace_id = ? AND provider = ? AND indicator_type = ? AND indicator_value = ?",
-                        (workspace, provider, kind, value),
-                    )
-                    .fetchone()
-                )
-                claimed.append((int(row["id"]), provider, kind, value))
+                .fetchone()
+            )
+            claimed.append((int(row["id"]), provider, kind, value))
         if claimed:
             from ..autopsy_domain import custody
 
@@ -540,6 +576,7 @@ def _queue_lookups(workspace: int, claimed: list[tuple[int, str, str, str]], cla
 
 
 @enrichment_api.get("/api/enrichment/settings")
+@answers(200)
 @require_permission("cases.read")
 def settings_view():
     workspace = workspace_id()
@@ -559,14 +596,22 @@ def settings_view():
 
 
 @enrichment_api.put("/api/enrichment/settings")
+@answers(200, 403, 409, 422)
 @require_permission("cases.assign")
+@request_body(
+    {
+        "providers": array(text(description="A provider the server declares"), description="The providers to turn on; empty turns enrichment off"),
+        "internal_domains": array(text(description="A domain suffix that is never sent out"), max_items=50),
+    },
+    required=("providers", "internal_domains"),
+)
 def settings_update():
     if not _manager(current_user() or {}):
         return error_response("PERMISSION_DENIED", "إعدادات الإثراء لمدير الأمن السيبراني", 403)
     data = request.get_json(silent=True)
     if (
         not isinstance(data, dict)
-        or set(data) != {"providers", "internal_domains"}
+        or not {"providers", "internal_domains"} <= data.keys()
         or not isinstance(data["providers"], list)
         or not all(isinstance(name, str) and name in _declared() for name in data["providers"])
         or not isinstance(data["internal_domains"], list)
@@ -594,6 +639,7 @@ def settings_update():
 
 
 @enrichment_api.post("/api/enrichment/kev/sync")
+@answers(202, 403, 409, 503)
 @require_permission("cases.assign")
 def kev_sync():
     """Fetch the current KEV catalogue from CISA through the egress service."""
@@ -660,7 +706,9 @@ def _kev_pending_alive(workspace: int, row: sqlite3.Row) -> bool:
 
 
 @enrichment_api.post("/api/enrichment/kev")
+@answers(201, 403, 413, 422)
 @require_permission("cases.assign")
+@request_body(form({"file": upload("CISA's Known Exploited Vulnerabilities catalog as published (JSON), up to 16 MiB")}, required=("file",)))
 def kev_upload():
     """Replace the team's KEV catalogue with an uploaded copy of CISA's JSON file (for teams without outbound access)."""
     if not _manager(current_user() or {}):

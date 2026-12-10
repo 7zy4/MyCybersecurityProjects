@@ -173,7 +173,6 @@ def test_sparse_ip_lookup_with_ten_thousand_case_records(autopsy_case, client, d
         json.dumps(
             {
                 "case_records": 10000,
-                "human_participants": 0,
                 "measurement": "Flask test-client requests, local SQLite, concurrent development suites; not production load",
                 "requests": measurements,
             },

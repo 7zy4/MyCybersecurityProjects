@@ -1,0 +1,17 @@
+# A route out for AI triage (docs/operations.md, "الفرز الذكي"). By default the `ai` network is internal: the AI worker
+# reaches a model server container attached to that network and nothing else. Add this file only when the model is
+# outside it:
+#   - a remote HTTPS model: also set SOCIFY_AI_ALLOW_REMOTE=1 in .env;
+#   - a model on the Docker host: reach it through the host gateway (on Linux, add host.docker.internal:host-gateway
+#     to the ai-worker's extra_hosts in your own overlay).
+#   docker compose -f docker-compose.yml -f docker-compose.ai-remote.yml --profile ai up -d
+# The setting applies when the `ai` network is created. If it already exists (the stack ran with --profile ai before),
+# adding or removing this file may leave the network as it was: the worker then still has no route to the model, or
+# keeps the route out you meant to close. Stop the stack first so the network is created anew, then start it with the
+# files you now want:
+#   docker compose -f docker-compose.yml -f docker-compose.ai-remote.yml --profile ai down
+# It changes the `ai` network only. The AI worker holds the case database and the credential key, so with this file it
+# can reach any address its network allows: the application's own checks on the model address are then its only guard.
+networks:
+  ai:
+    internal: false

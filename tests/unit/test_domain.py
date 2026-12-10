@@ -136,7 +136,7 @@ def test_import_detection_and_parser_boundaries(app) -> None:
 
 def test_xml_entity_declaration_is_rejected(app) -> None:
     content = b'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Event>&xxe;</Event>'
-    with app.app_context(), pytest.raises(ValueError, match="entities are not allowed"):
+    with app.app_context(), pytest.raises(ValueError, match="الكيانات غير مسموحة"):
         _, records = parse_records("event.xml", content, "sysmon_xml", "fixture")
         list(records)
 
@@ -169,7 +169,7 @@ def test_supported_import_parsers(app, filename: str, content: bytes, selected_f
 
 
 def test_import_parser_negative_boundaries(app) -> None:
-    with pytest.raises(ValueError, match="binary"):
+    with pytest.raises(ValueError, match="محتوى ثنائيًا"):
         _decode(b"bad\x00text")
     with pytest.raises(ValueError, match="UTF-8"):
         _decode(b"\xff\xfe")
@@ -179,7 +179,6 @@ def test_import_parser_negative_boundaries(app) -> None:
         for filename, content, selected_format in (
             ("bad.csv", b"", "csv"),
             ("bad.json", b"[1]", "json"),
-            ("bad.jsonl", b"[]", "jsonl"),
             ("bad.log", b"not syslog", "syslog"),
             ("bad.access", b"not a web log", "web"),
             ("bad.auth", b"not an auth log", "linux_auth"),
@@ -188,9 +187,127 @@ def test_import_parser_negative_boundaries(app) -> None:
             with pytest.raises((ValueError, json.JSONDecodeError, StopIteration)):
                 _, records = parse_records(filename, content, selected_format, "fixture")
                 list(records)
+        # A line or a record that fails its own checks is one rejected row, with the reason that applies, and the
+        # records after it are still read: a JSON Lines line that holds no object, a record nested too deeply.
+        _, records = parse_records("bad.jsonl", b'[]\n{"title": "after"}', "jsonl", "fixture")
+        first, second = list(records)
+        assert first == {"__parse_error": "كل سطر في JSON Lines يجب أن يحوي كائنًا", "provenance": {"file_sha256": first["provenance"]["file_sha256"], "row": 1}}
+        assert second["title"] == "after"
         nested: object = {"value": 1}
         for _ in range(14):
             nested = {"next": nested}
-        with pytest.raises(ValueError, match="nesting"):
-            _, records = parse_records("deep.json", json.dumps(nested).encode(), "json", "fixture")
-            list(records)
+        _, records = parse_records("deep.json", json.dumps([nested, {"title": "after"}]).encode(), "json", "fixture")
+        first, second = list(records)
+        assert first["__parse_error"] == "تداخل JSON في السجل يتجاوز 12 مستوى" and first["provenance"]["row"] == 1
+        assert second["title"] == "after" and second["provenance"]["row"] == 2
+
+
+def test_server_stamps_always_carry_six_fraction_digits_so_they_sort_as_text(monkeypatch):
+    from socify import timeutils
+
+    whole = datetime(2026, 11, 23, 10, 0, 0, tzinfo=UTC)
+    later = datetime(2026, 11, 23, 10, 0, 0, 500000, tzinfo=UTC)
+    assert timeutils.iso_stamp(whole) == "2026-11-23T10:00:00.000000Z"
+    monkeypatch.setattr(timeutils, "utc_now", lambda: whole)
+    assert timeutils.iso_now() == "2026-11-23T10:00:00.000000Z"
+    # One width: the earlier moment sorts first as text, as SQLite compares the stored stamps.
+    assert sorted([timeutils.iso_stamp(later), timeutils.iso_now()]) == [timeutils.iso_now(), timeutils.iso_stamp(later)]
+
+
+def test_a_yearless_log_line_read_early_in_january_keeps_last_december(app, monkeypatch):
+    from socify import ingestion
+
+    monkeypatch.setattr(ingestion, "utc_now", lambda: datetime(2026, 1, 2, 8, 0, tzinfo=UTC))
+    lines = "\n".join(
+        [
+            "<34>Dec 31 23:00:00 host sshd[1]: Failed password for analyst from 198.51.100.7 port 22 ssh2",
+            "<34>Jan  2 07:00:00 host sshd[1]: Failed password for analyst from 198.51.100.7 port 22 ssh2",
+        ]
+    ).encode()
+    options = {"mapping": {}, "source_timezone": "UTC"}
+    with app.app_context():
+        _, records = parse_records("auth.log", lines, "syslog", "edge", options)
+        assert [record["event_time"] for record in records] == ["2025-12-31T23:00:00Z", "2026-01-02T07:00:00Z"]
+        # A year the importer declared is taken as it is.
+        _, declared = parse_records("auth.log", lines, "syslog", "edge", {**options, "source_year": 2024})
+        assert [record["event_time"] for record in declared] == ["2024-12-31T23:00:00Z", "2024-01-02T07:00:00Z"]
+
+
+def test_a_syslog_priority_is_a_log_line_and_only_event_xml_is_read_as_xml():
+    assert _detect_format("stream.log", b"<34>Oct 11 22:14:15 host sshd[1]: Failed password for root\n") == "syslog"
+    assert _detect_format("stream.log", b"<165>1 2026-11-23T10:00:00Z host app 1 ID47 - message\n") == "syslog"
+    assert _detect_format("stream.log", b"<134>Dec  4 10:00:00 fw CEF:0|Vendor|Product|1.0|100|Blocked|5|src=198.51.100.7\n") == "cef"
+    assert _detect_format("stream.log", b'<?xml version="1.0"?><Events></Events>') == "sysmon_xml"
+    assert _detect_format("stream.log", b"<Events><Event /></Events>") == "sysmon_xml"
+
+
+def test_xml_with_a_comment_before_its_root_or_another_root_or_named_xml_is_read_as_xml():
+    assert _detect_format("events.xml", b"<!-- exported from the collector -->\n<Events><Event /></Events>") == "sysmon_xml"
+    assert _detect_format("stream.log", b"<!-- exported -->\n<Events />") == "sysmon_xml"
+    assert _detect_format("events.xml", b"<Records><Record /></Records>") == "sysmon_xml"
+    assert _detect_format("events.xml", b"\n\n  <Events/>") == "sysmon_xml"
+    # A priority is still a log line, whatever the file is named.
+    assert _detect_format("events.xml", b"<34>Oct 11 22:14:15 host sshd[1]: Failed password for root\n") == "syslog"
+
+
+def test_29_february_without_a_year_is_read_in_the_last_year_that_has_it(app, monkeypatch):
+    from socify import ingestion
+    from socify.validation import ValidationError
+
+    line = b"<34>Feb 29 10:00:00 host sshd[1]: Failed password for analyst from 198.51.100.7 port 22 ssh2"
+    options = {"mapping": {}, "source_timezone": "UTC"}
+    monkeypatch.setattr(ingestion, "utc_now", lambda: datetime(2029, 1, 2, 8, 0, tzinfo=UTC))
+    with app.app_context():
+        [record] = list(parse_records("auth.log", line, "syslog", "edge", options)[1])
+        assert record["event_time"] == "2028-02-29T10:00:00Z"
+        # The record says which year was taken: last year's, not this year's.
+        assert record["raw_payload"]["timestamp_assumption"] == "previous_year_utc"
+    assert ingestion._yearless_time("Oct", "19", "10:00:00", None) == ("2028-10-19T10:00:00Z", "previous_year_utc")
+    assert ingestion._yearless_time("Jan", "1", "10:00:00", None) == ("2029-01-01T10:00:00Z", "current_year_utc")
+    assert ingestion._yearless_time("Feb", "29", "10:00:00", 2024) == ("2024-02-29T10:00:00Z", "declared_year_utc")
+    # Refused only when no year tried has the day (never accepted for the leap year it was first read in): the declared
+    # year, or this year and the last when none is declared.
+    with pytest.raises(ValidationError, match="^تاريخ السطر 29 فبراير، والسنة المعلنة للمصدر ليست كبيسة$"):
+        ingestion._yearless_time("Feb", "29", "10:00:00", 2023)
+    monkeypatch.setattr(ingestion, "utc_now", lambda: datetime(2027, 3, 1, 8, 0, tzinfo=UTC))
+    with pytest.raises(ValidationError, match="^تاريخ السطر 29 فبراير، ولا يقع في هذا العام حتى الآن ولا في العام الماضي؛ حدد سنة المصدر$"):
+        ingestion._yearless_time("Feb", "29", "10:00:00", None)
+
+
+def test_a_year_read_from_last_year_or_declared_is_still_read_in_the_declared_zone(app, monkeypatch):
+    from socify import ingestion
+
+    monkeypatch.setattr(ingestion, "utc_now", lambda: datetime(2026, 1, 2, 8, 0, tzinfo=UTC))
+    line = b"<34>Dec 31 23:00:00 host sshd[1]: Failed password for analyst from 198.51.100.7 port 22 ssh2"
+    with app.app_context():
+        for extra, expected in (({}, "2025-12-31T20:00:00"), ({"source_year": 2024}, "2024-12-31T20:00:00")):
+            [record] = list(parse_records("auth.log", line, "syslog", "edge", {"mapping": {}, "source_timezone": "Asia/Riyadh", **extra})[1])
+            assert str(record["event_time"]).startswith(expected), (extra, record["event_time"])
+
+
+def test_a_csv_row_is_placed_on_the_line_it_starts_on_and_keeps_its_key(app):
+    content = b'title,description\nFirst,plain\n\nSecond,"spans\ntwo lines"\nThird,after\n'
+    with app.app_context():
+        records = list(parse_records("rows.csv", content, "csv", "fixture")[1])
+    # Line 3 is blank and the second record's quoted value runs onto line 5.
+    assert [record["provenance"]["row"] for record in records] == [2, 4, 6]
+    # The key keeps the record's place among the records, so a file imported before keeps its keys.
+    assert [record["idempotency_key"].rsplit(":", 1)[1] for record in records] == ["2", "3", "4"]
+
+
+def test_due_dates_and_session_cut_offs_are_stamped_with_six_fraction_digits(app, monkeypatch):
+    from socify import security
+    from socify.autopsy_workflow import _project_due
+
+    whole_hour = datetime(2026, 11, 23, 10, 0, 0, tzinfo=UTC)
+    assert _project_due(whole_hour, 3600, {"mode": "24x7", "timezone": "UTC"}) == "2026-11-23T11:00:00.000000Z"
+    assert _project_due(whole_hour, 0, {"mode": "24x7", "timezone": "UTC"}) == "2026-11-23T10:00:00.000000Z"
+    # A session seen exactly a minute ago, stored with its six digits, is not touched again; compared with a cut-off
+    # written without them it sorted before it and was written on every request of that second.
+    monkeypatch.setattr(security, "utc_now", lambda: datetime(2026, 11, 23, 10, 1, 0, tzinfo=UTC))
+
+    def no_write():
+        raise AssertionError("the session was written again")
+
+    monkeypatch.setattr(security, "get_db", no_write)
+    security._touch_session({"id": 1, "last_seen_at": "2026-11-23T10:00:00.000000Z"}, "2026-11-23T10:01:00.000000Z")

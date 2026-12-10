@@ -1,11 +1,13 @@
 """Use observed indicators, retained sources, and watchlist decisions as an analyst."""
 
+import hashlib
 import json
 
 import pytest
+from conftest import DEMO_LOGIN_VALUE
 from playwright.sync_api import expect
 
-from tests.e2e.browser_helpers import assert_accessible
+from tests.e2e.browser_helpers import assert_accessible, launch_browser, next_frames, serve_app, shared_playwright
 from tests.e2e.test_assignment_handoff_journeys import role_permission
 from tests.e2e.test_batch_boundary_journeys import restrict_batch
 from tests.e2e.test_case_continuity_journeys import panel
@@ -13,7 +15,7 @@ from tests.e2e.test_followup_handoff_journeys import evidence_images, manager_ca
 from tests.e2e.test_report_recovery_journeys import report, report_path
 from tests.e2e.test_review_workflow import ARTIFACTS, review_session
 
-WATCHLIST = "قائمة مراقبة الإيميلات والـ IPs المشبوهة (Watchlist)"
+WATCHLIST = "قائمة المراقبة"
 SCAN = "فحص سجلات القضية مقابل قائمة المراقبة الآن"
 IP = "203.0.113.55"
 NOTE = "Retained gateway indicator requiring review"
@@ -169,14 +171,17 @@ def test_analyst_can_interpret_and_act_on_retained_indicators(app, language, sce
                     elif scenario == "watchlist-disable-reactivate":
                         # Switching an indicator off or on changes what the whole team watches: the analyst is offered
                         # neither, and the intelligence owner (here the manager) decides.
-                        expect(watch_row(j).get_by_role("button", name=j.text("إيقاف"), exact=True)).to_have_count(0)
+                        expect(watch_row(j).get_by_role("button", name=f"{j.text('إيقاف')}: {IP}", exact=True)).to_have_count(0)
                         manager.nav("المؤشرات")
-                        manager.click("button", "إيقاف", watch_row(manager))
+                        # Each row's actions are named with the indicator they act on.
+                        watch_row(manager).get_by_role("button", name=f"{manager.text('إيقاف')}: {IP}", exact=True).click()
+                        manager.settle()
                         upload(j, "later")
                         assert len(state(j)[1]["items"]) == 1
                         j.nav("المؤشرات")
                         expect(watch_row(j)).to_contain_text(j.text("متوقف"))
-                        manager.click("button", "تفعيل", watch_row(manager))
+                        watch_row(manager).get_by_role("button", name=f"{manager.text('تفعيل')}: {IP}", exact=True).click()
+                        manager.settle()
                         j.click("button", SCAN, watch(j))
                         assert len(state(j)[1]["items"]) == 2
                         assert state(j)[0]["items"][0]["hits_count"] == 2
@@ -226,3 +231,98 @@ def test_analyst_can_interpret_and_act_on_retained_indicators(app, language, sce
         evidence_images(j, result)
         if scenario.startswith("watchlist-"):
             watch(j).screenshot(path=str(ARTIFACTS / f"{scenario}-{language}-target.png"))
+
+
+# The room a field's placeholder needs in the field's own font, against the room the field gives it.
+PLACEHOLDER_ROOM = """(input) => {
+  const style = getComputedStyle(input);
+  const context = document.createElement("canvas").getContext("2d");
+  context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  return {needed: context.measureText(input.placeholder).width, room: input.clientWidth - parseFloat(style.paddingInlineStart) - parseFloat(style.paddingInlineEnd)};
+}"""
+
+# The element is narrowed until a line can end right after the word's last hyphen, where a browser may break; then the
+# lines the word itself lies on are counted. The element's text is returned to show it is unchanged.
+WORD_LINES = """(element, word) => {
+  const pieces = [];
+  let text = "";
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  for (let node; (node = walker.nextNode()); text += node.data) pieces.push([node, text.length]);
+  const point = (offset) => {
+    const [node, start] = pieces.find(([node, start]) => offset <= start + node.data.length);
+    return [node, offset - start];
+  };
+  const range = (from, to) => {
+    const span = document.createRange();
+    span.setStart(...point(from));
+    span.setEnd(...point(to));
+    return span;
+  };
+  const index = text.indexOf(word);
+  element.style.whiteSpace = "nowrap";
+  const head = [...range(0, index + word.lastIndexOf("-") + 1).getClientRects()].reduce((sum, rect) => sum + rect.width, 0);
+  Object.assign(element.style, {whiteSpace: "", display: "inline-block", inlineSize: `${Math.ceil(head) + 1}px`, maxInlineSize: "none"});
+  const tops = [...range(index, index + word.length).getClientRects()].filter((rect) => rect.width > 0).map((rect) => Math.round(rect.top));
+  return {text: element.textContent, lines: new Set(tops).size};
+}"""
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("language", ["ar", "en"])
+def test_the_note_hint_fits_its_field_and_codes_never_break_at_their_hyphens(app, client, login_as, language):
+    """The note field's hint is read whole on a desktop and a phone; "SHA-256" in a narrow type column, and a host name
+    ending a case title, wrap as whole words instead of leaving "SHA-" or "PRC-WS-" at the end of a line."""
+    login_as("analyst")
+    titles = {"ar": "انتشار جانبي من PRC-WS-06", "en": "Lateral movement from PRC-WS-06"}
+    created = client.post(
+        "/api/cases",
+        json={"title": titles["ar"], "title_en": titles["en"], "reason": "alert_review", "objective": "Establish impact from retained evidence"},
+    )
+    assert created.status_code == 201, created.json
+    case_id = created.json["id"]
+    digest = hashlib.sha256(b"invoice attachment").hexdigest()
+    watched = client.post(
+        "/api/watchlist", json={"indicator_type": "sha256", "value": digest, "severity": "high", "note": "Invoice attachment", "source_case_id": case_id}
+    )
+    assert watched.status_code == 201, watched.json
+    app.config.update(WTF_CSRF_ENABLED=True)
+    server = serve_app(app)
+    try:
+        with shared_playwright() as playwright:
+            browser = launch_browser(playwright)
+            base = f"http://127.0.0.1:{server.server_port}"
+            page = browser.new_page(locale="ar-SA" if language == "ar" else "en-US", viewport={"width": 1440, "height": 900})
+            page.set_default_timeout(15000)
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(base + "/login")
+            page.locator("#email").fill("analyst@socify.local")
+            page.locator("#password").fill(DEMO_LOGIN_VALUE)
+            page.locator("button[type=submit]").click()
+            page.wait_for_url("**/cases")
+            text = (lambda arabic: arabic) if language == "ar" else (lambda arabic: page.evaluate("text => SOCifyLocale.text(text)", arabic))
+            page.goto(base + f"/threat-intel?case_id={case_id}")
+            page.locator('#workspace[aria-busy="false"]').wait_for()
+            page.evaluate("document.fonts.ready.then(() => true)")
+            note = page.locator(".watchlist-form input[name=note]")
+            for width, height in ((1440, 900), (390, 844)):
+                page.set_viewport_size({"width": width, "height": height})
+                next_frames(page)
+                fit = note.evaluate(PLACEHOLDER_ROOM)
+                assert fit["needed"] <= fit["room"], f"{note.get_attribute('placeholder')!r} needs {fit['needed']:.0f}px of {fit['room']:.0f}px at {width}px"
+            page.set_viewport_size({"width": 1440, "height": 900})
+            kind = text("بصمة SHA-256")
+            cell = page.get_by_role("cell", name=kind, exact=True)
+            expect(cell).to_be_visible()
+            assert cell.locator("bdi").evaluate(WORD_LINES, "SHA-256") == {"text": kind, "lines": 1}
+            title = titles[language]
+            heading = page.locator(".context-summary strong").filter(has_text=title)
+            assert heading.evaluate(WORD_LINES, "PRC-WS-06") == {"text": title, "lines": 1}
+            page.goto(base + "/cases")
+            page.locator('#workspace[aria-busy="false"]').wait_for()
+            link = page.locator("a.case-link").filter(has_text=title).first
+            assert link.evaluate(WORD_LINES, "PRC-WS-06") == {"text": title, "lines": 1}
+            assert not errors, errors
+            browser.close()
+    finally:
+        server.shutdown()

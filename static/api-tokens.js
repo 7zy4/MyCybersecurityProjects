@@ -45,23 +45,28 @@ window.SOCifyApiTokens = (() => {
       const chosen = boxes.filter((box) => box.checked).map((box) => box.value);
       if (!chosen.length) { errors.textContent = t("اختر نطاقًا واحدًا على الأقل"); errors.hidden = false; return; }
       submit.disabled = true;
+      let created;
       try {
-        const created = await api("/api/tokens", { method: "POST", body: { name: name.value.trim(), scopes: chosen, expires_in_days: Number(expiry.value) } });
-        SOCifyDrafts.saved(form);
-        dialog.close();
-        autopsyModal(t("رمز API جديد"), node("div", { class: "form-grid" }, [
-          field(t("الرمز"), node("input", { readonly: true, value: created.token, dir: "ltr", "data-api-token": "" }), true),
-          node("p", { class: "field-hint span-2", text: t("يظهر الرمز مرة واحدة فقط.") }),
-        ]));
-        await done();
-      } catch (error) { errors.textContent = error.message; errors.hidden = false; }
+        // The server asks for the manager's password again before issuing a token (withPasswordStepUp, autopsy.js).
+        created = await withPasswordStepUp((extra) => api("/api/tokens", { method: "POST", body: { name: name.value.trim(), scopes: chosen, expires_in_days: Number(expiry.value), ...extra } }));
+      } catch (error) { errors.textContent = error.message; errors.hidden = false; return; }
       finally { submit.disabled = false; }
+      SOCifyDrafts.saved(form);
+      dialog.close();
+      autopsyModal(t("رمز API جديد"), node("div", { class: "form-grid" }, [
+        field(t("الرمز"), node("input", { readonly: true, value: created.token, dir: "ltr", "data-api-token": "" }), true),
+        node("p", { class: "field-hint span-2", text: t("يظهر الرمز مرة واحدة فقط.") }),
+      ]));
+      // The form's dialog is closed by now: a list that fails to load is said on the page, not in that form.
+      await done().catch(handleError);
     });
   }
 
   async function render(holder, create) {
     const data = await api("/api/tokens");
     create.onclick = () => createDialog(data.scopes, () => render(holder, create));
+    // A revoke redraws the list in place: focus goes back into it (the panel heading when the button went with the row).
+    const settle = holdFocus(holder);
     holder.replaceChildren(data.items.length ? stackedTable([
       { label: t("الاسم"), value: (item) => node("span", { "data-user-content": "true", text: item.name }) },
       { label: t("البادئة"), value: (item) => node("bdi", { class: "mono", dir: "ltr", text: `${item.display_prefix}…` }) },
@@ -69,11 +74,12 @@ window.SOCifyApiTokens = (() => {
       { label: t("ينتهي"), value: (item) => timeNode(item.expires_at) },
       { label: t("آخر استخدام"), value: (item) => (item.last_used_at ? timeNode(item.last_used_at) : t("لم يُستخدم")) },
       { label: t("الحالة"), value: (item) => node("span", { class: statusTone(item), text: status(item) }) },
-      { label: t("إجراء"), value: (item) => (item.active ? button(t("إلغاء الرمز"), async () => {
-        if (!window.confirm(t("إلغاء الرمز يوقف كل نظام يستخدمه فورًا. هل تريد المتابعة؟"))) return;
+      { label: t("إجراء"), value: (item) => (item.active ? autopsyRowAction(button(t("إلغاء الرمز"), async () => {
+        if (!window.confirm(SOCifyLocale.template`إلغاء الرمز ${isolated(item.name)}؟ يتوقف كل نظام يستخدمه فورًا.`)) return;
         try { await api(`/api/tokens/${item.id}`, { method: "DELETE" }); await render(holder, create); } catch (error) { handleError(error); }
-      }) : "—") },
+      }), item.name) : "—") },
     ], data.items) : emptyState(t("لا توجد رموز API"), null));
+    settle();
   }
 
   // The panel for the Integrations page, or null for anyone who does not manage the team.

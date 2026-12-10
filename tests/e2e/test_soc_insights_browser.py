@@ -39,7 +39,7 @@ def test_uploaded_case_dashboard_dossier_and_explicit_report_answers(app, langua
             page.locator('#workspace[aria-busy="false"]').wait_for()
             case = page.evaluate("""async () => {
                 const c=await api('/api/cases',{method:'POST',body:{title:'Endpoint investigation',severity:'high'}});
-                await api(`/api/cases/${c.id}/imports`,{method:'POST',body:{filename:'endpoint.json',content:JSON.stringify([{title:'Process execution',hostname:'workstation-23',process_name:'powershell.exe',command_line:'powershell.exe -enc AAAA'}])}});
+                await api(`/api/cases/${c.id}/imports`,{method:'POST',body:{filename:'endpoint.json',content:JSON.stringify([{title:'Process execution',hostname:'workstation-23',process_name:'powershell.exe',command_line:'powershell.exe -enc AAAA',normalized_fields:{hashes:'SHA256=ABCDEF0123456789'}}])}});
                 return c;
             }""")
             page.goto(base + "/performance?member=team")
@@ -70,6 +70,9 @@ def test_uploaded_case_dashboard_dossier_and_explicit_report_answers(app, langua
             assert page.locator(".dossier-view details").count() == 0
             process = "العملية" if language == "ar" else "Process"
             assert "powershell.exe" in page.get_by_role("row", name=f"{process} powershell.exe", exact=True).inner_text()
+            # A Sysmon record's labelled hashes have a name of their own, not their storage key.
+            hashes = "بصمات الملف" if language == "ar" else "File hashes"
+            assert page.get_by_role("row", name=f"{hashes} SHA256=ABCDEF0123456789", exact=True).count() == 1
             assert page.locator(".dossier-view pre:visible").count() == 1
             assert page.locator(".monitoring-view .pagination").count() == 0
             assert page.locator(".alert-property-table").evaluate_all("tables => tables.every(table => table.scrollWidth <= table.clientWidth + 2)")

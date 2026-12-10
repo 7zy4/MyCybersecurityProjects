@@ -198,18 +198,43 @@ ARCHIVED_EVENT = {
 
 
 def test_a_restored_event_is_checked_as_new_input_would_be():
-    restored = _restored_event({**ARCHIVED_EVENT, "http_status": 99999, "tags": "not json", "status": "deleted", "raw_hash": "forged"})
-    assert restored["http_status"] is None and restored["tags"] == "[]" and restored["status"] == "open"
+    restored, replaced = _restored_event({**ARCHIVED_EVENT, "http_status": 99999, "tags": "not json", "status": "deleted", "raw_hash": "forged"})
+    assert restored["http_status"] is None and restored["tags"] == "[]" and restored["status"] == "open" and replaced == 0
     assert restored["raw_hash"] == "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"  # pragma: allowlist secret - SHA-256 of "{}"
 
 
 @pytest.mark.parametrize(
     "change",
-    [{"severity": "catastrophic"}, {"title": ""}, {"title": "x" * 300}, {"raw_data": 5}, {"event_time": "yesterday"}, {"source": "a\x00b"}],
+    [
+        {"severity": "catastrophic"},
+        {"title": ""},
+        {"title": "x" * 300},
+        {"raw_data": 5},
+        {"event_time": "yesterday"},
+        {"source": 7},
+        # Lists ingestion would never store: the case graph binds each technique identifier as one value.
+        {"mitre_ids": json.dumps([{"id": "T1059"}])},
+        {"mitre_ids": json.dumps([["T1059"]])},
+        {"mitre_ids": json.dumps([f"T{number}" for number in range(1000, 1021)])},
+        {"tags": json.dumps([3])},
+        {"tags": json.dumps(["x" * 81])},
+        {"tags": json.dumps(["tag"] * 51)},
+        {"normalized_fields": json.dumps({"field": "x" * (1024 * 1024)})},
+    ],
 )
 def test_a_restored_event_that_new_input_would_refuse_is_refused(change):
     with pytest.raises(ValidationError):
         _restored_event({**ARCHIVED_EVENT, **change})
+
+
+def test_restored_event_text_keeps_line_breaks_and_replaces_other_control_characters():
+    restored, replaced = _restored_event(
+        {**ARCHIVED_EVENT, "description": "first line\r\nsecond\tline\x00 \x1b[31mred", "source": "Sys\x07mon", "tags": json.dumps(["kept"])}
+    )
+    assert restored["description"] == "first line\r\nsecond\tline� �[31mred"
+    assert restored["source"] == "Sys�mon"
+    assert restored["tags"] == '["kept"]'
+    assert replaced == 3
 
 
 def test_password_fields_read_left_to_right_on_every_page():

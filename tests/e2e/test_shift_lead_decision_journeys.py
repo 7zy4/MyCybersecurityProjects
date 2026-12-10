@@ -1,7 +1,6 @@
 """Distinct shift-lead decisions, followed by retained interface actions.
 
-Historical dates, populations and source peers are explicit fixtures. These are
-scripted task simulations, not observations of human participants.
+Historical dates, populations and source peers are explicit fixtures.
 """
 
 import hashlib
@@ -22,43 +21,27 @@ from tests.e2e.test_case_summary_recovery_journeys import member_form
 from tests.e2e.test_closed_performance_journeys import select_queue
 from tests.e2e.test_investigation_link_journeys import corrective_dialog, records
 from tests.e2e.test_native_corrective_followup import approve, pdf_link, prepare
-from tests.e2e.test_performance_decision_journeys import describe, new_history, open_case, plain, policy_fixture, prepare_review, save_note, stamp
+from tests.e2e.test_performance_decision_journeys import new_history, open_case, plain, policy_fixture, prepare_review, save_note, stamp
 from tests.e2e.test_performance_goal_journeys import counter, delivery, period
 from tests.e2e.test_report_recovery_journeys import report, report_path
 from tests.e2e.test_review_workflow import review_session
 from tests.e2e.test_source_goal_journeys import create_connector
-from tests.e2e.test_source_lifecycle_journeys import source_row
+from tests.e2e.test_source_lifecycle_journeys import closed_case_pull_refusal, source_row
 from tests.integration.test_source_https_transport import tls_source  # noqa: F401 -- controlled TLS peer fixture
 
 ARTIFACTS = Path("artifacts/e2e/shift-lead")
 SCENARIOS = [
-    "NEXT-17-median-outlier-choice",
-    "NEXT-18-cross-year-activity",
-    "NEXT-25-unassigned-case-cohort",
-    "NEXT-28-quiet-period-old-backlog",
-    "NEXT-35-weighted-team-speed",
+    "median-outlier-choice",
+    "cross-year-activity",
+    "unassigned-case-cohort",
+    "quiet-period-old-backlog",
+    "weighted-team-speed",
 ]
-NOVELTY = {
-    "NEXT-17": "Prior member/period filters do not distinguish a median bottleneck from a single extreme duration; this ends with a scoped corrective follow-up.",
-    "NEXT-18": "Prior period filtering and history pagination do not distinguish matching month/day activity across years or reconcile chart and daily totals before choosing a case.",
-    "NEXT-22": "Prior wrong-case source delivery and stale report retries do not cover a correctly scoped source blocked by a closed lifecycle and recovered through authorized reopening.",
-    "NEXT-25": "Prior task handoff credit does not reconcile team case cohorts with active and closed unassigned cases before assigning an owner.",
-    "NEXT-28": "Prior empty personal workspaces differ from an empty recent activity period with an older critical overdue investigation still requiring action.",
-    "NEXT-35": "Prior missing SLA samples differ from unequal fully measured member populations: 1/1 and 1/19 must combine to 2/20, followed by a late-case corrective action.",
-}
 
 
 def evidence_context(monkeypatch):
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", ARTIFACTS)
-
-
-def describe_decision(result, scenario):
-    describe(result, scenario)
-    result["novelty_review"] = NOVELTY[scenario[:7]]
-    result["persona"] = "Incoming shift lead reading operational evidence before acting"
-    result["clean_round_claimed"] = False
-    result["scenario_count"] = "One semantic condition; Arabic and English are variants, not separate users"
 
 
 def capture(j, result, suffix="outcome"):
@@ -133,29 +116,28 @@ def team_row_counts(j, name):
 def test_shift_lead_acts_on_the_relevant_population(app, database, monkeypatch, language, scenario):
     evidence_context(monkeypatch)
     with review_session(app, language, scenario) as (j, manager, result):
-        describe_decision(result, scenario)
         manager.login("manager@socify.local")
         manager.case_id, manager.case_url = j.case_id, j.case_url
         now = utc_now().replace(second=0, microsecond=0)
         analyst = j.page.evaluate("state.user.id")
         analyst_name = j.page.evaluate("state.user.name")
         subject = manager
-        if scenario.startswith("NEXT-17"):
+        if scenario == "median-outlier-choice":
             histories = [
                 duration_history(j, database, now - timedelta(days=3), detect, contain, f"Stage review {detect} minutes")
                 for detect, contain in [(2, 5), (3, 6), (120, 7)]
             ]
-        elif scenario.startswith("NEXT-18"):
+        elif scenario == "cross-year-activity":
             latest = (now - timedelta(days=3)).replace(day=1, hour=9, minute=0)
             previous = latest.replace(year=latest.year - 1)
             database.execute("UPDATE incident_cases SET created_at=?,title='Latest annual gateway burst' WHERE id=?", (stamp(latest), j.case_id))
             for index in range(2):
                 new_history(j, database, f"Latest annual companion {index + 1}", latest + timedelta(minutes=index + 1))
                 new_history(j, database, f"Prior-year gateway review {index + 1}", previous, closed=previous + timedelta(hours=1))
-        elif scenario.startswith("NEXT-25"):
+        elif scenario == "unassigned-case-cohort":
             unassigned = create_unassigned(manager, database, "Unclaimed gateway investigation", now - timedelta(days=1))
             unassigned_closed = create_unassigned(manager, database, "Historical unassigned closure", now - timedelta(days=2), closed=True)
-        elif scenario.startswith("NEXT-28"):
+        elif scenario == "quiet-period-old-backlog":
             subject = j
             database.execute(
                 "UPDATE incident_cases SET created_at=?,sla_due_at=?,severity='critical' WHERE id=?",
@@ -193,10 +175,10 @@ def test_shift_lead_acts_on_the_relevant_population(app, database, monkeypatch, 
                 histories.append(item["id"])
 
         subject.nav("الأداء")
-        period(subject, "all" if scenario.startswith("NEXT-18") else "7")
+        period(subject, "all" if scenario == "cross-year-activity" else "7")
         result["visible_decision_basis"] = subject.page.locator(".performance-view").inner_text()
         capture(subject, result, "decision")
-        if scenario.startswith("NEXT-17"):
+        if scenario == "median-outlier-choice":
             durations = subject.page.locator(".performance-duration-row")
             assert plain(durations.nth(0).locator("strong").inner_text()).startswith("3 ")
             assert plain(durations.nth(2).locator("strong").inner_text()).startswith("6 ")
@@ -226,7 +208,7 @@ def test_shift_lead_acts_on_the_relevant_population(app, database, monkeypatch, 
             assert workflow(subject)["metrics"]["detection_delay_seconds"] == 7200
             follow_up(subject, "Review the exceptional 120-minute detection delay separately from routine containment")
             assert subject.state()["status"] == "closed"
-        elif scenario.startswith("NEXT-18"):
+        elif scenario == "cross-year-activity":
             subject.page.locator(".performance-data > summary").click()
             rows = subject.page.locator(".performance-data tbody tr")
             assert rows.count() == 2
@@ -248,7 +230,7 @@ def test_shift_lead_acts_on_the_relevant_population(app, database, monkeypatch, 
             snapshot = report(subject, report_path(subject))["payload"]
             assert snapshot["case"]["title"] == "Latest annual gateway burst"
             assert str(latest.year) in json.dumps(snapshot["records"]["war_room"])
-        elif scenario.startswith("NEXT-25"):
+        elif scenario == "unassigned-case-cohort":
             assert counter(subject, "قضايا نشطة") == 2 and counter(subject, "أغلقت خلال الفترة") == 1
             assert attention(subject, "قضايا دون مسؤول" if language == "ar" else "Unassigned cases") == 1
             assert team_row_counts(subject, analyst_name)[:2] == [1, 0]
@@ -269,7 +251,7 @@ def test_shift_lead_acts_on_the_relevant_population(app, database, monkeypatch, 
             delivery(subject).get_by_role("link", name=analyst_name, exact=True).click()
             subject.settle()
             assert counter(subject, "قضايا نشطة") == 2
-        elif scenario.startswith("NEXT-28"):
+        elif scenario == "quiet-period-old-backlog":
             expect(subject.page.locator("[data-completion-value]")).to_have_text("—")
             assert counter(subject, "قضايا نشطة") == 1 and counter(subject, "أغلقت خلال الفترة") == 0
             expect(subject.page.locator(".performance-chart-empty")).to_be_visible()
@@ -326,17 +308,16 @@ def test_shift_lead_acts_on_the_relevant_population(app, database, monkeypatch, 
 def test_source_owner_reopens_closed_work_before_receiving_later_evidence(app, monkeypatch, tls_source, language):  # noqa: F811 -- imported fixture
     evidence_context(monkeypatch)
     monkeypatch.setenv("SOCIFY_SOURCE_ALLOWLIST", "siem.example")
-    scenario = "NEXT-22-pull-into-closed-case"
+    scenario = "pull-into-closed-case"
     tls_source["responses"]["body"] = (
         json.dumps({"external_id": "later-review-1", "title": "Later gateway evidence", "hostname": "LATER-GATEWAY"}).encode() + b"\n"
     )
     with local_worker_services(app.config), review_session(app, language, scenario) as (j, manager, result):
-        describe_decision(result, scenario)
         manager.login("manager@socify.local")
         manager.case_id, manager.case_url = j.case_id, j.case_url
         manager.page.goto(j.case_url)
         manager.settle()
-        create_connector(manager, tls_source["url"] + "/events")
+        connector = create_connector(manager, tls_source["url"] + "/events")
         prepare_review(j)
         manager.page.goto(j.case_url + "?tab=reports")
         manager.settle()
@@ -351,18 +332,8 @@ def test_source_owner_reopens_closed_work_before_receiving_later_evidence(app, m
         manager.decision("closed", "Independent review accepted the report and retained maintenance evidence")
         before = manager.state()
         manager.click("link", "السجلات")
-        pull = source_row(manager).get_by_role("button", name=manager.text("سحب السجلات الآن"), exact=True)
-        if pull.count() and pull.is_enabled():
-            with manager.page.expect_response(lambda response: response.url.endswith("/pull") and response.request.method == "POST") as blocked:
-                pull.click()
-            manager.settle()
-            assert blocked.value.status in {403, 409, 422}
-            expect(manager.page.locator("#global-message")).to_be_visible()
-            result["closed_pull_observation"] = manager.page.locator("#global-message").inner_text()
-        else:
-            if pull.count():
-                expect(pull).to_be_disabled()
-            result["closed_pull_observation"] = "Closed case offers no enabled source pull control"
+        status, code = closed_case_pull_refusal(manager, j.case_id, connector)
+        result["closed_pull_observation"] = f"Closed case offers no source pull control; a pull sent anyway is refused {status} {code}"
         assert manager.state()["version"] == before["version"] and manager.state()["evidence"] == before["evidence"]
         assert report(manager, prior_path)["payload"] == prior["payload"]
         assert not tls_source["requests"]

@@ -5,8 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from conftest import DEMO_LOGIN_VALUE
 from test_autopsy_teams import new_member
 
-from scripts.bootstrap_team import create_manager
 from socify.timeutils import iso_now
+from tests.conftest import create_team
 
 
 def authenticated(app, email):
@@ -21,7 +21,7 @@ def test_independent_teams_cannot_leak_duplicate_indicator_or_log_links(autopsy_
     indicator = {"type": "ip", "value": "2001:0db8::40", "classification": "observable", "source": "Team-local retained source"}
     created_first = client.post(first + "/records/indicator", json=indicator)
     assert created_first.status_code == 201
-    create_manager(app, "independent-team@example.test", "Independent manager", "Independent organization", DEMO_LOGIN_VALUE)
+    create_team(app, "independent-team@example.test", "Independent manager", "Independent organization", DEMO_LOGIN_VALUE)
     other = authenticated(app, "independent-team@example.test")
     created = other.post(
         "/api/cases",
@@ -81,15 +81,16 @@ def test_simultaneous_authenticated_writers_reject_stale_update_without_losing_w
 def test_monitoring_and_l1_responsibility_changes_retain_historical_assignment(autopsy_case, client, login_as, user_ids):
     base = f"/api/cases/{autopsy_case}"
     login_as("soc_manager")
+    # A member other than the case's owner (the analyst who opened it), whose owner role is changed only by a handover.
     for responsibility in ("monitoring", "l1"):
-        assert client.post(base + "/members", json={"user_id": user_ids["analyst"], "responsibility": responsibility}).status_code == 200
-    current = next(member for member in client.get(base).json["members"] if member["user_id"] == user_ids["analyst"])
+        assert client.post(base + "/members", json={"user_id": user_ids["instructor"], "responsibility": responsibility}).status_code == 200
+    current = next(member for member in client.get(base).json["members"] if member["user_id"] == user_ids["instructor"])
     assert current["responsibility"] == "l1"
     custody = client.get(base + "/custody").json
     assignments = []
     for entry in custody["items"]:
         details = entry["details"] if isinstance(entry["details"], dict) else json.loads(entry["details"])
-        if entry["action"] == "member_assigned" and details["user_id"] == user_ids["analyst"]:
+        if entry["action"] == "member_assigned" and details["user_id"] == user_ids["instructor"]:
             assignments.append(details["responsibility"])
     assert set(assignments) == {"monitoring", "l1"}
     assert custody["integrity_valid"]

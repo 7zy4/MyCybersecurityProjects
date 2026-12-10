@@ -156,6 +156,11 @@ def test_unknown_timestamps_stay_unknown(autopsy_case, client):
     assert not result["periodic"] and result["first_seen"] is None
 
 
+def _refusal(response):
+    """The status and error code of a refusal, so a test names the guard that answered."""
+    return response.status_code, response.json["error"]["code"]
+
+
 def test_full_batch_selection_approval_and_archive_scopes(autopsy_case, client, login_as, database, app):
     login_as("soc_manager")
     job = upload(client, autopsy_case, [zeek(), osquery()])["id"]
@@ -163,18 +168,41 @@ def test_full_batch_selection_approval_and_archive_scopes(autopsy_case, client, 
     assert client.put(base + f"/imports/{job}/access", json={"restricted": True, "members": [], "reason": "Scoped evidence"}).status_code == 200
     login_as("analyst")
     for endpoint in ("network-insights", "endpoint-queries"):
-        assert client.get(base + "/" + endpoint).status_code in {403, 404}
+        assert _refusal(client.get(base + "/" + endpoint)) == (403, "BATCH_SCOPE_REQUIRED")
     login_as("soc_manager")
     assert client.get(base + "/network-insights").status_code == 200
+    # Each step is refused by its own guard: the restricted batch, then selection, then approval.
     app.config["REQUIRE_INVESTIGATION_SELECTION"] = True
     for endpoint in ("network-insights", "endpoint-queries"):
-        assert client.get(base + "/" + endpoint).status_code in {403, 404, 409}
+        assert _refusal(client.get(base + "/" + endpoint)) == (403, "CASE_SELECTION_REQUIRED")
     app.config["REQUIRE_INVESTIGATION_SELECTION"] = False
     app.config["REQUIRE_CASE_APPROVAL"] = True
     database.execute("UPDATE case_approvals SET state='pending' WHERE case_id=?", (autopsy_case,))
     for endpoint in ("network-insights", "endpoint-queries"):
-        assert client.get(base + "/" + endpoint).status_code in {403, 404, 409}
+        assert _refusal(client.get(base + "/" + endpoint)) == (409, "CASE_APPROVAL_REQUIRED")
     app.config["REQUIRE_CASE_APPROVAL"] = False
     database.execute("UPDATE incident_cases SET archived_at=created_at WHERE id=?", (autopsy_case,))
     for endpoint in ("network-insights", "endpoint-queries"):
         assert client.get(base + "/" + endpoint).status_code == 404
+
+
+def test_an_osquery_result_that_would_multiply_its_context_is_refused_and_stores_nothing(client, login_as, database):
+    login_as("soc_manager")
+    body = {"name": "Fleet results", "type": "http", "endpoint": "https://fleet.corp.example/api/results", "generate_ingest_key": True}
+    source = client.post("/api/sources", json=body).json
+    record = {key: value for key, value in osquery().items() if key != "diffResults"}
+    # About 10 KiB of decorations on each of 2,000 rows: some 20 MB stored from a body under 100 KB.
+    record.update(decorations={"note": "x" * 10_000}, snapshot=[{"pid": str(index), "name": "agent"} for index in range(2000)])
+    before = database.execute("SELECT COUNT(*) FROM security_events").fetchone()[0]
+    answer = client.post(f"/api/sources/{source['id']}/ingest", headers={"X-SOCify-Source-Key": source["ingest_key"]}, json={"events": [record]})
+    # One record of the batch refused, as any record its own checks refuse: the batch is taken, the record is not.
+    assert answer.status_code == 201, answer.json
+    assert (answer.json["accepted"], answer.json["rejected"]) == (0, 1)
+    assert database.execute("SELECT COUNT(*) FROM security_events").fetchone()[0] == before
+    # Imported into a case, the rejected row carries the reason.
+    case_id = client.post("/api/cases", json={"title": "Fleet results review"}).json["id"]
+    imported = client.post(f"/api/cases/{case_id}/imports", json={"filename": "fleet.json", "content": json.dumps([record])})
+    assert (imported.json["accepted"], imported.json["rejected"]) == (0, 1), imported.json
+    errors = client.get(f"/api/cases/{case_id}/imports/{imported.json['id']}").json["errors"]
+    assert [(error["row_number"], error["message"]) for error in errors] == [(1, "سياق نتيجة osquery مكررًا على كل صف يتجاوز 16 MiB")]
+    assert database.execute("SELECT COUNT(*) FROM security_events").fetchone()[0] == before

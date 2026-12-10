@@ -134,14 +134,20 @@ def test_content_pagination_active_import_and_access(autopsy_case, app, client, 
     database.execute("UPDATE security_events SET autopsy_active=0 WHERE id=?", (first["items"][0]["event_id"],))
     assert client.get(base).json["total"] == 27
     database.execute("DELETE FROM autopsy_case_members WHERE case_id=?", (autopsy_case,))
-    assert client.get(base).status_code in {403, 404}
+    # Each step is refused by its own guard: membership, then selection, then approval.
+    assert _refusal(client.get(base)) == (404, "CASE_NOT_FOUND")
     login_as("soc_manager")
     app.config["REQUIRE_INVESTIGATION_SELECTION"] = True
-    assert client.get(base).status_code in {403, 404, 409}
+    assert _refusal(client.get(base)) == (403, "CASE_SELECTION_REQUIRED")
     app.config["REQUIRE_INVESTIGATION_SELECTION"] = False
     app.config["REQUIRE_CASE_APPROVAL"] = True
     database.execute("UPDATE case_approvals SET state='pending' WHERE case_id=?", (autopsy_case,))
-    assert client.get(base).status_code in {403, 404, 409}
+    assert _refusal(client.get(base)) == (409, "CASE_APPROVAL_REQUIRED")
+
+
+def _refusal(response):
+    """The status and error code of a refusal, so a test names the guard that answered."""
+    return response.status_code, response.json["error"]["code"]
 
 
 def test_restricted_import_and_archived_case_do_not_expose_content(autopsy_case, client, login_as, database):
@@ -150,7 +156,8 @@ def test_restricted_import_and_archived_case_do_not_expose_content(autopsy_case,
     base = f"/api/cases/{autopsy_case}"
     assert client.put(base + f"/imports/{job}/access", json={"restricted": True, "members": [], "reason": "Restricted investigation subset"}).status_code == 200
     login_as("analyst")
-    assert client.get(base + "/content-inspection").status_code in {403, 404}
+    # The analyst keeps the case but not the restricted batch: the whole-case view needs every batch and says so.
+    assert _refusal(client.get(base + "/content-inspection")) == (403, "BATCH_SCOPE_REQUIRED")
     login_as("soc_manager")
     assert client.get(base + "/content-inspection").json["total"] == 3
     database.execute("UPDATE incident_cases SET archived_at=created_at WHERE id=?", (autopsy_case,))

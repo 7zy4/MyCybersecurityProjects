@@ -176,3 +176,123 @@ def test_terminal_states_are_named_in_one_module_only():
         if literal.search(line)
     ]
     assert offenders == []
+
+
+def _move(client, case_id, status, reason="The alert matched an authorised scanner run"):
+    version = client.get(f"/api/cases/{case_id}").json["version"]
+    return client.post(f"/api/cases/{case_id}/transitions", json={"status": status, "version": version, **({"reason": reason} if reason else {})})
+
+
+@pytest.mark.parametrize("source", ["new", "open", "triaged", "investigating", "escalated"])
+def test_a_case_is_marked_false_positive_with_a_reason_from_every_state_before_containment(client, login_as, database, autopsy_case, source):
+    database.execute("UPDATE incident_cases SET status = ? WHERE id = ?", (source, autopsy_case))
+    login_as("analyst")
+    # The case page offers the transitions the catalogue lists.
+    assert "false_positive" in client.get("/api/autopsy/catalog").json["case_transitions"][source]
+    # The reason every transition carries is required here too.
+    assert _code(_move(client, autopsy_case, "false_positive", reason=None))[0] == 422
+    moved = _move(client, autopsy_case, "false_positive")
+    assert moved.status_code == 200, moved.json
+    assert database.execute("SELECT status FROM incident_cases WHERE id = ?", (autopsy_case,)).fetchone()[0] == "false_positive"
+    history = database.execute(
+        "SELECT previous_value, new_value FROM case_history WHERE case_id = ? AND action = 'status_changed' ORDER BY id DESC LIMIT 1", (autopsy_case,)
+    ).fetchone()
+    assert [json.loads(value) for value in history] == [source, "false_positive"]
+
+
+@pytest.mark.parametrize("source", ["contained", "remediated", "recovered", "awaiting_review", "closed", "reopened", "cancelled", "resolved"])
+def test_false_positive_is_refused_from_the_other_states(client, login_as, database, autopsy_case, source):
+    database.execute("UPDATE incident_cases SET status = ? WHERE id = ?", (source, autopsy_case))
+    login_as("analyst")
+    assert _code(_move(client, autopsy_case, "false_positive")) == (409, "ILLEGAL_CASE_TRANSITION")
+
+
+def test_a_false_positive_goes_to_review_and_closure_as_the_table_says(client, login_as, database, autopsy_case):
+    login_as("analyst")
+    assert _move(client, autopsy_case, "false_positive").status_code == 200
+    assert _code(_move(client, autopsy_case, "investigating")) == (409, "ILLEGAL_CASE_TRANSITION")
+    assert _move(client, autopsy_case, "awaiting_review").status_code == 200
+    # Closure is a legal next step; it still asks for what every closure asks for.
+    login_as("soc_manager")
+    assert _code(_move(client, autopsy_case, "closed")) == (409, "CASE_CLOSURE_INCOMPLETE")
+    database.execute("UPDATE incident_cases SET status = 'false_positive' WHERE id = ?", (autopsy_case,))
+    assert _move(client, autopsy_case, "reopened").status_code == 200
+
+
+def test_a_stored_resolved_case_still_moves_on_as_before(client, login_as, database, autopsy_case):
+    database.execute("UPDATE incident_cases SET status = 'resolved' WHERE id = ?", (autopsy_case,))
+    login_as("analyst")
+    assert _move(client, autopsy_case, "investigating").status_code == 200
+    database.execute("UPDATE incident_cases SET status = 'resolved' WHERE id = ?", (autopsy_case,))
+    assert _move(client, autopsy_case, "awaiting_review").status_code == 200
+    # Nothing leads into it.
+    assert not [source for source, targets in client.get("/api/autopsy/catalog").json["case_transitions"].items() if "resolved" in targets]
+
+
+# Linking an alert to a case named in the body -----------------------------------------------------------------------------
+
+
+def _evidence(database, case_id):
+    return database.execute("SELECT COUNT(*) FROM case_evidence WHERE case_id = ? AND evidence_type = 'raw_log'", (case_id,)).fetchone()[0]
+
+
+def test_linking_to_a_case_pending_approval_is_refused_like_every_case_route(app, client, login_as, database):
+    app.config.update(REQUIRE_CASE_APPROVAL=True)
+    login_as("analyst")
+    case_id = client.post("/api/cases", json={"title": "Pending review", "reason": "alert_review", "objective": "Establish impact from evidence"}).json["id"]
+    alert_id = _alert(client, login_as)
+    login_as("analyst")
+    # The sibling route that adds evidence to the same case answers the same.
+    assert _code(client.post(f"/api/cases/{case_id}/records/asset", json={"name": "WS-12", "type": "workstation", "role": "affected"})) == (
+        409,
+        "CASE_APPROVAL_REQUIRED",
+    )
+    assert _code(client.post(f"/api/intake/alerts/{alert_id}/link", json={"case_id": case_id})) == (409, "CASE_APPROVAL_REQUIRED")
+    assert _evidence(database, case_id) == 0
+    assert database.execute("SELECT status, case_id FROM intake_alerts WHERE id = ?", (alert_id,)).fetchone()[:] == ("new", None)
+    login_as("soc_manager")
+    approved = client.post(f"/api/cases/{case_id}/approval", json={"decision": "approved", "version": 1, "reason": "Authorized investigation scope"})
+    assert approved.status_code == 200, approved.json
+    login_as("analyst")
+    linked = client.post(f"/api/intake/alerts/{alert_id}/link", json={"case_id": case_id})
+    assert linked.status_code == 200, linked.json
+    assert _evidence(database, case_id) == 1
+
+
+def test_linking_from_the_intake_queue_does_not_need_the_case_chosen_into_the_workspace(app, client, login_as, database):
+    app.config.update(REQUIRE_INVESTIGATION_SELECTION=True)
+    login_as("analyst")
+    case_id = client.post("/api/cases", json={"title": "Queue target", "reason": "alert_review", "objective": "Establish impact from evidence"}).json["id"]
+    alert_id = _alert(client, login_as)
+    login_as("analyst")
+    # The case's own tools still ask for it to be chosen first.
+    assert _code(client.post(f"/api/cases/{case_id}/records/asset", json={"name": "WS-12", "type": "workstation", "role": "affected"})) == (
+        403,
+        "CASE_SELECTION_REQUIRED",
+    )
+    linked = client.post(f"/api/intake/alerts/{alert_id}/link", json={"case_id": case_id})
+    assert linked.status_code == 200, linked.json
+    assert _evidence(database, case_id) == 1
+
+
+def test_a_member_scoped_to_some_batches_cannot_link_to_the_case(client, login_as, database, autopsy_case):
+    from tests.security.test_quick_report_evidence import upload
+
+    login_as("soc_manager")
+    job, _ = upload(client, autopsy_case)
+    restricted = client.put(
+        f"/api/cases/{autopsy_case}/imports/{job['id']}/access", json={"restricted": True, "members": [], "reason": "Evidence scope review"}
+    )
+    assert restricted.status_code == 200, restricted.json
+    alert_id = _alert(client, login_as)
+    login_as("analyst")
+    assert _code(client.post(f"/api/cases/{autopsy_case}/records/asset", json={"name": "WS-12", "type": "workstation", "role": "affected"})) == (
+        403,
+        "BATCH_SCOPE_REQUIRED",
+    )
+    assert _code(client.post(f"/api/intake/alerts/{alert_id}/link", json={"case_id": autopsy_case})) == (403, "BATCH_SCOPE_REQUIRED")
+    assert _evidence(database, autopsy_case) == 0
+    # The manager sees every batch and links as before.
+    login_as("soc_manager")
+    assert client.post(f"/api/intake/alerts/{alert_id}/link", json={"case_id": autopsy_case}).status_code == 200
+    assert _evidence(database, autopsy_case) == 1

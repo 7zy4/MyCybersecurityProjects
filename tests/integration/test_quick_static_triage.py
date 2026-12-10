@@ -147,3 +147,55 @@ def test_one_click_email_and_attachment_static_triage(app, client, login_as, dat
     assert any(item["payload"]["method"] == legacy_method for item in archived)
     summary = client.get(f"/api/cases/{case_id}/quick-report").json["auto_summary"]
     assert any(item["kind"] == "email" and item["sha256"] == payload["sha256"] for item in summary["static_triage_items"])
+
+
+def _crafted_archive(*, version_needed: int | None = None, undecodable_name: bytes | None = None) -> bytes:
+    """A one-member ZIP whose central directory entry asks for a ZIP version zipfile does not read, or marks its name as
+    UTF-8 over bytes that are not UTF-8."""
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("ab.txt", b"inert")
+    data = bytearray(stream.getvalue())
+    central = data.index(b"PK\x01\x02")
+    if version_needed is not None:
+        struct.pack_into("<H", data, central + 6, version_needed)
+    if undecodable_name is not None:
+        struct.pack_into("<H", data, central + 8, struct.unpack_from("<H", data, central + 8)[0] | 0x800)
+        data[central + 46 : central + 46 + len(undecodable_name)] = undecodable_name
+    return bytes(data)
+
+
+CRAFTED_ARCHIVES = (_crafted_archive(version_needed=99), _crafted_archive(undecodable_name=b"\xff\xfe.txt"))
+
+
+def test_an_archive_whose_directory_cannot_be_read_is_flagged_as_corrupt_not_refused(app, client, login_as):
+    app.config.update(REQUIRE_CASE_APPROVAL=False, REQUIRE_INVESTIGATION_SELECTION=False)
+    login_as("analyst")
+    case_id = client.post("/api/cases", json={"title": "Malformed archives"}).json["id"]
+    for content in CRAFTED_ARCHIVES:
+        resp = client.post(f"/api/cases/{case_id}/quick-file-triage", data={"file": (io.BytesIO(content), "payload.zip")}, content_type="multipart/form-data")
+        assert resp.status_code == 201, resp.json
+        assert "corrupt_zip_container" in {flag["code"] for flag in resp.json["triage"]["flags"]}
+        assert resp.json["sample_id"]
+
+
+def test_a_malformed_archive_attached_to_a_message_does_not_stop_the_message_triage(app, client, login_as):
+    app.config.update(REQUIRE_CASE_APPROVAL=False, REQUIRE_INVESTIGATION_SELECTION=False)
+    login_as("analyst")
+    case_id = client.post("/api/cases", json={"title": "Phishing with a malformed archive"}).json["id"]
+    msg = EmailMessage()
+    msg["From"] = "Billing <billing@corp.example>"
+    msg["To"] = "ap-clerk@corp.example"
+    msg["Reply-To"] = "collector@evil-drop.example"
+    msg["Subject"] = "Invoice archive"
+    msg["Message-ID"] = "<archive-001@evil-drop.example>"
+    msg.set_content("Open the archive and confirm at https://evil-drop.example/confirm today.")
+    for index, content in enumerate(CRAFTED_ARCHIVES):
+        msg.add_attachment(content, maintype="application", subtype="zip", filename=f"invoice-{index}.zip")
+    resp = client.post(f"/api/cases/{case_id}/email-triage", data={"file": (io.BytesIO(msg.as_bytes()), "invoice.eml")}, content_type="multipart/form-data")
+    assert resp.status_code == 201, resp.json
+    payload = resp.json["payload"]
+    assert "reply_to_domain_mismatch" in {flag["code"] for flag in payload["header_flags"]}
+    assert "https://evil-drop.example/confirm" in payload["urls"]
+    assert len(payload["attachments"]) == 2
+    assert all("corrupt_zip_container" in {flag["code"] for flag in item["triage"]["flags"]} for item in payload["attachments"])

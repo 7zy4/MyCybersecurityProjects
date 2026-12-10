@@ -5,6 +5,7 @@ import ipaddress
 import json
 import statistics
 
+from .chronology_time import sql_utc_key
 from .timeutils import parse_timestamp
 from .validation import ValidationError
 
@@ -227,7 +228,8 @@ def telemetry_report(connection, case_id, workspace):
 
     logons = []
     for row in connection.execute(
-        "SELECT id,hostname,username,source_ip,event_time,outcome,normalized_fields FROM security_events WHERE owner_case_id=? AND workspace_id=? AND autopsy_active=1 AND source_type='windows' AND json_extract(normalized_fields,'$.windows_event_id') IN (4624,4625) ORDER BY event_time,id LIMIT 2001",
+        "SELECT id,hostname,username,source_ip,event_time,outcome,normalized_fields FROM security_events WHERE owner_case_id=? AND workspace_id=? AND autopsy_active=1 AND source_type='windows' AND json_extract(normalized_fields,'$.windows_event_id') IN (4624,4625) "
+        f"ORDER BY {sql_utc_key('event_time')},id LIMIT 2001",
         (case_id, workspace),
     ):
         fields = json.loads(row["normalized_fields"])

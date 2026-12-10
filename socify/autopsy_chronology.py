@@ -6,8 +6,9 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, integer, query
 from .autopsy_api import manager, record_view, records_for_case
-from .autopsy_ingestion import log_query, metadata_scope
+from .autopsy_ingestion import LOG_FILTERS, log_query, metadata_scope
 from .autopsy_pipeline import case_full_access
 from .case_counts import read_snapshot
 from .cases import _case_row
@@ -165,18 +166,39 @@ def metadata_page(source, where, args, record_where, record_args, note_where, no
             cursor.close()
 
 
-def chronology_page(case_id, page, limit):
-    where, args = log_query(case_id)
-    source, where, total, relation = metadata_scope(where, args)
+def other_filters(case_id):
+    """The conditions selecting the investigation records and the notes the combined timeline shows beside the logs, under
+    the request's filters and the reader's view of private entries: ((record_where, record_args), (note_where, note_args))."""
     record_private = "1=1" if manager() else "(COALESCE(json_extract(r.payload,'$.visibility'),'team')!='private' OR r.created_by=?)"
     note_private = "1=1" if has_permission(current_user(), "cases.override") else "(n.visibility='team' OR n.author_id=?)"
-    record_where, record_args = source_filter(case_id, "autopsy_records", record_clock("r"), record_private)
-    note_where, note_args = source_filter(case_id, "case_notes", "n.created_at", note_private)
+    return (
+        source_filter(case_id, "autopsy_records", record_clock("r"), record_private),
+        source_filter(case_id, "case_notes", "n.created_at", note_private),
+    )
+
+
+def other_entries(case_id, filters=None) -> tuple[int, bool]:
+    """How many records and notes the combined timeline adds to the logs, and whether either count stopped at 10,000; the
+    combined list and the activity chart add the same number to the logs' total. filters: other_filters(case_id), when
+    the caller already built them."""
+    (record_where, record_args), (note_where, note_args) = filters or other_filters(case_id)
+    total, cut = 0, False
     for table, alias, predicate, parameters in (("autopsy_records", "r", record_where, record_args), ("case_notes", "n", note_where, note_args)):
         count = get_db().execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} {alias} WHERE {predicate} LIMIT 10001)", parameters).fetchone()[0]
         total += min(count, 10000)
-        if count > 10000:
-            relation = "gte"
+        cut = cut or count > 10000
+    return total, cut
+
+
+def chronology_page(case_id, page, limit):
+    where, args = log_query(case_id)
+    source, where, total, relation = metadata_scope(where, args)
+    filters = other_filters(case_id)
+    others, cut = other_entries(case_id, filters)
+    total += others
+    if cut:
+        relation = "gte"
+    (record_where, record_args), (note_where, note_args) = filters
     metadata = metadata_page(source, where, args, record_where, record_args, note_where, note_args, page, limit)
     details: dict[str, dict[int, dict[str, Any]]] = {kind: {} for kind in ("log", "record", "note")}
     for kind in details:
@@ -225,6 +247,8 @@ def chronology_page(case_id, page, limit):
 
 
 @autopsy_chronology_api.get("/api/cases/<int:case_id>/chronology")
+@answers(200, 403, 404, 422)
+@query({**{key: value for key, value in LOG_FILTERS.items() if key != "job_id"}, "page": integer(1, 1000000, default=1), "limit": integer(1, 100, default=50)})
 @require_permission("cases.read")
 def case_chronology(case_id):
     with read_snapshot():

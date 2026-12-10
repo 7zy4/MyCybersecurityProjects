@@ -25,9 +25,12 @@ def test_sla_pause_resume_and_team_metrics_scope(autopsy_case, client, login_as,
     }
     configured = client.post(base + "/sla", json=policy)
     assert configured.status_code == 201, configured.json
-    assert client.post(base + "/sla", json=policy).status_code == 422
+    stale = client.post(base + "/sla", json=policy)
+    assert stale.status_code == 409 and stale.json["error"]["code"] == "CASE_VERSION_CONFLICT"
+    assert stale.json["error"]["details"]["current_version"] == version(client, base)
     status = client.get(base + "/workflow").json["sla"]
-    assert status["configured"] and status["status"] in {"running", "breached"}
+    # A deadline of 60 business minutes set seconds after the case was opened has most of its time left.
+    assert status["configured"] and status["status"] == "running", status
     assert client.post(base + "/sla/pause", json={"version": version(client, base), "reason": "Waiting on authorized evidence collection"}).status_code == 201
     assert client.get(base + "/workflow").json["sla"]["status"] == "paused"
     assert client.post(base + "/sla/pause", json={"version": version(client, base), "reason": "Already paused"}).status_code == 409
@@ -221,3 +224,22 @@ def test_operational_mfa_login_requires_factor_and_recovery_code_is_single_use(a
     assert browser.post("/api/auth/login", json={**credentials, "mfa_code": code}).status_code == 401
     assert code not in str(database.execute("SELECT code_hash FROM mfa_backup_codes").fetchall())
     assert enrolled["secret"] not in str(database.execute("SELECT secret_ciphertext FROM mfa_enrollments").fetchall())
+
+
+def test_a_stale_case_version_is_a_conflict_and_a_malformed_one_a_bad_request(autopsy_case, client, login_as, user_ids):
+    base = f"/api/cases/{autopsy_case}"
+    login_as("soc_manager")
+    current = version(client, base)
+    attempts = [
+        ("/sla", {"minutes": 60, "calendar": {"mode": "24x7", "timezone": "UTC"}, "reason": "Stale policy"}),
+        ("/sla/pause", {"reason": "Stale pause"}),
+        ("/postmortems", {}),
+        ("/collections", {"recipe_id": "windows_auth", "collector_id": user_ids["analyst"], "reason": "Stale collection"}),
+    ]
+    for path, body in attempts:
+        stale = client.post(base + path, json={**body, "version": current - 1})
+        assert stale.status_code == 409, (path, stale.json)
+        assert stale.json["error"]["code"] == "CASE_VERSION_CONFLICT" and stale.json["error"]["details"] == {"current_version": current}
+        malformed = client.post(base + path, json={**body, "version": str(current)})
+        assert malformed.status_code == 422, (path, malformed.json)
+    assert version(client, base) == current

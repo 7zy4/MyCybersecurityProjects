@@ -26,7 +26,9 @@ def containment(app, tmp_path):
 
 def _enable(client, login_as, name="edge-fw", dry_run=True):
     login_as("soc_manager")
-    assert client.put(f"/api/containment/connectors/{name}", json={"enabled": True, "dry_run": dry_run}).status_code == 200
+    # Turning a connector live asks for the manager's password; a simulation does not.
+    password = {} if dry_run else {"current_password": DEMO_LOGIN_VALUE}
+    assert client.put(f"/api/containment/connectors/{name}", json={"enabled": True, "dry_run": dry_run, **password}).status_code == 200
 
 
 def _ask(client, case_id, **body):
@@ -51,8 +53,6 @@ def _settings(outbox_path, connectors_map=None):
         webhook_secrets={},
         max_attempts=3,
         smtp={},
-        relay_token=None,
-        relay_port=8081,
         connectors=connectors_map or {},
     )
 
@@ -195,13 +195,16 @@ def test_an_approval_left_without_its_message_is_linked_or_failed_by_the_next_re
     login_as("analyst")
     first = _ask(client, autopsy_case).json["action"]["id"]
     second = _ask(client, autopsy_case, target_value="198.51.100.47").json["action"]["id"]
-    # Both approved in SOCify, but the process stopped before linking: one message reached the outbox, one did not.
+    # Both approved in SOCify, but the process stopped before linking: one message reached the outbox, one did not. The
+    # dispatch token is stored before the order is queued, so the one that reached the outbox is found by it.
     database.execute(
         "UPDATE containment_actions SET state = 'approved', dry_run = 0, decided_by = 1, updated_at = '2026-01-01T00:00:00Z' WHERE id IN (?, ?)",
         (first, second),
     )
+    database.execute("UPDATE containment_actions SET dispatch_id = ? WHERE id = ?", ("a" * 32, first))
     with containment.test_request_context():
         body = {
+            "dispatch_id": "a" * 32,
             "action_id": first,
             "operation": "execute",
             "action": "block_indicator",

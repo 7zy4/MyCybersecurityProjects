@@ -4,7 +4,7 @@ import pytest
 from conftest import DEMO_LOGIN_VALUE
 from playwright.sync_api import expect
 
-from tests.e2e.browser_helpers import keep_request_interception
+from tests.e2e.browser_helpers import STATE_TIMEOUT, keep_request_interception
 from tests.e2e.test_followup_handoff_journeys import evidence_images
 from tests.e2e.test_review_workflow import ARTIFACTS, review_session
 from tests.e2e.test_rule_authoring_journeys import area, attach, change_author_role, publish, rules, target
@@ -120,6 +120,11 @@ def test_author_retries_a_committed_publication(app, language, scenario):
             assert conflict.status == 409 and conflict.json()["error"]["code"] == "RULE_VERSION_CONFLICT"
             assert rules(j) == saved
             j.click("button", "تحميل القاعدة الحالية", area(j))
+            # Loading the current rule reads the rule list and then compiles the rule it found: two requests in turn, and a
+            # busy machine can leave a quiet moment between them that ends settle() early. The review is done when the
+            # colleague's rule is shown on the form and the button has gone; only then is the author's resubmission sent.
+            expect(area(j)).to_contain_text("Colleague gateway", timeout=STATE_TIMEOUT)
+            expect(area(j).get_by_role("button", name=j.text("تحميل القاعدة الحالية"), exact=True)).to_be_hidden()
         if scenario == "rule-receipt-changed-intent":
             attach(j, "Distinct gateway")
         retried = publish(j)

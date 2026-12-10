@@ -1,9 +1,11 @@
 import hmac
 import json
+import logging
 import sqlite3
 
 from flask import Blueprint, abort, current_app, jsonify, request
 
+from .api_contract import answers, integer, query, text
 from .api_tokens import accepts_token
 from .db import contains, get_db
 from .security import ALL_PERMISSIONS, ROLE_PERMISSIONS, current_user, error_response, login_required, require_permission, workspace_id
@@ -18,18 +20,28 @@ platform_api = Blueprint("platform", __name__)
 
 
 @platform_api.get("/health/live")
+@answers(200)
 def health_live():
     return jsonify({"status": "live", "service": "socify", "version": VERSION, "time": iso_now()})
 
 
 @platform_api.get("/health/ready")
+@answers(200, 503)
 def health_ready():
+    """Ready when the database answers and carries the newest numbered migration (socify.migrations): the version is
+    SQLite's ``user_version``, the number the migrations advance, so an orchestrator sees an upgrade that has not run."""
+    from .migrations import MIGRATIONS, schema_version
+
     try:
         get_db().execute("SELECT 1").fetchone()
-        version = get_db().execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
+        version = schema_version(get_db())
     except sqlite3.Error:
         return jsonify({"status": "not_ready", "database": "unavailable"}), 503
-    return jsonify({"status": "ready", "database": "available", "schema_version": version["value"] if version else "unknown"})
+    newest = MIGRATIONS[-1][0]
+    body = {"database": "available", "schema_version": version, "schema_newest": newest}
+    if version < newest:
+        return jsonify({"status": "not_ready", **body}), 503
+    return jsonify({"status": "ready", **body})
 
 
 IMPORT_STATES = ("queued", "processing", "interrupted", "completed", "completed_with_errors", "failed", "cancelled")
@@ -64,11 +76,19 @@ def _metrics_refusal():
     Without SOCIFY_METRICS_TOKEN the path does not exist. deploy/nginx.conf also refuses it, so the token is what still
     protects it when port 5000 is published or the ingress is replaced.
     """
+    from .auth import attempts_exhausted, record_failed_attempt
+
     expected = current_app.config.get("METRICS_TOKEN")
     if not expected:
         abort(404)
+    # Wrong tokens are counted per address like wrong ingest keys, and each one is logged: /health/ paths are left out
+    # of the request log, so without this line a scraper guessing the token would leave no trace at all.
+    if attempts_exhausted("metrics", "RATE_LIMIT_SOURCE_KEY_ATTEMPTS"):
+        return error_response("METRICS_RATE_LIMITED", "محاولات كثيرة برمز مقاييس غير صالح من هذا العنوان. حاول لاحقًا", 429)
     scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not hmac.compare_digest(supplied.strip().encode(), str(expected).encode()):
+        record_failed_attempt("metrics", "metrics_token")
+        logging.getLogger("socify").warning("metrics: refused a request without the metrics token from %s", request.remote_addr or "unknown")
         response = error_response("METRICS_TOKEN_REQUIRED", "يلزم رمز المقاييس", 401)
         response[0].headers["WWW-Authenticate"] = 'Bearer realm="socify-metrics"'
         return response
@@ -76,6 +96,7 @@ def _metrics_refusal():
 
 
 @platform_api.get("/health/metrics")
+@answers(200, 401, 404, 429)
 def health_metrics():
     """Prometheus text format, read from SQLite on each request.
 
@@ -152,6 +173,15 @@ def health_metrics():
                 [("", _age_seconds("SELECT MAX(finished_at) FROM backup_runs WHERE status = 'succeeded'"))],
             )
         )
+        # Without SOCIFY_BACKUP_KEY the backup service keeps running and writes plain files; this says which the latest is.
+        encrypted = get_db().execute("SELECT encrypted FROM backup_runs WHERE status = 'succeeded' ORDER BY finished_at DESC, id DESC LIMIT 1").fetchone()[0]
+        families.append(
+            (
+                "socify_backup_last_success_encrypted",
+                "1 when the last successful scheduled backup is encrypted with SOCIFY_BACKUP_KEY, 0 when it is a plain file.",
+                [("", float(1 if encrypted else 0))],
+            )
+        )
     lines = []
     for name, description, samples in families:
         lines += [f"# HELP {name} {description}", f"# TYPE {name} gauge"]
@@ -160,6 +190,7 @@ def health_metrics():
 
 
 @platform_api.get("/api/health")
+@answers(200)
 @login_required
 def health_api():
     import_states = {
@@ -182,23 +213,26 @@ def health_api():
         name: {"heartbeat_age_seconds": round(age, 1), "state": states.get(name), "healthy": worker_healthy(get_db(), name, WORKER_MAX_AGE_SECONDS)}
         for name, age in sorted(heartbeat_ages(get_db()).items())
     }
-    return jsonify(
-        {
-            "status": "healthy",
-            "database": "available",
-            "import_jobs_processing": queue,
-            "import_jobs": {
-                "queued": sum(import_states.get(state, 0) for state in ("queued", "interrupted")),
-                "processing": queue,
-                "failed": import_states.get("failed", 0),
-                "expired_leases": expired_import_leases,
-            },
-            "rule_evaluation_failures": failed_rules,
-            "attack_version": attack_version["value"] if attack_version else "unknown",
-            "workers": workers,
-            "time": iso_now(),
-        }
-    )
+    summary = {
+        "status": "healthy",
+        "database": "available",
+        "import_jobs_processing": queue,
+        "import_jobs": {
+            "queued": sum(import_states.get(state, 0) for state in ("queued", "interrupted")),
+            "processing": queue,
+            "failed": import_states.get("failed", 0),
+            "expired_leases": expired_import_leases,
+        },
+        "rule_evaluation_failures": failed_rules,
+        "attack_version": attack_version["value"] if attack_version else "unknown",
+        "time": iso_now(),
+    }
+    # Which background services the deployment runs, and how each is doing, is operator detail: the service-wide
+    # heartbeats are shown to managers and administrators; everyone else learns only whether all of them are healthy.
+    if (current_user() or {}).get("role") in {"admin", "soc_manager"}:
+        return jsonify({**summary, "workers": workers})
+    # No worker has ever reported (none runs yet, or the database is new): not healthy, since nothing shows them working.
+    return jsonify({**summary, "workers_healthy": bool(workers) and all(item["healthy"] for item in workers.values())})
 
 
 # The case an audit row is about: the resource itself for a case, its autopsy record, its compliance gates or an
@@ -208,6 +242,19 @@ AUDIT_CASE_ID = "(CASE WHEN a.resource_type IN ('case', 'autopsy_case', 'case_co
 
 
 @platform_api.get("/api/audit")
+@answers(200, 422)
+@query(
+    {
+        "q": text(200, description="Literal text in actor names, operations, resource identifiers, trace IDs and retained details"),
+        "action": text(100, description="An exact operation"),
+        "resource": text(100, description="An exact resource type"),
+        "result": text(100, description="An exact result"),
+        "page": integer(1, 1000000, default=1, description="The page, counted from 1; below 1 reads as 1"),
+        "page_size": integer(1, 200, default=100, description="Entries per page; values outside 1 to 200 are brought within it"),
+        "limit": integer(1, 200, description="The older name of page_size, read only when page_size is absent"),
+    },
+    deprecated=("limit",),
+)
 @accepts_token("audit:read")
 @require_permission("audit.read")
 def audit_logs():
@@ -218,9 +265,9 @@ def audit_logs():
         page = max(int(request.args.get("page", 1)), 1)
         page_size = min(max(int(request.args.get("page_size", request.args.get("limit", 100))), 1), 200)
     except ValueError:
-        return error_response("INVALID_PAGINATION", "قيم الترقيم غير صالحة", 400)
+        return error_response("INVALID_PAGINATION", "قيم الترقيم غير صالحة", 422)
     if page > 1000000:
-        return error_response("INVALID_PAGINATION", "قيم الترقيم غير صالحة", 400)
+        return error_response("INVALID_PAGINATION", "قيم الترقيم غير صالحة", 422)
     action = request.args.get("action")
     resource = request.args.get("resource")
     result = request.args.get("result")
@@ -238,6 +285,9 @@ def audit_logs():
     if result:
         clauses.append("a.result = ?")
         parameters.append(result)
+    # A linked MSSP account reads the client team's audit without the team's API token names and scopes: the provider
+    # side has no business with the client's own integrations. Searching cannot find them either.
+    linked_reader = bool((current_user() or {}).get("delegate_of"))
     if query:
         pattern = contains(query)
         fields = [
@@ -245,7 +295,7 @@ def audit_logs():
             "a.resource_type",
             "a.resource_id",
             "a.correlation_id",
-            "a.details",
+            "CASE WHEN a.resource_type = 'api_token' THEN '' ELSE a.details END" if linked_reader else "a.details",
             "socify_user_name(u.name,u.name_ar,u.name_en)",
             "c.reference",
             "c.title",
@@ -289,7 +339,7 @@ def audit_logs():
     items = []
     for row in rows:
         item = dict(row)
-        item["details"] = json.loads(item["details"] or "{}")
+        item["details"] = {} if linked_reader and item["resource_type"] == "api_token" else json.loads(item["details"] or "{}")
         items.append(item)
     facets = {}
     for key, column in (("actions", "action"), ("resources", "resource_type"), ("results", "result")):
@@ -300,6 +350,7 @@ def audit_logs():
 
 
 @platform_api.get("/api/admin/role-matrix")
+@answers(200)
 @require_permission("users.read")
 def role_matrix():
     """Each active role with its framework job title code and every permission it holds; the administrator's "*" is

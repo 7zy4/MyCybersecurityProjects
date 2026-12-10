@@ -1,8 +1,6 @@
 """Scoped decisions after permission, account, alert, and source boundaries."""
 
-import hashlib
 import json
-import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,29 +18,12 @@ from tests.e2e.test_report_recovery_journeys import report, report_path
 from tests.e2e.test_review_workflow import review_session
 
 ARTIFACTS = Path("artifacts/e2e/scope-continuity")
-SCENARIOS = {
-    "NEXT-26": "Continue my own investigation after my temporary management access ends.",
-    "NEXT-27": "Use a shared workstation for my own case without accessing the previous account's team work.",
-    "NEXT-29": "Resolve the final noisy alert and finish its required report while leaving independent closure to the reviewer.",
-    "NEXT-30": "Import reordered overlapping exports and investigate only the genuinely new event.",
+GOALS = {
+    "scope-management-access-ends": "Continue my own investigation after my temporary management access ends.",
+    "scope-shared-workstation": "Use a shared workstation for my own case without accessing the previous account's team work.",
+    "scope-final-alert-report": "Resolve the final noisy alert and finish its required report while leaving independent closure to the reviewer.",
+    "scope-reordered-exports": "Import reordered overlapping exports and investigate only the genuinely new event.",
 }
-PRODUCTION = (
-    "socify/soc_insights.py",
-    "socify/security.py",
-    "socify/ingestion.py",
-    "socify/events.py",
-    "static/soc-insights.js",
-    "static/app.js",
-    "socify/event_identity.py",
-    "socify/sources.py",
-    "socify/autopsy_pipeline.py",
-    "socify/autopsy_ingestion.py",
-    "socify/case_counts.py",
-    "socify/cases.py",
-    "socify/windows_logon.py",
-    "socify/autopsy_capsules.py",
-    "socify/autopsy_reports.py",
-)
 
 
 @contextmanager
@@ -51,35 +32,9 @@ def decision_session(app, monkeypatch, language, scenario):
     folder = ARTIFACTS / "attempts" / f"{scenario}-{language}-{stamp}"
     folder.mkdir(parents=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", folder)
-    try:
-        with review_session(app, language, scenario) as (j, manager, result):
-            result.update(
-                plan_id=scenario,
-                checked_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),  # noqa: S603,S607
-                production_hashes={name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in PRODUCTION},
-                goal=SCENARIOS[scenario],
-                human_participants=0,
-                interpretation_kind="Scripted simulated task with retained-state assessment; no claim of human comprehension",
-                initial_interpretation=SCENARIOS[scenario],
-                setup_provenance="Isolated seeded accounts and prepared history; all task actions use visible controls. API/DB only set up preconditions or verify retained results.",
-                evidence_folder=str(folder),
-            )
-            try:
-                yield j, manager, result, folder
-                result["outcome_classification"] = "passed after product fix" if scenario == "NEXT-30" else "first-attempt success"
-            except Exception as error:
-                result["outcome_classification"] = "product failure" if "PRODUCT:" in str(error) else "unclassified failure pending review"
-                raise
-            finally:
-                result["production_hashes_after"] = {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in PRODUCTION}
-    finally:
-        path = folder / f"{scenario}-{language}.json"
-        if path.exists():
-            result = json.loads(path.read_text(encoding="utf-8"))
-            row = {key: result.get(key) for key in ("plan_id", "language", "checked_revision", "status", "outcome_classification", "error")}
-            row["evidence"] = str(path)
-            with (ARTIFACTS / "attempt-ledger.jsonl").open("a", encoding="utf-8") as output:
-                output.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with review_session(app, language, scenario) as (j, manager, result):
+        result["goal"] = GOALS[scenario]
+        yield j, manager, result, folder
 
 
 def capture(j, folder, stage):
@@ -126,7 +81,7 @@ def prepare_private_history(manager):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_role_loss_removes_loaded_team_graphics_but_personal_work_continues(app, database, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "NEXT-26") as (j, manager, result, folder):
+    with decision_session(app, monkeypatch, language, "scope-management-access-ends") as (j, manager, result, folder):
         person = j.page.evaluate("state.user.name")
         # Prepared temporary role is context; ending it is a separate user's visible action.
         database.execute("UPDATE users SET role='soc_manager' WHERE email='analyst@socify.local'")
@@ -158,8 +113,10 @@ def test_role_loss_removes_loaded_team_graphics_but_personal_work_continues(app,
             "PRODUCT: privileged derived graphics retained after rejection"
         )
         assert "Restricted management escalation history" not in j.page.locator("main").inner_text(), "PRODUCT: denied chart retains management case"
-        result["revoked_session_status"] = j.page.request.get(j.base + "/api/soc/performance?member=team").status
-        assert result["revoked_session_status"] in {401, 403}
+        # The role change ended the person's sessions: the request is not signed in at all.
+        revoked = j.page.request.get(j.base + "/api/soc/performance?member=team")
+        result["revoked_session_status"] = revoked.status
+        assert (revoked.status, revoked.json()["error"]["code"]) == (401, "AUTHENTICATION_REQUIRED")
         j.login("analyst@socify.local")
         assert j.page.request.get(j.base + "/api/soc/performance?member=team").status == 403
         personal_case(j, j.case_id)
@@ -172,7 +129,7 @@ def test_role_loss_removes_loaded_team_graphics_but_personal_work_continues(app,
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_shared_workstation_history_cannot_resurrect_the_prior_accounts_charts(app, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "NEXT-27") as (analyst, j, result, folder):
+    with decision_session(app, monkeypatch, language, "scope-shared-workstation") as (analyst, j, result, folder):
         case_id = analyst.case_id
         j.login("manager@socify.local")
         secret_id = prepare_private_history(j)
@@ -208,7 +165,7 @@ def test_shared_workstation_history_cannot_resurrect_the_prior_accounts_charts(a
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_last_false_positive_verdict_does_not_complete_the_case(app, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "NEXT-29") as (j, _manager, result, folder):
+    with decision_session(app, monkeypatch, language, "scope-final-alert-report") as (j, _manager, result, folder):
         upload(
             j,
             "approved-rule-test.json",
@@ -271,7 +228,7 @@ def test_last_false_positive_verdict_does_not_complete_the_case(app, monkeypatch
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_reordered_overlapping_exports_identify_the_new_event_without_silent_multiplication(app, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "NEXT-30") as (j, _manager, result, folder):
+    with decision_session(app, monkeypatch, language, "scope-reordered-exports") as (j, _manager, result, folder):
         common = {"source": "gateway-export", "hostname": "EXPORT-GATEWAY", "timestamp": "2026-11-02T08:00:00Z"}
         one = {**common, "external_id": "gateway-001", "title": "Gateway retained observation one"}
         two = {**common, "external_id": "gateway-002", "title": "Gateway retained observation two", "timestamp": "2026-11-02T08:01:00Z"}

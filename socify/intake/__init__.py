@@ -22,13 +22,16 @@ from typing import Any
 
 from flask import Blueprint, current_app, g, jsonify, request
 
+from .. import api_contract as contract
+from ..api_contract import answers, query, request_body
 from ..api_tokens import accepts_token
 from ..audit import record_audit
+from ..case_policy import case_policy
 from ..case_states import EVIDENCE_LOCKED
 from ..db import contains, get_db, inserted_id, transaction
 from ..security import actor_id, current_user, decrypt_secret, encrypt_secret, error_response, has_permission, load_principal, require_permission
-from ..timeutils import iso_now, parse_timestamp, utc_now
-from ..validation import ValidationError, ascii_integer, public_error_message
+from ..timeutils import iso_now, iso_stamp, parse_timestamp, utc_now
+from ..validation import ValidationError, ascii_integer, public_error_message, replace_unpaired_surrogates
 from . import elastic, generic, sentinel, splunk, wazuh
 from .common import SEVERITIES, text
 
@@ -106,8 +109,21 @@ def _canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _stamp(moment) -> str:
-    return moment.isoformat().replace("+00:00", "Z")
+def _original(item: object) -> str:
+    """The alert as it was sent, for its stored original and digest. An unpaired surrogate (a JSON escape such as
+    D800 written alone) cannot be encoded as UTF-8, so such an alert is written with its escapes kept as sent; every
+    other alert is written as before, so the digests of ordinary payloads do not change."""
+    raw = _canonical(item)
+    try:
+        raw.encode()
+    except UnicodeEncodeError:
+        raw = json.dumps(item, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return raw
+
+
+def _refuse_constant(token: str) -> object:
+    """NaN, Infinity and -Infinity are not JSON: Python reads them, a browser's reader refuses the alert they reach."""
+    raise ValueError(f"{token} is not a JSON value")
 
 
 def _rank(severity: str) -> int:
@@ -154,6 +170,17 @@ def _rules(value: object, workspace: int) -> dict[str, Any]:
     return rules
 
 
+# The rules _rules() takes: null or an object with either key.
+AUTO_CASE = contract.structure(
+    {
+        "min_severity": contract.text(choices=SEVERITIES, nullable=True),
+        "assignee": contract.identifier(nullable=True, description="An active member of the team"),
+    },
+    nullable=True,
+    description="Create a case on arrival for alerts at or above min_severity, assigned to assignee",
+)
+
+
 def _integration_view(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -164,10 +191,19 @@ def _integration_view(row: sqlite3.Row) -> dict[str, Any]:
         "auto_case": json.loads(row["auto_case_rules"]),
         "endpoint": f"/api/intake/{row['id']}/alerts",
         "created_at": row["created_at"],
+        "retired_at": row["retired_at"],
     }
 
 
+INTEGRATION_RETIRED_MESSAGE = "أُنهي هذا التكامل نهائيًا وحُذف سرّه؛ تبقى تنبيهاته السابقة، ولاستقبال التنبيهات من جديد أنشئ تكاملًا آخر"
+
+
+def _integration_retired():
+    return error_response("INTEGRATION_RETIRED", INTEGRATION_RETIRED_MESSAGE, 409)
+
+
 @intake_api.get("/api/intake/integrations")
+@answers(200)
 @require_permission("intake.read")
 def list_integrations():
     user = current_user() or {}
@@ -179,7 +215,17 @@ def list_integrations():
 
 
 @intake_api.post("/api/intake/integrations")
+@answers(201, 403, 422)
 @require_permission("intake.read")
+@request_body(
+    {
+        "kind": contract.text(choices=ADAPTERS.keys()),
+        "name": contract.text(min_length=3, description="One line; longer names are cut to 120 characters"),
+        "auth_mode": contract.text(choices=("token", "hmac")),
+        "auto_case": AUTO_CASE,
+    },
+    required=("kind", "name", "auth_mode"),
+)
 def create_integration():
     user = _manager()
     if user is None:
@@ -187,7 +233,7 @@ def create_integration():
     if refusal := _linked_account_refused(user):
         return refusal
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or set(data) - {"kind", "name", "auth_mode", "auto_case"}:
+    if not isinstance(data, dict):
         return error_response("INVALID_INTEGRATION", "أرسل النوع والاسم وطريقة المصادقة وقواعد الإنشاء التلقائي فقط", 422)
     name = text(data.get("name"), 120)
     if (
@@ -229,7 +275,9 @@ def create_integration():
 
 
 @intake_api.patch("/api/intake/integrations/<int:integration_id>")
+@answers(200, 403, 404, 409, 422)
 @require_permission("intake.read")
+@request_body({"enabled": contract.boolean(), "auto_case": AUTO_CASE}, description="At least one of the two fields")
 def update_integration(integration_id: int):
     user = _manager()
     if user is None:
@@ -240,21 +288,32 @@ def update_integration(integration_id: int):
     row = get_db().execute("SELECT * FROM intake_integrations WHERE id = ? AND workspace_id = ?", (integration_id, int(user["workspace_id"]))).fetchone()
     if row is None:
         return error_response("INTEGRATION_NOT_FOUND", "التكامل غير موجود", 404)
-    if not isinstance(data, dict) or not data or set(data) - {"enabled", "auto_case"} or ("enabled" in data and not isinstance(data["enabled"], bool)):
+    if row["retired_at"]:
+        return _integration_retired()
+    if not isinstance(data, dict) or not data or ("enabled" in data and not isinstance(data["enabled"], bool)):
         return error_response("INVALID_INTEGRATION", "أرسل حالة التفعيل أو قواعد الإنشاء التلقائي", 422)
     try:
-        rules = _rules(data["auto_case"], int(user["workspace_id"])) if "auto_case" in data else json.loads(row["auto_case_rules"])
+        requested_rules = _rules(data["auto_case"], int(user["workspace_id"])) if "auto_case" in data else None
     except ValueError as error:
         return error_response("INVALID_INTEGRATION", public_error_message(error, "قواعد الإنشاء التلقائي غير صالحة"), 422)
-    enabled = data.get("enabled", bool(row["enabled"]))
-    details: dict[str, Any] = {"fields": sorted(data)}
-    creator = int(row["created_by"])
-    if enabled and not row["enabled"] and get_db().execute("SELECT 1 FROM users WHERE id = ? AND delegate_of IS NOT NULL", (creator,)).fetchone():
-        # Switched off when the linked account that created it lost its grant (socify.mssp.retire_delegate_setup): the
-        # manager who switches it back on takes it over, so its rules open cases as them and no later revoke stops it.
-        creator = int(user["id"])
-        details["creator"] = creator
     with transaction():
+        # Read again where the change is written: what the request does not change keeps its current value, so an
+        # integration switched off meanwhile (its linked creator lost the grant, or another manager stopped it) is never
+        # switched back on, nor its creator restored, by a change that only touched its rules.
+        row = get_db().execute("SELECT * FROM intake_integrations WHERE id = ? AND workspace_id = ?", (integration_id, int(user["workspace_id"]))).fetchone()
+        if row is None:
+            return error_response("INTEGRATION_NOT_FOUND", "التكامل غير موجود", 404)
+        if row["retired_at"]:
+            return _integration_retired()
+        rules = requested_rules if requested_rules is not None else json.loads(row["auto_case_rules"])
+        enabled = data.get("enabled", bool(row["enabled"]))
+        details: dict[str, Any] = {"fields": sorted(data)}
+        creator = int(row["created_by"])
+        if enabled and not row["enabled"] and get_db().execute("SELECT 1 FROM users WHERE id = ? AND delegate_of IS NOT NULL", (creator,)).fetchone():
+            # Switched off when the linked account that created it lost its grant (socify.mssp.retire_delegate_setup): the
+            # manager who switches it back on takes it over, so its rules open cases as them and no later revoke stops it.
+            creator = int(user["id"])
+            details["creator"] = creator
         get_db().execute(
             "UPDATE intake_integrations SET enabled = ?, auto_case_rules = ?, created_by = ? WHERE id = ?",
             (1 if enabled else 0, _canonical(rules), creator, integration_id),
@@ -263,11 +322,73 @@ def update_integration(integration_id: int):
     return jsonify(_integration_view(get_db().execute("SELECT * FROM intake_integrations WHERE id = ?", (integration_id,)).fetchone()))
 
 
+def _managed_integration(integration_id: int) -> tuple[dict[str, Any] | None, Any]:
+    """The integration of the signed-in manager's team, for a change only the team's own managers make, or the refusal."""
+    user = _manager()
+    if user is None:
+        return None, error_response("PERMISSION_DENIED", "إدارة تكاملات الاستقبال لمدير الأمن السيبراني", 403)
+    if refusal := _linked_account_refused(user):
+        return None, refusal
+    row = get_db().execute("SELECT * FROM intake_integrations WHERE id = ? AND workspace_id = ?", (integration_id, int(user["workspace_id"]))).fetchone()
+    if row is None:
+        return None, error_response("INTEGRATION_NOT_FOUND", "التكامل غير موجود", 404)
+    if row["retired_at"]:
+        return None, _integration_retired()
+    return dict(row), None
+
+
+@intake_api.post("/api/intake/integrations/<int:integration_id>/rotate-secret")
+@answers(200, 403, 404, 409)
+@require_permission("intake.read")
+def rotate_integration_secret(integration_id: int):
+    """Issue a new signing secret for an HMAC integration, shown once; the old one stops working at once. The way out when
+    a secret may have leaked, without losing the integration's alerts and rules."""
+    row, refusal = _managed_integration(integration_id)
+    if refusal is not None or row is None:
+        return refusal
+    if row["auth_mode"] != "hmac":
+        return error_response("INTEGRATION_NOT_SIGNED", "هذا التكامل يستقبل برمز واجهة برمجية لا بسرّ توقيع؛ ألغِ الرمز وأصدر غيره من صفحة التكاملات", 409)
+    secret = secrets.token_urlsafe(32)
+    with transaction():
+        rotated = get_db().execute(
+            "UPDATE intake_integrations SET hmac_secret_ciphertext = ? WHERE id = ? AND retired_at IS NULL", (encrypt_secret(secret), integration_id)
+        )
+        if rotated.rowcount != 1:
+            return _integration_retired()
+        record_audit(get_db(), "rotate_secret", "intake_integration", integration_id)
+    item = _integration_view(get_db().execute("SELECT * FROM intake_integrations WHERE id = ?", (integration_id,)).fetchone())
+    return jsonify({"item": item, "hmac_secret": secret})  # shown once
+
+
+@intake_api.post("/api/intake/integrations/<int:integration_id>/retire")
+@answers(200, 403, 404, 409)
+@require_permission("intake.read")
+def retire_integration(integration_id: int):
+    """End an integration for good: it is switched off and its signing secret erased, so nothing can send to it again and
+    it cannot be switched back on. The row stays, because its alerts point to it (intake_alerts.integration_id)."""
+    row, refusal = _managed_integration(integration_id)
+    if refusal is not None or row is None:
+        return refusal
+    with transaction():
+        retired = get_db().execute(
+            "UPDATE intake_integrations SET retired_at = ?, enabled = 0, hmac_secret_ciphertext = NULL WHERE id = ? AND retired_at IS NULL",
+            (iso_now(), integration_id),
+        )
+        if retired.rowcount != 1:
+            return _integration_retired()
+        record_audit(get_db(), "retire", "intake_integration", integration_id, details={"signing_key_erased": row["auth_mode"] == "hmac"})
+    return jsonify(_integration_view(get_db().execute("SELECT * FROM intake_integrations WHERE id = ?", (integration_id,)).fetchone()))
+
+
 # Receiving alerts -------------------------------------------------------------------------------------------------
 
 
 # An enabled integration whose team is active; anything else receives nothing.
 ACTIVE_INTEGRATION = "SELECT i.* FROM intake_integrations i JOIN workspaces w ON w.id = i.workspace_id WHERE i.id = ? AND i.enabled = 1 AND w.is_active = 1"
+# Any integration of an active team, whatever its own state: where a refused credential is reported.
+KNOWN_INTEGRATION = (
+    "SELECT i.workspace_id, i.retired_at FROM intake_integrations i JOIN workspaces w ON w.id = i.workspace_id WHERE i.id = ? AND w.is_active = 1"
+)
 
 
 def _signature_refusal(integration: sqlite3.Row, raw: bytes):
@@ -299,7 +420,7 @@ def _first_use(integration: sqlite3.Row) -> bool:
     stores the batch, so a batch refused as invalid or one whose storing fails leaves its signature unused for the
     sender's retry, and of two copies arriving together exactly one is stored and the other is told it is a replay."""
     digest = hashlib.sha256(request.headers.get("X-SOCify-Signature", "").encode()).hexdigest()
-    cutoff = _stamp(utc_now() - timedelta(seconds=2 * SIGNATURE_SKEW_SECONDS))
+    cutoff = iso_stamp(utc_now() - timedelta(seconds=2 * SIGNATURE_SKEW_SECONDS))
     get_db().execute("DELETE FROM intake_replay WHERE seen_at < ?", (cutoff,))
     seen = get_db().execute(
         "INSERT INTO intake_replay (integration_id, digest, seen_at) VALUES (?, ?, ?) ON CONFLICT (integration_id, digest) DO NOTHING",
@@ -317,14 +438,18 @@ def _dedup_key(integration_id: int, normalized: dict[str, Any]) -> str:
     return hashlib.sha256(basis.encode()).hexdigest()
 
 
-def _store(integration: sqlite3.Row, item: dict[str, Any]) -> tuple[int, str]:
-    normalized = ADAPTERS[integration["kind"]].normalize(item)
+def _store(integration: sqlite3.Row, item: dict[str, Any]) -> tuple[int, str, int]:
+    """Store one alert of a batch, or count it on an alert it repeats; returns its id, which of the two happened, and
+    how many unpaired surrogates were replaced with U+FFFD in the fields the queue shows. One broken string never
+    refuses the batch: a SIEM retries a refused batch for ever, and the other alerts in it would never reach anyone."""
+    readable, replaced = replace_unpaired_surrogates(item)
+    normalized = ADAPTERS[integration["kind"]].normalize(readable)
     now = utc_now()
     seen = normalized["time"]
     if seen is None or parse_timestamp(seen) > now + timedelta(minutes=5):
-        seen = _stamp(now)
+        seen = iso_stamp(now)
     key = _dedup_key(integration["id"], normalized)
-    window = _stamp(now - timedelta(seconds=int(current_app.config.get("INTAKE_GROUP_SECONDS", 3600))))
+    window = iso_stamp(now - timedelta(seconds=int(current_app.config.get("INTAKE_GROUP_SECONDS", 3600))))
     existing = (
         get_db()
         # Only an alert still waiting for triage absorbs repeats; after a dismissal or a case, a repeat is a new alert to look at.
@@ -337,10 +462,10 @@ def _store(integration: sqlite3.Row, item: dict[str, Any]) -> tuple[int, str]:
     if existing:
         get_db().execute(
             "UPDATE intake_alerts SET occurrence_count = occurrence_count + 1, last_seen = ?, updated_at = ? WHERE id = ?",
-            (_stamp(now), _stamp(now), existing["id"]),
+            (iso_stamp(now), iso_stamp(now), existing["id"]),
         )
-        return int(existing["id"]), "grouped"
-    raw = _canonical(item)
+        return int(existing["id"]), "grouped", replaced
+    raw = _original(item)
     alert_id = inserted_id(
         get_db().execute(
             """INSERT INTO intake_alerts (workspace_id, integration_id, external_id, dedup_key, title, severity, status, first_seen, last_seen,
@@ -353,22 +478,30 @@ def _store(integration: sqlite3.Row, item: dict[str, Any]) -> tuple[int, str]:
                 normalized["title"],
                 normalized["severity"],
                 seen,
-                _stamp(now),
+                iso_stamp(now),
                 _canonical(normalized),
                 encrypt_secret(raw),
                 hashlib.sha256(raw.encode()).hexdigest(),
-                _stamp(now),
-                _stamp(now),
+                iso_stamp(now),
+                iso_stamp(now),
             ),
         )
     )
-    return alert_id, "created"
+    return alert_id, "created", replaced
 
 
 @intake_api.post("/api/intake/<int:integration_id>/alerts")
+@answers(202, 400, 401, 404, 409, 413, 422, 429, 503)
 @accepts_token("intake:write", session=False)
+@request_body(
+    whole={
+        "type": ["array", "object"],
+        "description": "The vendor's own alert document: one alert, a list of up to 100, or the vendor's envelope around them "
+        "(alerts for Wazuh, Elastic and the generic schema, value for Microsoft Sentinel). The raw body is what an HMAC signature covers.",
+    }
+)
 def receive_alerts(integration_id: int):
-    from ..auth import attempts_exhausted, record_failed_attempt
+    from ..auth import attempts_exhausted, record_failed_attempt, record_rejected_credential
 
     limiter = f"intake:{integration_id}"
     if attempts_exhausted(limiter, "RATE_LIMIT_SOURCE_KEY_ATTEMPTS"):
@@ -392,10 +525,17 @@ def receive_alerts(integration_id: int):
     if refusal is not None:
         # A wrong token, signature or stamp is a guess; a server-side fault (503) or another team's integration is not.
         if refusal[1] == 401:
-            record_failed_attempt(limiter)
+            record_failed_attempt(limiter, "intake_signature")
+            if integration is not None:
+                record_rejected_credential("intake_integration", integration_id, int(integration["workspace_id"]))
+            elif (switched_off := get_db().execute(KNOWN_INTEGRATION, (integration_id,)).fetchone()) is not None:
+                # A disabled or retired integration receives nothing, but its team still learns that something sends to
+                # it (a forgotten collector with a revoked secret); a deactivated team hears nothing.
+                state = "retired" if switched_off["retired_at"] else "disabled"
+                record_rejected_credential("intake_integration", integration_id, int(switched_off["workspace_id"]), {"state": state})
         return refusal
     try:
-        payload = json.loads(raw)
+        payload = json.loads(raw, parse_constant=_refuse_constant)
     except (ValueError, UnicodeDecodeError):
         return error_response("INVALID_INTAKE_PAYLOAD", "جسم الطلب ليس JSON صالحًا", 400)
     items = ADAPTERS[integration["kind"]].items(payload)
@@ -410,15 +550,20 @@ def receive_alerts(integration_id: int):
             return error_response("INTAKE_AUTHENTICATION_FAILED", "مصادقة التكامل غير صالحة", 401)
         if principal is None and not _first_use(integration):
             return error_response("INTAKE_REPLAYED", "هذا الطلب الموقّع وصل من قبل", 409)
+        replaced = 0
         for item in items:
-            alert_id, outcome = _store(integration, item)
+            alert_id, outcome, count = _store(integration, item)
             results.append({"id": alert_id, "status": outcome})
+            replaced += count
+        details = {"created": sum(item["status"] == "created" for item in results), "grouped": sum(item["status"] == "grouped" for item in results)}
+        if replaced:
+            details["characters_replaced"] = replaced
         record_audit(
             get_db(),
             "ingest",
             "intake_integration",
             integration_id,
-            details={"created": sum(item["status"] == "created" for item in results), "grouped": sum(item["status"] == "grouped" for item in results)},
+            details=details,
             actor=principal["id"] if principal else None,
             workspace=int(integration["workspace_id"]),
         )
@@ -581,7 +726,9 @@ def _alert_view(row: sqlite3.Row, *, raw: bool = False) -> dict[str, Any]:
     }
     if raw:
         try:
-            view["raw"] = json.loads(decrypt_secret(row["raw_ciphertext"]))
+            # An alert stored before NaN and Infinity were refused keeps them as the text it was sent with: as numbers they
+            # would be written as tokens no browser's JSON reader accepts, and the alert would not open.
+            view["raw"] = json.loads(decrypt_secret(row["raw_ciphertext"]), parse_constant=str)
         except ValueError:  # a payload no configured key opens: the rest of the alert still shows
             logger.warning("intake alert %s: the original payload cannot be read", row["id"])
             view["raw_unreadable"] = True
@@ -603,6 +750,18 @@ def open_count(workspace: int) -> int:
 
 
 @intake_api.get("/api/intake/alerts")
+@answers(200, 422)
+@query(
+    {
+        "status": contract.text(choices=("open", "all", *STATUSES), default="open", description="open is new and triaging"),
+        "severity": contract.text(choices=SEVERITIES),
+        "integration_id": contract.identifier(),
+        "q": contract.text(200, description="Text in the title, the rule, the source ID or an entity value"),
+        "mine": contract.text(choices=("0", "1"), default="0", description="1 lists the alerts the caller claimed"),
+        "since": contract.text(description="Alerts last seen at or after this time"),
+        "page": contract.integer(1, 100000, default=1, description="50 alerts per page; a value out of range reads as 1"),
+    }
+)
 @require_permission("intake.read")
 def list_alerts():
     user = current_user() or {}
@@ -646,7 +805,7 @@ def list_alerts():
     since = request.args.get("since", "")
     if since:
         try:
-            values.append(_stamp(parse_timestamp(since)))
+            values.append(iso_stamp(parse_timestamp(since)))
         except ValueError:
             return error_response("INVALID_INTAKE_FILTER", "مرشح الوقت غير صالح", 422)
         clauses.append("a.last_seen >= ?")
@@ -676,6 +835,7 @@ def list_alerts():
 
 
 @intake_api.get("/api/intake/alerts/<int:alert_id>")
+@answers(200, 404)
 @require_permission("intake.read")
 def alert_detail(alert_id: int):
     row = _alert(alert_id)
@@ -864,7 +1024,9 @@ def _open(alert_id: int):
 
 
 @intake_api.post("/api/intake/alerts/<int:alert_id>/case")
+@answers(201, 403, 404, 409, 422)
 @require_permission("intake.triage")
+@request_body({"title": contract.text(255, min_length=3, description="The new case's title; the alert's title when absent")}, optional=True)
 def alert_to_case(alert_id: int):
     if not has_permission(current_user(), "cases.create"):
         return error_response("PERMISSION_DENIED", "ليست لديك صلاحية إنشاء قضية", 403)
@@ -875,17 +1037,19 @@ def alert_to_case(alert_id: int):
     if refusal is not None:
         return refusal
     data = request.get_json(silent=True) or {}
-    if (
-        not isinstance(data, dict)
-        or set(data) - {"title"}
-        or ("title" in data and not (isinstance(data["title"], str) and 3 <= len(data["title"].strip()) <= 255))
-    ):
+    if not isinstance(data, dict) or ("title" in data and not (isinstance(data["title"], str) and 3 <= len(data["title"].strip()) <= 255)):
         return error_response("INVALID_INTAKE_ACTION", "عنوان القضية من 3 إلى 255 محرفًا", 422)
     return create_case_from_alert(row, title=data.get("title"), claimant=claimant)
 
 
 @intake_api.post("/api/intake/alerts/<int:alert_id>/link")
+# The case is named in the body: the case guards check its approval and batch scope as for any case route. Linking is
+# done from the intake queue, which offers every case the analyst may add evidence to, not from inside a case: the case
+# need not be chosen into the investigation workspace first.
+@case_policy(case_from="body", outside_selection=True)
+@answers(200, 403, 404, 409)
 @require_permission("intake.triage")
+@request_body({"case_id": contract.identifier(description="The case that takes the alert as evidence")}, required=("case_id",))
 def alert_to_existing_case(alert_id: int):
     from ..cases import _case_row
 
@@ -928,7 +1092,9 @@ def alert_to_existing_case(alert_id: int):
 
 
 @intake_api.post("/api/intake/alerts/<int:alert_id>/dismiss")
+@answers(200, 404, 409, 422)
 @require_permission("intake.triage")
+@request_body({"reason": contract.text(min_length=5, description="One line; longer reasons are cut to 500 characters")}, required=("reason",))
 def dismiss_alert(alert_id: int):
     row, refusal = _open(alert_id)
     if refusal is not None:
@@ -957,6 +1123,7 @@ def dismiss_alert(alert_id: int):
 
 
 @intake_api.post("/api/intake/alerts/<int:alert_id>/claim")
+@answers(200, 404, 409)
 @require_permission("intake.triage")
 def claim_alert(alert_id: int):
     """Take an open alert for triage so colleagues see who is on it; a manager may take it from someone else."""
@@ -996,6 +1163,7 @@ def claim_alert(alert_id: int):
 
 
 @intake_api.post("/api/intake/alerts/<int:alert_id>/release")
+@answers(200, 404, 409)
 @require_permission("intake.triage")
 def release_alert(alert_id: int):
     """Hand an alert back to the queue; the member triaging it or a manager can do this."""

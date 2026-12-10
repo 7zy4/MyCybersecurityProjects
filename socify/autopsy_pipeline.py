@@ -9,11 +9,12 @@ from .validation import ValidationError
 def guard_batch_scope():
     from flask import request
 
-    from .case_policy import declared_policy
+    from .case_policy import declared_policy, request_case_id
     from .cases import _case_row
     from .security import error_response
 
-    case_id = (request.view_args or {}).get("case_id")
+    # The same case the workspace guard checks (socify.case_policy.request_case_id), wherever the view takes it from.
+    case_id = request_case_id()
     if not case_id or not current_user():
         return None
     if not _case_row(case_id):
@@ -106,6 +107,23 @@ def _manager(user):
     return user and user.get("role") in {"soc_manager", "admin"}
 
 
+def job_visible_sql(alias: str = "j", user: dict | None = None) -> tuple[str, list[object]]:
+    """The rule of job_visible as an SQL condition on the import jobs aliased ``alias``, and its arguments, so a list can
+    be filtered, counted and paged in the query."""
+    if alias not in {"j", "ingestion_jobs"}:
+        raise ValueError("Unknown import job SQL alias")
+    principal = user if user is not None else current_user()
+    if not principal:
+        return "0 = 1", []
+    if _manager(principal):
+        return "1 = 1", []
+    return (
+        f"(NOT EXISTS (SELECT 1 FROM autopsy_batch_access a WHERE a.job_id = {alias}.id AND a.restricted = 1) OR {alias}.created_by = ? "
+        f"OR EXISTS (SELECT 1 FROM autopsy_batch_members m WHERE m.job_id = {alias}.id AND m.user_id = ?))",
+        [principal["id"], principal["id"]],
+    )
+
+
 def job_visible(job_id: int, user: dict | None = None) -> bool:
     """True when the user may open the import batch: managers, its uploader, members of a restricted batch, anyone for an unrestricted one."""
     principal = user if user is not None else current_user()
@@ -120,6 +138,25 @@ def job_visible(job_id: int, user: dict | None = None) -> bool:
             (job_id, principal["id"], principal["id"]),
         )
         .fetchone()
+    )
+
+
+# The alerts of a case: those raised on its own events (the case owns them) and those linked to it (a team alert the
+# case was opened from or that was attached, an alert of another case it draws on). Bind the case id twice.
+CASE_ALERT_SQL = "(a.owner_case_id = ? OR a.id IN (SELECT ca.alert_id FROM case_alerts ca WHERE ca.case_id = ?))"
+
+
+# The events of a case: its own and those attached to it. Bind the case id twice.
+CASE_EVENT_SQL = "(e.owner_case_id = ? OR EXISTS (SELECT 1 FROM case_events link_event WHERE link_event.event_id = e.id AND link_event.case_id = ?))"
+
+
+def case_alert_links(workspace: int) -> tuple[str, list[object]]:
+    """A derived table ``link(case_id, alert_id)`` of every case-alert pair of the team, by ownership or by link,
+    each pair once, and its arguments."""
+    return (
+        "(SELECT owner_case_id AS case_id, id AS alert_id FROM alerts WHERE workspace_id = ? AND owner_case_id IS NOT NULL "
+        "UNION SELECT ca.case_id, ca.alert_id FROM case_alerts ca JOIN alerts x ON x.id = ca.alert_id WHERE x.workspace_id = ?) link",
+        [workspace, workspace],
     )
 
 
@@ -192,7 +229,7 @@ def activate_import(job, actor: int | None = None) -> None:
     connection = get_db()
     has_rows = connection.execute("SELECT 1 FROM autopsy_event_occurrences WHERE job_id=? LIMIT 1", (job["id"],)).fetchone()
     if job["status"] not in {"completed", "completed_with_errors"} or (job["accepted"] <= 0 and not has_rows):
-        raise ValidationError("Activate a completed nonempty derived version")
+        raise ValidationError("فعّل نسخة مشتقة مكتملة غير فارغة")
     connection.execute(
         "UPDATE ingestion_jobs SET active_version = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE case_id = ? AND content_hash = ? AND source_id IS ? AND source_name=?",
         (job["id"], job["case_id"], job["content_hash"], job["source_id"], job["source_name"]),

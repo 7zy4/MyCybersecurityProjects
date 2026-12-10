@@ -1,11 +1,9 @@
 """Queues and claims that must never wedge or race: AI triage runs that crash every worker end as failed, an unreadable
 evidence pack fails its own run only, terminal cases take no new work, two analysts cannot both claim an alert, the
-egress relay cannot be held open, offline triage recommends a matching pack playbook, and managers include admins."""
+egress service reads a JSON answer whatever its media type's case, offline triage recommends a matching pack playbook,
+and managers include admins."""
 
-import socket
-import threading
 from datetime import timedelta
-from http.server import ThreadingHTTPServer
 
 import pytest
 
@@ -51,6 +49,26 @@ def test_a_run_with_attempts_left_is_taken_again_after_its_lease_expires(offline
     with offline.app_context():
         assert ai_triage.run_once("test-worker") is not None
     assert database.execute("SELECT state, attempts FROM ai_triage_runs").fetchone()[:] == ("completed", ai_triage.MAX_ATTEMPTS)
+
+
+def test_a_run_waiting_on_a_long_model_call_is_not_taken_by_a_second_worker(offline, client, login_as, database, monkeypatch):
+    _queued_run(offline, client, login_as)
+    offline.config.update(AI_TIMEOUT_SECONDS=400)
+    taken = utc_now()
+    second: list[int | None] = []
+
+    def slow_model(config, pack):
+        # A second worker looks while the first still waits on the model, 350 s in: past the old fixed lease.
+        with offline.app_context():
+            second.append(ai_triage.run_once("second-worker", now=taken + timedelta(seconds=350)))
+        raise ai_triage.ai_provider.ProviderError("AI_ENDPOINT_TIMEOUT")
+
+    monkeypatch.setattr(ai_triage.ai_provider, "run", slow_model)
+    with offline.app_context():
+        assert ai_triage.run_once("first-worker", now=taken) is not None
+    lease = database.execute("SELECT attempts FROM ai_triage_runs").fetchone()
+    assert second == [None] and lease["attempts"] == 1
+    assert ai_triage.lease_seconds({"AI_TIMEOUT_SECONDS": 400}) == 460 and ai_triage.lease_seconds({"AI_TIMEOUT_SECONDS": 90}) == ai_triage.LEASE_SECONDS
 
 
 def test_an_unreadable_evidence_pack_fails_its_run_and_the_queue_goes_on(offline, client, login_as, database):
@@ -158,39 +176,7 @@ def test_a_manager_takeover_records_whom_it_was_taken_from(offline, client, logi
     assert json.loads(audit[0])["previous"] == user_ids["analyst"]
 
 
-# The egress relay -------------------------------------------------------------------------------------------------------------
-
-
-@pytest.fixture
-def relay_settings(tmp_path):
-    from socify.config import EgressSettings
-
-    return EgressSettings(
-        outbox=str(tmp_path / "outbox.db"),
-        allowlist=frozenset(),
-        webhooks={},
-        webhook_secrets={},
-        max_attempts=3,
-        smtp={},
-        relay_token="r" * 40,  # noqa: S106  # pragma: allowlist secret - synthetic
-        relay_port=0,
-    )
-
-
-def test_a_relay_client_that_stops_sending_is_dropped_after_the_timeout(relay_settings, monkeypatch):
-    monkeypatch.setattr(egress, "RELAY_READ_TIMEOUT", 0.5)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), egress.relay_handler(relay_settings))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        connection = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
-        connection.sendall(b"POST /relay HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + b"r" * 40 + b'\r\nContent-Length: 100\r\n\r\n{"type"')
-        started = utc_now()
-        answer = connection.recv(200)
-        connection.close()
-        # Closed by the server well before the client's own five seconds, with nothing relayed.
-        assert answer == b"" and (utc_now() - started).total_seconds() < 4
-    finally:
-        server.shutdown()
+# The egress service's answers -------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("content_type", ["application/json", "application/JSON; charset=utf-8", "Application/Problem+Json"])

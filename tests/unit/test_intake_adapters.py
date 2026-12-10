@@ -27,7 +27,7 @@ def test_wazuh():
 def test_elastic():
     [alert] = _normalized("elastic")
     assert alert["title"] == "Suspicious PowerShell encoded command" and alert["severity"] == "high"
-    assert alert["time"] == "2026-11-20T08:59:41Z" and alert["mitre"] == ["T1059.001"]
+    assert alert["time"] == "2026-11-20T08:59:41.000000Z" and alert["mitre"] == ["T1059.001"]
     assert alert["entities"]["hosts"] == ["WS-07"] and alert["entities"]["ips"] == ["203.0.113.50", "192.0.2.77"]
     assert alert["entities"]["domains"] == ["update.example.net"] and len(alert["entities"]["hashes"]) == 1
 
@@ -42,7 +42,7 @@ def test_splunk():
 
 def test_sentinel():
     [alert] = _normalized("sentinel")
-    assert alert["title"] == "Sign-in from an unfamiliar location" and alert["severity"] == "medium" and alert["time"] == "2026-11-20T10:01:00Z"
+    assert alert["title"] == "Sign-in from an unfamiliar location" and alert["severity"] == "medium" and alert["time"] == "2026-11-20T10:01:00.000000Z"
     assert alert["entities"] == {
         "hosts": ["LAPTOP-12"],
         "users": ["m.smith"],

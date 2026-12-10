@@ -46,11 +46,15 @@ window.SOCifyOnboarding = (() => {
       const link = step.link(data);
       if (link && !item.done) controls.push(linkedButton(link[1], link[0]));
       if (!item.detected) {
-        controls.push(button(item.marked ? SOCifyLocale.text("إلغاء التحديد") : SOCifyLocale.text("تحديد كمنجز"), async () => {
+        // Named with its step, and with a name that survives the redraw, so focus returns to the same step's button
+        // though its label flips between "Mark as done" and "Clear mark".
+        const mark = autopsyRowAction(button(item.marked ? SOCifyLocale.text("إلغاء التحديد") : SOCifyLocale.text("تحديد كمنجز"), async () => {
           const next = await api(`/api/onboarding/items/${item.id}`, { method: "PUT", body: { done: !item.marked } });
           if (!next.visible) showMessage(SOCifyLocale.text("اكتملت خطوات تجهيز الفريق"), "success");
           replace(next.visible ? render(next, replace) : null);
-        }));
+        }), step.title());
+        mark.name = `onboarding-${item.id}`;
+        controls.push(mark);
       }
       list.append(node("li", { class: item.done ? "done" : "" }, [
         node("span", { class: "badge onboarding-state", text: item.done ? SOCifyLocale.text("تم") : SOCifyLocale.text("لم يتم") }),
@@ -80,9 +84,15 @@ window.SOCifyOnboarding = (() => {
     if (!data) return null;
     if (!data.visible) return null;
     let current = null;
+    // The keyboard stays with the checklist: on the same control in the new panel, else its heading; when the panel
+    // goes away, on the page heading.
     const replace = (next) => {
+      const settle = holdFocus(current);
+      const hadFocus = current.contains(document.activeElement);
       if (next) current.replaceWith(next); else current.remove();
       current = next;
+      if (next) settle(next);
+      else if (hadFocus) workspace.querySelector("h1")?.focus();
     };
     current = render(data, replace);
     return current;

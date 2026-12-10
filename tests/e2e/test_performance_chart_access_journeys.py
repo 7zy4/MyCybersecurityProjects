@@ -54,14 +54,6 @@ def performance_data(j):
 def test_restricted_response_cannot_be_inferred_from_performance_charts(app, database, monkeypatch, language):
     monkeypatch.setattr("tests.e2e.test_review_workflow.ARTIFACTS", ARTIFACTS)
     with review_session(app, language, "performance-restricted-derived-metrics") as (j, manager, result):
-        result["plan_id"] = "NEXT-10-restricted-derived-metrics"
-        result["kind"] = "simulated end-user decision with prepared historical records"
-        result["human_participants"] = 0
-        result["novelty"] = (
-            "Earlier performance-restricted-batch and closed-scope-revocation checks covered tasks/queues/counters; "
-            "this journey checks the new completion, SLA and response-duration graphics and their API payload, "
-            "then completes permitted work before an explicit grant changes the measurement population."
-        )
         restricted_id, restricted_url = j.case_id, j.case_url
         person = j.page.evaluate("state.user.name")
         manager.login("manager@socify.local")
@@ -128,4 +120,3 @@ def test_restricted_response_cannot_be_inferred_from_performance_charts(app, dat
             "analyst opened the permitted case and saved a scoped evidence-review note through visible controls",
             "an explicit manager grant admitted the retained case and its 43-minute containment measurement",
         ]
-        result["limits"] = "One semantic access condition, two language variants; isolated historical setup; no human participants."

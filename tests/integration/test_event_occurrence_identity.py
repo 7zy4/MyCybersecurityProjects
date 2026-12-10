@@ -25,6 +25,15 @@ def upload(client, case_id, rows, *, pretty=False, **options):
     return response.json, content.encode()
 
 
+def case_source(client, login_as, case_id, name, endpoint="https://siem.corp.example/events"):
+    """A source bound to the case, set up by its manager (sources.manage); the analyst is signed in again afterwards."""
+    login_as("soc_manager")
+    created = client.post(f"/api/cases/{case_id}/siem-connectors", json={"name": name, "type": "http", "endpoint": endpoint})
+    login_as("analyst")
+    assert created.status_code == 201, created.json
+    return created.json
+
+
 def logs(client, case_id, suffix=""):
     result = client.get(f"/api/cases/{case_id}/logs" + suffix)
     assert result.status_code == 200, result.json
@@ -105,7 +114,7 @@ def test_duplicate_rows_keep_each_occurrence_and_different_case_keeps_own_event(
     assert logs(client, other)["items"][0]["id"] != logs(client, autopsy_case)["items"][0]["id"]
 
 
-def test_occurrence_visibility_does_not_leak_restricted_original_or_metadata(autopsy_case, client, login_as, user_ids):
+def test_occurrence_visibility_does_not_leak_restricted_original_or_metadata(autopsy_case, client, database, login_as, user_ids):
     base = f"/api/cases/{autopsy_case}"
     login_as("soc_manager")
     hidden, hidden_bytes = upload(client, autopsy_case, [observation()])
@@ -134,7 +143,12 @@ def test_occurrence_visibility_does_not_leak_restricted_original_or_metadata(aut
     assert client.get(base + f"/imports/{hidden['id']}/original").status_code == 404
     assert client.get(base + f"/logs?job_id={hidden['id']}").status_code == 422
     assert client.get(base).json["full_case_access"] is False
-    assert client.post(base + f"/logs/{event['id']}/exhibit").status_code in {200, 201}
+    # The event's first selection as an exhibit: nothing of the case refers to it yet.
+    assert not database.execute(
+        "SELECT 1 FROM case_evidence WHERE case_id = ? AND evidence_type = 'event' AND reference_id = ?", (autopsy_case, str(event["id"]))
+    ).fetchone()
+    selected = client.post(base + f"/logs/{event['id']}/exhibit")
+    assert (selected.status_code, selected.json["duplicate"]) == (201, False), selected.json
     assert client.post(base + "/reports", json={"version": client.get(base).json["version"]}).status_code == 403
     # An exact upload of inaccessible bytes must not return that hidden receipt.
     retried, _ = upload(client, autopsy_case, [observation()])
@@ -157,11 +171,9 @@ def test_concurrent_reexports_share_one_event_and_retain_both_jobs(autopsy_case,
 
 
 @pytest.mark.parametrize("same_bytes", [False, True])
-def test_simultaneous_connector_and_file_keep_one_event_and_one_rule_proof(autopsy_case, app, client, database, user_ids, same_bytes):
+def test_simultaneous_connector_and_file_keep_one_event_and_one_rule_proof(autopsy_case, app, client, database, login_as, user_ids, same_bytes):
     base = f"/api/cases/{autopsy_case}"
-    source = client.post(
-        base + "/siem-connectors", json={"name": "Registered evidence source", "type": "http", "endpoint": "https://siem.corp.example/events"}
-    ).json
+    source = case_source(client, login_as, autopsy_case, "Registered evidence source")
     row = observation(process_name="powershell.exe", command_line="powershell.exe -enc AAAA")
     payload = json.dumps([row])
 
@@ -179,7 +191,8 @@ def test_simultaneous_connector_and_file_keep_one_event_and_one_rule_proof(autop
                     content_type="application/json",
                     headers={"X-SOCify-Source-Key": source["ingest_key"]},
                 )
-            assert result.status_code in {200, 201}, result.json
+            # Each channel makes its own receipt: the file is a new import, the push a new delivery.
+            assert result.status_code == 201, result.json
             return result.json
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -230,13 +243,10 @@ def test_activation_uses_all_occurrences_but_reader_needs_an_active_visible_one(
     assert logs(client, autopsy_case)["items"][0]["id"] == retained_id
 
 
-def test_connector_identity_keeps_changed_id_facts_and_registered_source_partition(autopsy_case, client, database):
-    base = f"/api/cases/{autopsy_case}"
-    sources = []
-    for name in ("Original gateway", "Independent gateway"):
-        result = client.post(base + "/siem-connectors", json={"name": name, "type": "http", "endpoint": "https://siem.corp.example/api/events"})
-        assert result.status_code == 201, result.json
-        sources.append(result.json)
+def test_connector_identity_keeps_changed_id_facts_and_registered_source_partition(autopsy_case, client, database, login_as):
+    sources = [
+        case_source(client, login_as, autopsy_case, name, "https://siem.corp.example/api/events") for name in ("Original gateway", "Independent gateway")
+    ]
 
     def push(source, rows, pretty=False):
         payload = json.dumps({"events": rows}, sort_keys=pretty, indent=2 if pretty else None).encode()
@@ -362,9 +372,7 @@ def test_restored_declared_source_accepts_overlapping_export_without_losing_ids(
 def test_capsule_restore_does_not_reconnect_or_adopt_an_old_registered_source(autopsy_case, client, login_as, database):
     import io
 
-    source = client.post(
-        f"/api/cases/{autopsy_case}/siem-connectors", json={"name": "Private origin", "type": "http", "endpoint": "https://siem.corp.example/events"}
-    ).json
+    source = case_source(client, login_as, autopsy_case, "Private origin")
     upload(client, autopsy_case, [observation()], source_id=source["id"])
     login_as("soc_manager")
     case_id = autopsy_case
@@ -390,9 +398,7 @@ def test_registered_source_worker_rechecks_authority_without_request_session(aut
     from socify.import_worker import run_import_worker_once
 
     base = f"/api/cases/{autopsy_case}"
-    source = client.post(
-        base + "/siem-connectors", json={"name": "Queued registered source", "type": "http", "endpoint": "https://siem.corp.example/events"}
-    ).json
+    source = case_source(client, login_as, autopsy_case, "Queued registered source")
     app.config["IMPORT_INLINE_EXECUTION"] = False
     content = json.dumps([observation()])
     queued = client.post(base + "/imports", json={"filename": "queued.json", "content": content, "source_id": source["id"]})

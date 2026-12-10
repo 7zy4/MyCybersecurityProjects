@@ -1,12 +1,10 @@
 """Hash-bound reputation recovery and dated conflicting assessments through the UI.
 
-These are scripted acceptance decisions, not human comprehension measurements.
 The application retains inert fixtures; no sample is executed or uploaded externally.
 """
 
 import hashlib
 import json
-import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +21,6 @@ from tests.e2e.test_investigation_link_journeys import records
 from tests.e2e.test_report_recovery_journeys import report, report_path
 
 ARTIFACTS = Path("artifacts/e2e/reputation")
-PRODUCT_FILES = ("socify/autopsy_samples.py", "socify/autopsy_reports.py", "static/autopsy.js", "static/autopsy_analysis.js", "static/localization.js")
 SPECIMEN_A = b"Inert text specimen A; no instructions or executable content."
 SPECIMEN_B = b"Inert text specimen B; a different retained subject."
 
@@ -32,31 +29,13 @@ def sha(content):
     return hashlib.sha256(content).hexdigest()
 
 
-def fingerprint():
-    return {name: sha(Path(name).read_bytes()) for name in PRODUCT_FILES}
-
-
 @contextmanager
 def reputation_session(app, monkeypatch, language, scenario):
     folder = ARTIFACTS / "attempts" / f"{scenario}-{language}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}"
     folder.mkdir(parents=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", folder)
     with review_module.review_session(app, language, scenario) as (j, _manager, result):
-        result.update(
-            plan_id=scenario,
-            human_participants=0,
-            semantic_condition=scenario,
-            interpretation_kind="Scripted decision hypothesis checked against visible evidence; no human feedback or spontaneous comprehension claim",
-            setup_provenance="Seeded isolated analyst and initial case only. Samples, reports, corrections, conclusions and snapshots are submitted through visible controls. APIs are read-only independent assertions.",
-            checked_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),  # noqa: S603,S607
-            test_file_sha256=sha(Path(__file__).read_bytes()),
-            product_hashes_before=fingerprint(),
-            native_delivery_claim=False,
-            clean_round_claim=False,
-            failed_user_attempts=[],
-            harness_errors=[],
-            external_browser_requests=[],
-        )
+        result.update(failed_user_attempts=[], external_browser_requests=[])
         j.page.on(
             "request",
             lambda request: (
@@ -65,18 +44,8 @@ def reputation_session(app, monkeypatch, language, scenario):
                 else None
             ),
         )
-        try:
-            yield j, result, folder
-            assert not result["external_browser_requests"], "PRODUCT: the browser sent investigation data to an external host"
-            result["outcome_classification"] = "completed scripted user task"
-        except Exception as error:
-            result["outcome_classification"] = "product failure" if "PRODUCT:" in str(error) else "unclassified failure pending review"
-            if "PRODUCT:" not in str(error):
-                result["harness_errors"].append({"error": str(error), "classification": "pending review; not yet classified as a product defect"})
-            raise
-        finally:
-            result["product_hashes_after"] = fingerprint()
-            result["product_changed_during_attempt"] = result["product_hashes_before"] != result["product_hashes_after"]
+        yield j, result, folder
+        assert not result["external_browser_requests"], "PRODUCT: the browser sent investigation data to an external host"
 
 
 def capture(j, result, folder, stage):
@@ -176,16 +145,7 @@ def retained_bytes(j, record):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_wrong_sample_report_can_be_corrected_without_replacing_evidence(app, monkeypatch, language):
-    with reputation_session(app, monkeypatch, language, "AFTER-45") as (j, result, folder):
-        result.update(
-            goal="Recover from selecting a similar report for another specimen, attach the correct report and reopen its retained evidence.",
-            novelty="The existing browser test only attaches one correct report; parser tests reject wrong hashes without an interface recovery decision.",
-            nearest=[
-                "test_autopsy_browser.py::test_local_sample_manual_reputation_and_team_assignment_browser",
-                "test_autopsy_samples.py::test_reputation_invalid_or_mismatched_reports_fail_closed",
-            ],
-            decision_hypothesis="The filename is insufficient: use the visible specimen hash after rejection, retain both specimens and change only the attached report.",
-        )
+    with reputation_session(app, monkeypatch, language, "reputation-wrong-report-correction") as (j, result, folder):
         files(j)
         a = quarantine(j, "attachment-01.txt", SPECIMEN_A)
         b = quarantine(j, "attachment-01-copy.txt", SPECIMEN_B)
@@ -249,7 +209,7 @@ def test_wrong_sample_report_can_be_corrected_without_replacing_evidence(app, mo
         capture(j, result, folder, "correct-subject-retained")
         readable_record(j, card, language)
         with j.page.expect_download() as download:
-            card.get_by_role("link", name=j.text("تنزيل الأصل"), exact=True).click()
+            card.get_by_role("link", name=j.row_action("تنزيل الأصل"), exact=True).click()
         assert Path(download.value.path()).read_bytes() == correct
         assert samples(j) == original_samples and len(records(j, "reputation")) == 1
         assert_accessible(j.page)
@@ -271,16 +231,7 @@ def test_wrong_sample_report_can_be_corrected_without_replacing_evidence(app, mo
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_conflicting_dated_reports_keep_history_and_do_not_establish_safety(app, monkeypatch, language):
-    with reputation_session(app, monkeypatch, language, "AFTER-46") as (j, result, folder):
-        result.update(
-            goal="Compare contradictory dated imported assessments, retain both sources and update the bounded conclusion in a new snapshot.",
-            novelty="Existing integration tests keep one report; AFTER-38 changes indicator validity, not two manually supplied sample reports with opposing statistics.",
-            nearest=[
-                "test_autopsy_samples.py::test_quarantine_local_analysis_and_manual_virustotal_join_the_case",
-                "test_followup_decision_journeys.py::test_indicator_expiry_changes_current_assessment_without_rewriting_history",
-            ],
-            decision_hypothesis="A later zero detection count does not validate a specimen's safety or invalidate the preserved earlier assessment.",
-        )
+    with reputation_session(app, monkeypatch, language, "reputation-conflicting-dated-reports") as (j, result, folder):
         files(j)
         sample = quarantine(j, "dated-attachment.txt", SPECIMEN_A)
         select_subject(j, sample["sha256"])

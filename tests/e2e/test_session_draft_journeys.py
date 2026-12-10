@@ -18,7 +18,7 @@ def test_expired_session_preserves_the_user_task(app, language, scenario):
         note = "Pending identity approval: preserve this unsaved assessment."
         if scenario == "session-dialog-reauthentication":
             j.click("link", "التحقيق")
-            label = page.evaluate("() => SOCifyLocale.template`إضافة ${autopsyLabel('hypothesis')}`")
+            label = page.evaluate("() => autopsyRecordAction('hypothesis')")
             page.get_by_role("button", name=label, exact=True).click()
             form_dialog = page.get_by_role("dialog")
             form_dialog.locator("input[name=title]").fill("Identity approval hypothesis")
@@ -33,7 +33,10 @@ def test_expired_session_preserves_the_user_task(app, language, scenario):
         sessions = other.page.evaluate("() => api('/api/auth/sessions')")
         original = next(item for item in sessions["items"] if not item["is_current"] and not item["revoked_at"])
         row = other.page.locator("tr").filter(has=other.page.get_by_role("cell", name=str(original["id"]), exact=True))
-        other.click("button", "إلغاء الجلسة", row)
+        # Ending a session is confirmed, and each row's button is named with its session.
+        other.page.once("dialog", lambda dialog: dialog.accept())
+        row.get_by_role("button", name=f"{other.text('إلغاء الجلسة')}: {original['id']}", exact=True).click()
+        other.settle()
         page.on("dialog", lambda dialog: dialog.dismiss())
         if scenario == "session-dialog-reauthentication":
             j.click("button", "حفظ", form_dialog)

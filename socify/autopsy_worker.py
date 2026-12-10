@@ -21,13 +21,20 @@ from .case_states import NO_NEW_WORK
 from .db import database_is_busy, get_db, transaction
 from .operational import case_visible
 from .security import cipher, has_permission
-from .timeutils import iso_now, parse_timestamp, utc_now
+from .timeutils import iso_now, iso_stamp, parse_timestamp, utc_now
 
 # The isolated renderer's budgets. Operators on slow hardware or with very large cases raise them; the bounds keep a
 # typo from disabling the limit (a value outside them, or not a number, stops the analysis service at start, naming it).
+# The defaults are sized on a large case, measured in the analysis image with its two CPUs: an investigation with 427
+# network flows, 318 enriched indicators and 137 logons (about 18,700 report lines, a 897-page PDF) takes 42 to 44 CPU
+# seconds for every format of its Arabic report, nearly all of it laying out the PDF, and 24 to 25 for its English one;
+# the same Arabic render took 52 on a busy host. The Arabic PDF costs more because each Latin value beside an Arabic
+# label is a left-to-right isolate the PDF lays out as a box of its own (about 17,000 of them, against about 1,000 in
+# English). With 40 CPU seconds such a report failed every attempt; 90 leaves it at about half the budget, and the wall
+# clock stays a little above the CPU budget, as before.
 ANALYSIS_LIMITS = {
-    "SOCIFY_ANALYSIS_TIMEOUT_SECONDS": (50, 20, 600),  # wall clock for one report, seconds
-    "SOCIFY_ANALYSIS_CPU_SECONDS": (40, 15, 600),  # CPU seconds the report process may use
+    "SOCIFY_ANALYSIS_TIMEOUT_SECONDS": (120, 20, 600),  # wall clock for one report, seconds
+    "SOCIFY_ANALYSIS_CPU_SECONDS": (90, 15, 600),  # CPU seconds the report process may use
 }
 
 
@@ -40,6 +47,18 @@ def analysis_limit(name: str) -> int:
 
 def report_timeout() -> int:
     return analysis_limit("SOCIFY_ANALYSIS_TIMEOUT_SECONDS")
+
+
+# A claimed job's lease outlasts the report budget, with room for the request to reach the analysis service and the
+# result to be written: a result written after the lease ended is thrown away (current_job_claim), so a lease shorter
+# than a budget raised for large cases would fail every long report after its retries.
+JOB_LEASE_SECONDS = 120
+JOB_LEASE_MARGIN_SECONDS = 60
+
+
+def job_lease_seconds() -> int:
+    """How long a claimed job is leased: the report budget plus a margin, never less than JOB_LEASE_SECONDS."""
+    return max(JOB_LEASE_SECONDS, report_timeout() + JOB_LEASE_MARGIN_SECONDS)
 
 
 # What the isolated analysis process computes: a report, a quarantined sample's analysis, the self-check, a YARA pack's
@@ -233,6 +252,9 @@ def claim_job(identity):
 
 
 def claim_job_locked(identity):
+    # Read before the transaction: a budget set out of bounds stops the worker naming the setting, as it stops the
+    # analysis service, and never inside a write.
+    lease_seconds = job_lease_seconds()
     now = iso_now()
     with transaction(wait=False):
         get_db().execute(
@@ -246,7 +268,7 @@ def claim_job_locked(identity):
         )
         if not job:
             return None
-        lease = (utc_now() + timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
+        lease = iso_stamp(utc_now() + timedelta(seconds=lease_seconds))
         get_db().execute(
             "UPDATE autopsy_jobs SET state = 'processing', attempts = attempts + 1, worker_id = ?, lease_expires_at = ?, started_at = COALESCE(started_at, ?), error_code = NULL WHERE id = ?",
             (identity, lease, now, job["id"]),
@@ -411,7 +433,7 @@ def run_autopsy_worker_once(identity="local-autopsy-worker"):
             if not job_authorized(job):
                 error = "ACCESS_REVOKED"
             if error == "ANALYSIS_UNAVAILABLE" and current["attempts"] < 3:
-                available = (utc_now() + timedelta(seconds=5 * 2 ** (current["attempts"] - 1))).isoformat().replace("+00:00", "Z")
+                available = iso_stamp(utc_now() + timedelta(seconds=5 * 2 ** (current["attempts"] - 1)))
                 get_db().execute(
                     "UPDATE autopsy_jobs SET state='queued',error_code=?,available_at=?,worker_id=NULL,lease_expires_at=NULL WHERE id=?",
                     (error, available, job["id"]),

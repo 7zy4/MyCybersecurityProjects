@@ -22,6 +22,7 @@
     return target.pathname + target.search;
   };
   const number = value => new Intl.NumberFormat(SOCifyLocale.locale).format(value);
+  const ESCALATED_REPORT_FORMS = { one: "تقرير مصعّد واحد", two: "تقريران مصعّدان", few: "{0} تقارير مصعّدة", many: "{0} تقريرًا مصعّدًا", other: "{0} تقرير مصعّد" };
   function navigation() {
     document.querySelectorAll("[data-nav-permission]").forEach(link => { link.hidden = !permission(link.dataset.navPermission); });
     // A group label stays only while one of its links is visible.
@@ -101,7 +102,8 @@
         const detailId=`alert-details-${item.id}`;
         const detail=node("tr",{id:detailId,hidden:true},node("td",{colspan:8,class:"alert-detail-cell"}));
         const expandedContent=node("div",{class:"dossier-content"});
-        detail.querySelector("td").append(expandedContent,node("div",{class:"action-row"},[linkedButton(t("مراجعة التنبيه"),url(`/cases/${item.case_id}`,{tab:"analysis",analysis:"detection"})),linkedButton(t("السجلات والأدلة"),url(`/cases/${item.case_id}`,{tab:"logs"})),linkedButton(t("التقارير"),url("/reports",{case_id:item.case_id}))]));
+        // Several rows can be open at once: each link names the alert it opens, as the row's own "Open" does.
+        detail.querySelector("td").append(expandedContent,node("div",{class:"action-row"},[linkedButton(t("مراجعة التنبيه"),url(`/cases/${item.case_id}`,{tab:"analysis",analysis:"detection"})),linkedButton(t("السجلات والأدلة"),url(`/cases/${item.case_id}`,{tab:"logs"})),linkedButton(t("التقارير"),url("/reports",{case_id:item.case_id}))].map(link=>autopsyRowAction(link,item.alert_id))));
         let loaded=false;
         const expand=button("",async()=>{
           detail.hidden=!detail.hidden;expand.setAttribute("aria-expanded",String(!detail.hidden));ruleToggle.setAttribute("aria-expanded",String(!detail.hidden));
@@ -114,15 +116,19 @@
         },"row-expand");
         expand.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
         expand.className="row-expand"; expand.setAttribute("aria-label",t("تفاصيل التنبيه")+" "+item.alert_id);expand.setAttribute("aria-expanded","false");expand.setAttribute("aria-controls",detailId);
-        const ruleToggle=node("button",{type:"button",class:"alert-name","data-alert-toggle":"","data-user-content":"true","aria-expanded":"false","aria-controls":detailId,text:item.rule_name||item.reason,onclick:()=>expand.click()});
-        const cells=[expand,autopsyBadge(item.severity),timeNode(item.detected_at),node("div",{class:"rule-cell"},[ruleToggle]),node("bdi",{dir:"ltr",text:item.alert_id}),node("div",{},[node("a",{class:"case-link",href:`/cases/${item.case_id}`,text:item.reference}),node("span",{class:"cell-meta",text:autopsyLabel(item.case_status)})]),personChip(item.assignee_name),linkedButton(t("فتح"),`/cases/${item.case_id}`)];
+        // A rule's name is the team's own text; the watchlist's built-in rule reads as what it matched, in words.
+        const ruleToggle=item.watchlist_match
+          ?node("button",{type:"button",class:"alert-name","data-alert-toggle":"","aria-expanded":"false","aria-controls":detailId,onclick:()=>expand.click()},watchlistMatch(item.watchlist_match,{brief:true}))
+          :node("button",{type:"button",class:"alert-name","data-alert-toggle":"","data-user-content":"true","aria-expanded":"false","aria-controls":detailId,text:item.rule_name||item.reason,onclick:()=>expand.click()});
+        const cells=[expand,autopsyBadge(item.severity),timeNode(item.detected_at),node("div",{class:"rule-cell"},[ruleToggle]),node("bdi",{dir:"ltr",text:item.alert_id}),node("div",{},[node("a",{class:"case-link",href:`/cases/${item.case_id}`,text:item.reference}),node("span",{class:"cell-meta",text:autopsyLabel(item.case_status)})]),personChip(item.assignee_name),autopsyRowAction(linkedButton(t("فتح"),`/cases/${item.case_id}`),item.alert_id)];
         body.append(node("tr",{"data-alert-row":item.id},cells.map((value,index)=>node("td",{"data-label":[t("التفاصيل"),t("الخطورة"),t("وقت الاكتشاف"),t("اسم القاعدة"),t("معرف التنبيه"),t("القضية"),t("المسؤول"),t("الإجراء")][index]},value))),detail);
       }
-      surface.append(node("div",{class:"table-wrap",role:"region",tabindex:0,"aria-label":t("جدول التنبيهات")},node("table",{class:"monitoring-table"},[head,body])));
+      surface.append(scrollFrame(node("div",{class:"table-wrap"},node("table",{class:"monitoring-table"},[head,body])),t("جدول التنبيهات")));
     }
     root.append(surface);
     if(data.total>data.page_size || data.page>1) {
-      const pages=node("nav",{class:"pagination monitoring-pagination","aria-label":t("جدول التنبيهات")},node("p",{text:t("الصفحة")+" "+number(data.page)+" / "+number(Math.max(1,Math.ceil(data.total/data.page_size)))}));
+      // The table's scroll frame is already "Alerts table"; its pager is a landmark of its own name.
+      const pages=node("nav",{class:"pagination monitoring-pagination","aria-label":t("صفحات جدول التنبيهات")},node("p",{text:t("الصفحة")+" "+number(data.page)+" / "+number(Math.max(1,Math.ceil(data.total/data.page_size)))}));
       for(const [label,page] of [[t("السابق"),data.page-1],[t("التالي"),data.page+1]]) {
         if(page<1||page===data.page+1&&data.page*data.page_size>=data.total)continue;
         const target=new URL(location.href);target.searchParams.set("page",String(page));pages.append(linkedButton(label,target.pathname+target.search));
@@ -130,6 +136,7 @@
       root.append(pages);
     }
     finish(root);
+    announceResults(SOCifyLocale.template`${countText(data.total,ALERT_FORMS)}، الصفحة ${data.page}`);
   }
   async function chooseCase(section, selected) {
     if (window.SOCifyWorkspace?.selection.required) {
@@ -150,7 +157,7 @@
     if(!selected||params.has("choose")||query) {
       const cases=await api(`/api/cases?page=${page}&page_size=25&q=${encodeURIComponent(query)}`);
       const list=node("div",{class:"case-selector-list"});
-      for(const item of cases.items)list.append(node("a",{href:url(`/${section}`,{case_id:item.id})},[node("span",{text:item.title}),node("bdi",{text:item.reference})]));
+      for(const item of cases.items)list.append(node("a",{href:url(`/${section}`,{case_id:item.id})},[userText(item.title),ltrText(item.reference)]));
       if(!cases.items.length) {
         list.append(node("p",{text:t("لا توجد قضايا في النطاق المصرح")}));
         if(permission("cases.create"))list.append(button(t("إنشاء قضية"),()=>autopsyNewCase(false,section==="log-management"?"logs":"overview"),"primary"));
@@ -163,20 +170,61 @@
     }
     return root;
   }
-  function quickWatchlistBtn(indicatorType, rawValue, caseId, noteText = "") {
+  // The indicator types in words, each with a short example; the value is always typed left to right.
+  const watchlistKinds = () => [
+    ["email", t("بريد إلكتروني"), "attacker@example.com"],
+    ["ip", t("عنوان IP"), "203.0.113.10"],
+    ["cidr", t("نطاق شبكة CIDR"), "203.0.113.0/24"],
+    ["domain", t("نطاق"), "evil.example"],
+    ["url", t("رابط URL"), "https://evil.example/login"],
+    ["sha256", t("بصمة SHA-256"), "e3b0c442…b855"],
+  ];
+  // A note the interface adds itself is stored as a code (socify.watchlist.NOTE_CODES) and put in words here, in the
+  // reader's language; "email_attachment:<file>" keeps the attachment's name. A note a person typed reads as written.
+  const noteCodes = {
+    retained_email_address: () => t("عنوان بريد من رسالة محفوظة"),
+    retained_email_url: () => t("رابط من رسالة محفوظة"),
+    case_observable: () => t("مؤشر مرصود في القضية"),
+  };
+  // Before the codes, the interface stored these notes as English words: they read as the codes they became.
+  const legacyNotes = { "Retained email address": "retained_email_address", "Retained email URL": "retained_email_url", "Case observable": "case_observable" };
+  function watchlistNote(note) {
+    let value = String(note || "");
+    if (Object.prototype.hasOwnProperty.call(legacyNotes, value)) value = legacyNotes[value];
+    else if (/^Attachment \S/.test(value)) value = `email_attachment:${value.slice("Attachment ".length)}`;
+    if (Object.prototype.hasOwnProperty.call(noteCodes, value)) return noteCodes[value]();
+    if (value.startsWith("email_attachment:")) return metaLine([t("مرفق رسالة"), node("bdi", { "data-user-content": "true", text: value.slice("email_attachment:".length) })], "");
+    return value ? node("span", { "data-user-content": "true", text: value }) : "—";
+  }
+  // A watchlist alert in the reader's words, from what the server says it matched (watchlist_match): the indicator's
+  // type and value, the entry's note and the matched event. Its stored reason is a fixed English sentence, kept only as
+  // the server's record. The value and the event number are isolated left to right. A list row shows the match alone.
+  function watchlistMatch(match, { brief = false } = {}) {
+    const kinds = Object.fromEntries(watchlistKinds().map(([value, label]) => [value, label]));
+    return metaLine([
+      t("تطابق مع قائمة المراقبة"),
+      node("span", {}, [kinds[match.indicator_type] || autopsyLabel(match.indicator_type), " ", node("bdi", { dir: "ltr", "data-user-content": "true", text: match.indicator_value })]),
+      !brief && match.note ? watchlistNote(match.note) : null,
+      !brief && Number.isSafeInteger(match.event_id) ? node("span", {}, [t("السجل"), " ", node("bdi", { dir: "ltr", text: `#${match.event_id}` })]) : null,
+    ], "");
+  }
+  function quickWatchlistBtn(indicatorType, rawValue, caseId, noteCode = "") {
     if (!rawValue || !permission("cases.update")) return node("span", { text: "" });
     const btn = button(t("+ قائمة المراقبة"), async () => {
       btn.disabled = true;
       try {
-        const body = { indicator_type: indicatorType, value: String(rawValue).trim(), severity: "high", note: noteText };
+        const body = { indicator_type: indicatorType, value: String(rawValue).trim(), severity: "high", note: noteCode };
         if (caseId) body.source_case_id = Number(caseId);
         await api("/api/watchlist", { method: "POST", body });
         btn.textContent = t("في المراقبة");
+        btn.setAttribute("aria-label", `${t("في المراقبة")}: ${String(rawValue).trim()}`);
       } catch (error) {
         btn.disabled = false;
         handleError(error);
       }
     }, "ghost");
+    // One such button per row: its name says which value it adds.
+    btn.setAttribute("aria-label", `${t("+ قائمة المراقبة")}: ${String(rawValue).trim()}`);
     return btn;
   }
   async function watchlistPanel(caseId) {
@@ -185,14 +233,7 @@
     const entries = node("div");
     if (permission("cases.update")) {
       // Each type shows its own short example; the value is always typed left to right (addresses, hashes, links).
-      const kinds = [
-        ["email", t("بريد إلكتروني"), "attacker@example.com"],
-        ["ip", t("عنوان IP"), "203.0.113.10"],
-        ["cidr", t("نطاق شبكة CIDR"), "203.0.113.0/24"],
-        ["domain", t("نطاق"), "evil.example"],
-        ["url", t("رابط URL"), "https://evil.example/login"],
-        ["sha256", t("بصمة SHA-256"), "e3b0c442…b855"],
-      ];
+      const kinds = watchlistKinds();
       const typeSel = node("select", { name: "indicator_type" }, kinds.map(([v, l]) => node("option", { value: v, text: l })));
       const valInput = node("input", { name: "value", type: "text", required: true, maxlength: 512, dir: "ltr", autocomplete: "off", spellcheck: "false", placeholder: kinds[0][2] });
       typeSel.addEventListener("change", () => { valInput.placeholder = kinds.find(([v]) => v === typeSel.value)?.[2] || ""; });
@@ -217,55 +258,90 @@
       body.append(addForm);
       if (caseId && autopsy.current?.full_case_access !== false && autopsy.current?.can_update && autopsy.current?.status !== "closed") {
         const scanNotice = node("span", { "aria-live": "polite" });
-        const scanBtn = button(t("فحص سجلات القضية مقابل قائمة المراقبة الآن"), async () => {
+        // The server scans a page of the case's logs per request and says where the next one starts: the totals add up
+        // across pages, and the button carries on from there until every log was scanned.
+        let after = 0, scanned = 0, created = 0, attached = 0;
+        const startLabel = t("فحص سجلات القضية مقابل قائمة المراقبة الآن");
+        const scanBtn = button(startLabel, async () => {
           scanBtn.disabled = true;
           try {
-            const res = await api(`/api/cases/${caseId}/watchlist-scan`, { method: "POST", body: {} });
-            scanNotice.replaceChildren(metaLine([metaPair(t("تم فحص"), node("strong", { text: number(res.events_scanned) })), metaPair(t("تنبيهات جديدة"), node("strong", { text: number(res.alerts_created) }))]));
-            renderEntries((await api("/api/watchlist")).items);
+            if (!after) { scanned = 0; created = 0; attached = 0; }
+            const res = await api(`/api/cases/${caseId}/watchlist-scan`, { method: "POST", body: after ? { after_id: after } : {} });
+            scanned += res.events_scanned;
+            created += res.alerts_created;
+            attached += res.alerts_attached ?? 0;
+            after = res.truncated && Number.isSafeInteger(res.next_after_id) ? res.next_after_id : 0;
+            scanNotice.replaceChildren(metaLine([
+              metaPair(t("تم فحص"), node("strong", { text: number(scanned) })),
+              metaPair(t("تنبيهات جديدة"), node("strong", { text: number(created) })),
+              // A match the team queue raised before the case held the log is attached, not raised again: counted apart,
+              // and only when there is one, so the usual scan reads as before.
+              attached ? node("span", { "data-scan-attached": "" }, metaPair(t("تنبيهات سابقة أُرفقت بالقضية"), node("strong", { text: number(attached) }))) : null,
+              after ? node("span", { "data-scan-remaining": "", text: t("بقيت سجلات لم تُفحص بعد") }) : null,
+            ]));
+            scanBtn.textContent = after ? t("متابعة فحص بقية السجلات") : startLabel;
+            await renderEntries();
           } catch (error) { handleError(error); }
           finally { scanBtn.disabled = false; }
         }, "ghost");
         body.append(node("div", { class: "action-row" }, [scanBtn, scanNotice]));
       }
     }
-    function renderEntries(items) {
-      if (items.length) entries.replaceChildren(table([
-        { label: t("النوع"), value: item => item.indicator_type.toUpperCase() },
+    const kindNames = Object.fromEntries(watchlistKinds().map(([value, label]) => [value, label]));
+    // A row's action named with the indicator it acts on, so a list of them never reads as many identical buttons.
+    const rowButton = (label, item, handler) => {
+      const control = button(label, handler, "ghost");
+      control.setAttribute("aria-label", `${label}: ${item.value}`);
+      return control;
+    };
+    // The list comes a page at a time (500 entries); "Show more" brings the next page under it.
+    const listPage = (page) => api(`/api/watchlist?page=${page}`).then((answer) => ({ items: answer.items, more: answer.has_more, total: answer.total }));
+    const entriesTable = (items) => table([
+        { label: t("النوع"), value: item => kindNames[item.indicator_type] || autopsyLabel(item.indicator_type) },
         { label: t("القيمة"), value: item => node("bdi", { dir: "ltr", "data-user-content": "true", text: item.value }) },
         { label: t("الخطورة"), value: item => autopsyBadge(item.severity) },
         { label: t("التطابقات"), value: item => number(item.hits_count) },
-        { label: t("ملاحظة"), value: item => item.note || "—" },
+        { label: t("ملاحظة"), value: item => watchlistNote(item.note) },
         { label: t("الحالة"), value: item => item.is_active ? t("نشط") : t("متوقف") },
         {
           label: t("إدارة"),
           // Switching an indicator off or on, or deleting it, changes what the whole team watches (intel.manage).
           value: item => permission("intel.manage") ? node("div", { class: "action-row" }, [
-            button(item.is_active ? t("إيقاف") : t("تفعيل"), async () => {
+            rowButton(item.is_active ? t("إيقاف") : t("تفعيل"), item, async () => {
               try { await api(`/api/watchlist/${item.id}`, { method: "PATCH", body: { is_active: !item.is_active } }); await start("threat-intel"); }
               catch (error) { handleError(error); }
-            }, "ghost"),
-            button(t("حذف"), async () => {
+            }),
+            rowButton(t("حذف"), item, async () => {
+              // Deleting stops the whole team watching for the value and cannot be undone: the person confirms, by name.
+              // The value is isolated (FSI ... PDI), so an address or link keeps its order inside the Arabic question.
+              const shown = "\u2068" + item.value + "\u2069";
+              if (!window.confirm(SOCifyLocale.template`حذف ${shown} من قائمة المراقبة؟ يتوقف رصده في سجلات الفريق ولا يمكن التراجع عن الحذف.`)) return;
               try { await api(`/api/watchlist/${item.id}`, { method: "DELETE" }); await start("threat-intel"); }
               catch (error) { handleError(error); }
-            }, "ghost"),
+            }),
           ]) : "—",
         },
-      ], items));
-      else entries.replaceChildren(emptyState(t("قائمة المراقبة فارغة"),null));
+      ], items);
+    function showEntries(first) {
+      if (!first.items.length) { entries.replaceChildren(emptyState(t("قائمة المراقبة فارغة"), null)); return; }
+      let page = 1;
+      const describe = (items) => (first.more || items.length < first.total ? SOCifyLocale.template`يُعرض ${number(items.length)} من ${number(first.total)}` : null);
+      entries.replaceChildren(pagedList(entriesTable, first, () => listPage(++page), t("عرض المزيد من قائمة المراقبة"), describe));
     }
-    renderEntries(wl.items);
+    async function renderEntries() { showEntries(await listPage(1)); }
+    showEntries({ items: wl.items, more: wl.has_more, total: wl.total ?? wl.items.length });
     body.append(entries);
-    return panel(t("قائمة مراقبة الإيميلات والـ IPs المشبوهة (Watchlist)"), body, true);
+    return panel(t("قائمة المراقبة"), body, true);
   }
   async function managerEscalatedReportsPanel() {
-    const inbox = await api("/api/reports/escalated");
+    const title = t("صندوق التقارير المصعّدة لمدير الأمن السيبراني");
     const body = node("div", { class: "panel-body" });
-    if (!inbox.items.length) {
-      body.append(emptyState(t("لا توجد تقارير مصعّدة حاليًا"),null));
-      return panel(t("صندوق التقارير المصعّدة لمدير الأمن السيبراني"), body, false);
-    }
-    body.append(table([
+    // The inbox is a work list: a report whose case takes no new work is listed only when asked for. The server pages it
+    // (25 a page); "Show more" brings the next page under the list.
+    const closed = node("input", { type: "checkbox", name: "include_closed" });
+    const listing = node("div", { class: "escalated-inbox" });
+    const inboxPage = (page) => api(`/api/reports/escalated?page=${page}${closed.checked ? "&include_closed=1" : ""}`).then(answer => ({ ...answer, more: answer.has_more }));
+    const reportsTable = (canAcknowledge) => (items) => table([
       { label: t("القضية"), value: item => node("a", { class: "case-link cell-title", href: `/cases/${item.case_id}?tab=reports` }, [node("bdi", { class: "case-reference", dir: "ltr", text: item.case_reference }), node("span", { "data-user-content": "true", text: item.case_title })]) },
       { label: t("المحقق"), value: "investigator_name" },
       { label: t("التصنيف"), value: item => autopsyQuickChoiceLabel(item.incident_classification_label) },
@@ -275,18 +351,44 @@
       {
         label: t("الطباعة والاعتماد"),
         value: item => {
-          const printBtn = linkedButton(t("طباعة التقرير"), item.print_url);
+          // One report per row: each action is named with its case.
+          const printBtn = autopsyRowAction(linkedButton(t("طباعة التقرير"), item.print_url), item.case_reference);
           printBtn.target = "_blank";
           printBtn.rel = "noopener";
           const controls = [printBtn];
-          if (inbox.can_acknowledge && item.status === "escalated") {
-            controls.push(linkedButton(t("مراجعة التقرير"), `/cases/${item.case_id}?tab=reports`));
+          if (canAcknowledge && item.status === "escalated") {
+            controls.push(autopsyRowAction(linkedButton(t("مراجعة التقرير"), `/cases/${item.case_id}?tab=reports`), item.case_reference));
           }
           return node("div", { class: "action-row" }, controls);
         },
       },
-    ], inbox.items));
-    return panel(t("صندوق التقارير المصعّدة لمدير الأمن السيبراني"), body, true);
+    ], items);
+    // Only the latest answer is drawn: a box ticked and unticked quickly never ends on the earlier list.
+    let asked = 0;
+    async function show() {
+      const ask = ++asked;
+      const first = await inboxPage(1);
+      if (ask !== asked) return null;
+      if (!first.items.length) {
+        const empty = closed.checked ? t("لا توجد تقارير مصعّدة") : t("لا توجد تقارير مصعّدة حاليًا");
+        listing.replaceChildren(emptyState(empty, null));
+        return { empty };
+      }
+      let page = 1;
+      const describe = (items) => (items.length < first.total ? SOCifyLocale.template`يُعرض ${number(items.length)} من ${number(first.total)}` : null);
+      listing.replaceChildren(pagedList(reportsTable(first.can_acknowledge), first, () => inboxPage(++page), t("عرض المزيد من التقارير المصعّدة"), describe));
+      return { total: first.total };
+    }
+    // The box keeps focus while the list under it changes, so the new count is said in the page's results line.
+    closed.addEventListener("change", async () => {
+      try {
+        const shown = await show();
+        if (shown) announceResults(shown.empty ?? countText(shown.total, ESCALATED_REPORT_FORMS));
+      } catch (error) { handleError(error); }
+    });
+    const shown = await show();
+    body.append(node("div", { class: "action-row" }, field(t("إظهار تقارير القضايا المغلقة"), closed)), listing);
+    return panel(title, body, !shown.empty);
   }
   async function email(caseId) {
     const root=node("div",{class:"tool-results email-review"});
@@ -305,15 +407,21 @@
       const errors=node("p",{role:"alert",class:"notice",hidden:true});
       const form=node("form",{class:"filter-row"},[field(metaLine([t("رسالة EML"),t("حتى 5 MiB مع فحص المرفقات ساكنًا")],""),file),submit,errors]);
       form.addEventListener("submit",async e=>{
-        e.preventDefault();errors.hidden=true;const chosen=file.files[0];if(!chosen||chosen.size>5*1024*1024||!chosen.name.toLowerCase().endsWith(".eml")){errors.textContent=t("اختر رسالة EML لا تتجاوز 5MiB");errors.hidden=false;return;}
+        e.preventDefault();errors.hidden=true;const chosen=file.files[0];if(!chosen||chosen.size>5*1024*1024||!chosen.name.toLowerCase().endsWith(".eml")){errors.textContent=t("اختر رسالة EML لا تتجاوز 5 MiB");errors.hidden=false;return;}
         submit.disabled=true;submit.textContent=t("جارٍ فحص الرسالة والمرفقات…");
         try{const data=new FormData();data.set("file",chosen);await showReview(await api(`/api/cases/${caseId}/email-triage`,{method:"POST",body:data}));}
         catch(error){errors.textContent=error.message;errors.hidden=false;submit.disabled=false;submit.textContent=t("فحص البريد ومرفقاته بضغطة زر");}
       });
       root.append(panel(t("فحص رسالة بريد ومرفقاتها بضغطة زر"),node("div",{class:"panel-body"},form),true));
     }
-    const samples=(await api(`/api/cases/${caseId}/samples`)).items.filter(sample=>sample.filename.toLowerCase().endsWith(".eml"));
-    if(autopsy.current.can_update&&permission("evidence.download")&&autopsy.current.status!=="closed"&&samples.length)root.append(panel(t("رسائل محجورة متاحة للفحص"),table([{label:t("الملف"),value:"filename"},{label:"SHA-256",value:"sha256"},{label:t("الإجراء"),value:item=>autopsyAction(t("تحليل الرسالة"),async()=>{await api(`/api/cases/${caseId}/samples/${item.id}/email-review`,{method:"POST",body:{}});await start("email-security");})}],samples),true));
+    // The case's samples come newest first, a page at a time; older messages load under the list on request.
+    const emails=(page)=>({items:page.items.filter(sample=>sample.filename.toLowerCase().endsWith(".eml")),more:page.has_more,before:page.next_before});
+    let samplePage=emails(await api(`/api/cases/${caseId}/samples`));
+    if(autopsy.current.can_update&&permission("evidence.download")&&autopsy.current.status!=="closed"&&(samplePage.items.length||samplePage.more)){
+      const emailTable=(items)=>table([{label:t("الملف"),value:item=>userText(item.filename)},{label:"SHA-256",value:item=>ltrText(item.sha256,{class:"mono"})},{label:t("الإجراء"),value:item=>autopsyRowAction(autopsyAction(t("تحليل الرسالة"),async()=>{await api(`/api/cases/${caseId}/samples/${item.id}/email-review`,{method:"POST",body:{}});await start("email-security");}),item.filename)}],items);
+      const older=async()=>{samplePage=emails(await api(`/api/cases/${caseId}/samples?before=${samplePage.before}`));return samplePage;};
+      root.append(panel(t("رسائل محجورة متاحة للفحص"),pagedList(emailTable,samplePage,older,t("عرض رسائل أقدم")),true));
+    }
     const before=new URLSearchParams(location.search).get("email_before");
     const records=await api(`/api/cases/${caseId}/email-reviews${before?"?before="+encodeURIComponent(before):""}`);
     const mails=records.items;
@@ -334,14 +442,14 @@
     const before=new URLSearchParams(location.search).get("asset_before");
     const records=await api(`/api/cases/${caseId}/records?kind=asset&limit=25${before?"&before="+encodeURIComponent(before):""}`);
     const root=node("div",{class:"panel-body asset-table"});
-    if(autopsy.current.can_update&&autopsy.current.status!=="closed")root.append(button(t("إضافة أصل"),()=>autopsyEditRecord("asset").catch(handleError),"primary"));
+    if(autopsy.current.can_update&&autopsy.current.status!=="closed")root.append(button(autopsyRecordAction("asset"),()=>autopsyEditRecord("asset").catch(handleError),"primary"));
     if(records.items.length)root.append(table([
       {label:t("الأصل"),value:record=>node("div",{},[node("strong",{text:record.payload.name}),node("small",{text:autopsyLabel(record.payload.type)})])},
       {label:t("العنوان"),value:record=>node("bdi",{dir:"ltr",text:record.payload.address||"—"})},
       {label:t("نظام التشغيل"),value:record=>record.payload.operating_system},
       {label:t("التقييم"),value:record=>autopsyLabel(record.payload.assessment||"unexamined")},
       {label:t("الأهمية"),value:record=>autopsyLabel(record.payload.importance||"unknown")},
-      {label:t("التفاصيل"),value:record=>button(t("عرض الأصل"),()=>autopsyModal(record.payload.name,node("div",{},[autopsyRecordCard(record),linkedButton(t("توثيق إجراءات الاستجابة"),url(`/cases/${caseId}`,{tab:"response"}))])))}
+      {label:t("التفاصيل"),value:record=>autopsyRowAction(button(t("عرض الأصل"),()=>autopsyModal(record.payload.name,node("div",{},[autopsyRecordCard(record),linkedButton(t("توثيق إجراءات الاستجابة"),url(`/cases/${caseId}`,{tab:"response"}))]))),record.payload.name)}
     ],records.items));
     else root.append(emptyState(t("لا سجلات بعد"),null));
     const pages=node("div",{class:"pagination"});
@@ -354,14 +462,14 @@
     const data=await api(`/api/cases/${caseId}/observables?page=${page}`);
     const root=node("div",{class:"panel-body"});
     if(data.items.length)root.append(table([
-      {label:t("القيمة"),value:"value"},{label:t("النوع"),value:item=>node("span",{class:"nowrap",dir:"ltr",text:item.type})},{label:t("السجلات المرتبطة"),value:"occurrences"},
+      {label:t("القيمة"),value:item=>ltrText(item.value,{"data-user-content":"true"})},{label:t("النوع"),value:item=>node("span",{class:"nowrap",dir:"ltr",text:item.type})},{label:t("السجلات المرتبطة"),value:"occurrences"},
       {label:t("نتيجة الإثراء"),value:item=>autopsyIntelligenceVerdict(item.enrichment.verdict)},
-      {label:t("مراقبة"),value:item=>["ip","domain","url","email","sha256"].includes(item.type)?quickWatchlistBtn(item.type,item.value,caseId,"Case observable"):"—"},
-      {label:t("التفاصيل"),value:item=>button(t("تفاصيل الإثراء"),()=>{
+      {label:t("مراقبة"),value:item=>["ip","domain","url","email","sha256"].includes(item.type)?quickWatchlistBtn(item.type,item.value,caseId,"case_observable"):"—"},
+      {label:t("التفاصيل"),value:item=>autopsyRowAction(button(t("تفاصيل الإثراء"),()=>{
         const content=autopsyEnrichmentDetails(item.enrichment);
         if(autopsy.current.can_update&&autopsy.current.status!=="closed")content.append(autopsyAction(t("إثراء محلي بالإصدارات الحالية"),async()=>{await api(`/api/cases/${caseId}/observables/${item.id}/enrich`,{method:"POST",body:{}});location.reload();}));
         autopsyModal(t("مصدر نتيجة الإثراء وحدودها"),content);
-      })}
+      }),item.value)}
     ],data.items));
     else root.append(emptyState(t("لا مؤشرات مرصودة في السجلات"),null));
     const pages=node("div",{class:"pagination"},node("p",{},metaLine([number(data.total),`${t("الصفحة")} ${number(page)}`],"")));
@@ -419,5 +527,5 @@
       finish(emptyState(t("تعذر تحميل مساحة العمل"), error.message, [linkedButton(t("إدارة القضايا"), "/cases"), button(t("إعادة المحاولة"), () => start(section), "primary")]));
     }
   }
-  window.SOCifyWorkbench={sections,start,navigation,bindCase,reportButton,tabs};
+  window.SOCifyWorkbench={sections,start,navigation,bindCase,reportButton,tabs,watchlistMatch};
 })();

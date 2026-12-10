@@ -2,13 +2,19 @@
 faces (checked against their manifest) so no render spends its CPU decompressing WOFF2 fonts, every format built from
 one canonicalisation and one document model, and the next report process prepared before its request."""
 
+import contextlib
 import copy
 import hashlib
 import io
 import json
+import os
+import re
+import subprocess
 import sys
+import tempfile
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,6 +58,82 @@ def large_investigation(records=240):
         "records": {"timeline": timeline, "indicator": indicators},
         "evidence": evidence,
     }
+
+
+def large_case(flows=427, indicators=318, logons=137):
+    """A large investigation, shaped like a busy case's report snapshot: hundreds of network flows between two
+    addresses, each with its counts, times and linked records; hundreds of indicators with their local enrichment; a
+    hundred and more logons; and the demo-sized investigation above. Its report has about 19,000 lines and its PDF over 900
+    pages, nearly all of them Latin values beside Arabic labels in the Arabic edition."""
+    items = [
+        {
+            "byte_measurements": 1 + index % 230,
+            "bytes_received": 1468 * (index + 3),
+            "bytes_sent": 1151 * (index + 7),
+            "connection_count": 1 + index % 230,
+            "destination_ip": f"203.0.113.{index % 250 + 1}",
+            "destination_port": (443, 53, 80, 445, 3389)[index % 5],
+            "event_count": 1 + index % 230,
+            "event_ids": list(range(2500 + index * 60, 2500 + index * 60 + (50 if index % 20 == 0 else 1 + index % 3))),
+            "events_truncated": index % 20 == 0,
+            "first_seen": f"2026-11-26T08:{index % 60:02d}:24Z",
+            "interval_mad_seconds": 6.297321796417236 + index,
+            "key": hashlib.sha256(f"flow-{index}".encode()).hexdigest()[:24],
+            "last_seen": f"2026-11-26T12:{index % 60:02d}:16.798843Z",
+            "longest_connection_seconds": 1.395763,
+            "median_interval_seconds": 60.30557179450989,
+            "names": [],
+            "periodic": False,
+            "protocol": ("tcp", "udp")[index % 2],
+            "regularity_percent": index % 100,
+            "source": "Zeek sensor (core)",
+            "source_ip": f"192.0.2.{index % 200 + 10}",
+            "source_type": "zeek",
+            "timed_connections": 1 + index % 230,
+        }
+        for index in range(flows)
+    ]
+    observables = [
+        {
+            "active_occurrences": 1 + index % 9,
+            "enrichment": {
+                "checked_at": "2026-11-30T08:01:00.979054Z",
+                "confidence": None,
+                "configuration_sha256": hashlib.sha256(b"local enrichment").hexdigest(),
+                "limitations": "غياب نتيجة أو انتهاء الحزمة لا يثبت سلامة المؤشر؛ الثقة والموقع من المصدر المحلي المعلن",
+                "matches": [],
+                "matches_truncated": False,
+                "network": "offline-only",
+                "refresh_after": None,
+                "status": "not_configured",
+                "type": "ip",
+                "value": f"198.51.100.{index % 250}",
+                "verdict": "unknown",
+            },
+            "type": "ip",
+            "value": f"198.51.100.{index % 250}",
+        }
+        for index in range(indicators)
+    ]
+    logon_events = [
+        {
+            "account_domain": "CORP",
+            "authentication_package": "Kerberos",
+            "event_id": 4000 + index,
+            "event_time": f"2026-11-26T06:{index % 60:02d}:27.045620Z",
+            "hostname": f"FIN-SRV-{index % 9:02d}",
+            "logon_type": "network_logon",
+            "logon_type_code": "3",
+            "outcome": "success" if index % 4 else "failure",
+            "source_ip": f"192.0.2.{index % 200 + 10}",
+            "source_port": 50000 + index,
+            "username": f"user.{index:03d}",
+            "windows_event_id": 4624,
+        }
+        for index in range(logons)
+    ]
+    network = {"connection_count": 1596, "engine": "socify-connections-1", "event_count": 1964, "items": items, "pair_count": flows, "periodic_count": 0}
+    return {**large_investigation(), "network_analysis": network, "observables": observables, "logon_events": logon_events}
 
 
 def counted(monkeypatch, name):
@@ -101,20 +183,32 @@ def test_render_files_matches_each_public_renderer(monkeypatch, template, langua
     assert body(files["docx"]) == body(render.render_docx(payload))
 
 
-def test_large_investigation_text_formats_stay_within_a_small_cpu_budget():
-    """HTML, Markdown and Word for a demo-sized case: the Word rows were quadratic, then seconds of python-docx element
-    building; they are now written as XML once per table."""
-    payload = large_investigation()
+def _text_formats(records):
+    """The CPU seconds the text formats of an investigation take (the fastest of three runs), its report lines and its Word file."""
+    payload = large_investigation(records)
     model = render.prepare(payload)
     lines = sum(len(content) for _, blocks in model["sections"] for _, content, _ in blocks)
-    assert lines >= 1200
-    started = time.process_time()
-    render._render_html(payload, model, False)
-    render._render_html(payload, model, True)
-    render._render_markdown(payload, model)
-    document = render._render_docx(payload, model)
-    spent = time.process_time() - started
-    assert spent < 6, f"text formats took {spent:.2f}s of CPU for {lines} lines"
+    timings = []
+    for _ in range(3):
+        started = time.process_time()
+        render._render_html(payload, model, False)
+        render._render_html(payload, model, True)
+        render._render_markdown(payload, model)
+        document = render._render_docx(payload, model)
+        timings.append(time.process_time() - started)
+    return min(timings), lines, document
+
+
+def test_large_investigation_text_formats_grow_in_step_with_the_report():
+    """HTML, Markdown and Word for a demo-sized case: the Word rows were quadratic, then seconds of python-docx element
+    building; they are now written as XML once per table. The check is how the time grows with the report, not a number
+    of seconds, which a busy machine would break: a report with k times the lines may take at most twice k times as long
+    (room for noise), where quadratic work would take k squared times as long."""
+    small, small_lines, _ = _text_formats(60)
+    large, lines, document = _text_formats(240)
+    growth = lines / small_lines
+    assert lines >= 1200 and growth >= 3
+    assert large <= 2 * growth * max(small, 0.01), f"text formats took {large:.2f}s of CPU for {lines} lines against {small:.2f}s for {small_lines}"
     with zipfile.ZipFile(io.BytesIO(document)) as archive:
         xml = archive.read("word/document.xml").decode()
     assert xml.count("<w:tr>") + xml.count("<w:tr ") >= lines
@@ -231,10 +325,10 @@ def test_the_analysis_service_prepares_and_stops_report_processes(monkeypatch):
     assert service.stop_process(None) is None
     source = (ROOT / "scripts" / "run_analysis_service.py").read_text(encoding="utf-8")
     # Scratch storage is cleared before the next process is prepared, so its directory survives the clearing.
-    assert source.index("clear_scratch(scratch_roots)\n                        waiting = prepared_report_process()") > 0
+    assert re.search(r"clear_scratch\(scratch_roots\)\n +waiting = prepared_report_process\(\)", source)
 
 
-@pytest.mark.parametrize(("value", "timeout", "cpu"), [(None, 50, 40), ("120", 120, 120), ("20", 20, 20), ("600", 600, 600)])
+@pytest.mark.parametrize(("value", "timeout", "cpu"), [(None, 120, 90), ("120", 120, 120), ("20", 20, 20), ("600", 600, 600)])
 def test_budgets_are_configurable_within_bounds(monkeypatch, value, timeout, cpu):
     for name in ("SOCIFY_ANALYSIS_TIMEOUT_SECONDS", "SOCIFY_ANALYSIS_CPU_SECONDS"):
         if value is None:
@@ -247,6 +341,67 @@ def test_budgets_are_configurable_within_bounds(monkeypatch, value, timeout, cpu
     assert analysis_sandbox.cpu_budget() == cpu
 
 
+def pdf_pages(pdf):
+    """The pages of a PDF whose page objects sit in compressed object streams, as WeasyPrint writes them."""
+    pages = 0
+    for stream in re.findall(rb"stream\r?\n(.*?)\r?\nendstream", pdf, re.S):
+        with contextlib.suppress(zlib.error):
+            pages += len(re.findall(rb"/Type\s*/Page\b", zlib.decompress(stream)))
+    return pages
+
+
+# Renders a report payload in a fresh process and prints the CPU and wall seconds it took, then writes the PDF.
+RENDER_AND_TIME = """
+import json, sys, time
+from pathlib import Path
+from socify import autopsy_report_render as render
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+started, started_cpu = time.monotonic(), time.process_time()
+files = render.render_files(payload)
+cpu, wall = time.process_time() - started_cpu, time.monotonic() - started
+Path(sys.argv[2]).write_bytes(files["pdf"])
+print(json.dumps([cpu, wall]))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WeasyPrint needs the native rendering libraries")
+def test_a_large_case_renders_its_arabic_report_within_the_default_budget(monkeypatch):
+    """Every format of a large case's Arabic report fits the default budgets: the Arabic PDF lays out each Latin value
+    beside an Arabic label as a box of its own, and with 40 CPU seconds such a report failed every attempt."""
+    for name in autopsy_worker.ANALYSIS_LIMITS:
+        monkeypatch.delenv(name, raising=False)
+    payload = {**large_case(), "language": "ar"}
+    model = render.prepare(payload)
+    lines = sum(len(content) for _, blocks in model["sections"] for _, content, _ in blocks)
+    # Measured in a child process of its own, as the analysis service renders: a test run that traces coverage slows
+    # pure-Python layout several times over, and the CPU time would measure the tracer, not the renderer.
+    environment = {name: value for name, value in os.environ.items() if not name.startswith(("COV_CORE", "COVERAGE"))}
+    with tempfile.TemporaryDirectory() as folder:
+        source, target = Path(folder) / "payload.json", Path(folder) / "report.pdf"
+        source.write_text(json.dumps(payload), encoding="utf-8")
+        measured = subprocess.run(  # noqa: S603 -- this interpreter, a fixed script and files this test wrote
+            [sys.executable, "-c", RENDER_AND_TIME, str(source), str(target)],
+            cwd=ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        assert measured.returncode == 0, measured.stderr[-2000:]
+        cpu, wall = json.loads(measured.stdout.strip().splitlines()[-1])
+        pages = pdf_pages(target.read_bytes())
+    assert lines >= 18000 and pages >= 850, (lines, pages)
+    assert cpu < analysis_limit("SOCIFY_ANALYSIS_CPU_SECONDS"), f"{cpu:.1f} CPU seconds for {lines} lines and {pages} pages"
+    assert wall < report_timeout(), f"{wall:.1f} seconds for {lines} lines and {pages} pages"
+    # The defaults are the same wherever a service reads them: the sandbox's own fallback, Gunicorn and Compose.
+    timeout, cpu_default = (autopsy_worker.ANALYSIS_LIMITS[name][0] for name in ("SOCIFY_ANALYSIS_TIMEOUT_SECONDS", "SOCIFY_ANALYSIS_CPU_SECONDS"))
+    assert analysis_sandbox.cpu_budget() == cpu_default < timeout
+    assert f'_setting("SOCIFY_ANALYSIS_TIMEOUT_SECONDS", {timeout}, ' in (ROOT / "gunicorn.conf.py").read_text(encoding="utf-8")
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert compose.count(f"${{SOCIFY_ANALYSIS_TIMEOUT_SECONDS:-{timeout}}}") == 3 and compose.count(f"${{SOCIFY_ANALYSIS_CPU_SECONDS:-{cpu_default}}}") == 1
+
+
 @pytest.mark.parametrize("value", ["14", "601", "abc", "1e3", "٣٠"])
 def test_a_budget_outside_its_bounds_stops_the_analysis_service_naming_it(monkeypatch, value):
     """A typo once fell back to the default in silence; now it stops start-up."""
@@ -257,7 +412,7 @@ def test_a_budget_outside_its_bounds_stops_the_analysis_service_naming_it(monkey
     assert service.index("analysis_limit(name)") < service.index("scratch_roots = verify_container()")
     # The sandboxed process itself only ever receives a value the coordinator checked; it keeps its own default.
     monkeypatch.setenv("SOCIFY_ANALYSIS_CPU_SECONDS", value)
-    assert analysis_sandbox.cpu_budget() == 40
+    assert analysis_sandbox.cpu_budget() == 90
 
 
 def test_the_sandbox_receives_the_cpu_budget_in_its_minimal_environment():

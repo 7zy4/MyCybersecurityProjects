@@ -23,16 +23,18 @@ import hashlib
 import json
 import secrets
 import sqlite3
+from datetime import timedelta
 from typing import Any
 
 import bcrypt
 from flask import Blueprint, jsonify, request, session
 
+from .api_contract import answers, integer, request_body, text
 from .audit import record_audit
 from .case_states import SQL_NO_NEW_WORK
 from .db import get_db, inserted_id, transaction
 from .security import actor_id, current_user, error_response, login_required, require_permission
-from .timeutils import iso_now
+from .timeutils import iso_now, iso_stamp, utc_now
 
 mssp_api = Blueprint("mssp", __name__)
 
@@ -86,6 +88,8 @@ def migrate(connection: sqlite3.Connection) -> None:
         "WHERE delegate_of IS NOT NULL AND EXISTS (SELECT 1 FROM users o WHERE o.id = users.delegate_of AND "
         "(o.name IS NOT users.name OR o.name_ar IS NOT users.name_ar OR o.name_en IS NOT users.name_en))"
     )
+    from .teams import withdraw_issued_invitations
+
     # Linked accounts once could invite members; an unused invitation from one would create a permanent member of the
     # client team after the grant ends. Linked accounts no longer invite, so every such invitation still open is withdrawn,
     # recorded in the client team it was for.
@@ -93,14 +97,17 @@ def migrate(connection: sqlite3.Connection) -> None:
         "SELECT u.id, u.workspace_id FROM users u WHERE u.delegate_of IS NOT NULL "
         "AND EXISTS (SELECT 1 FROM team_invitations i WHERE i.created_by = u.id AND i.consumed_at IS NULL)"
     ).fetchall():
-        withdrawn = withdraw_delegate_invitations(int(row[0]), connection)
+        withdrawn = withdraw_issued_invitations(int(row[0]), connection)
         record_audit(
             connection, "withdraw", "team_invitation", row[0], details={"invitations_withdrawn": withdrawn, "origin": "upgrade"}, workspace=int(row[1])
         )
 
 
 def link(connection: sqlite3.Connection, provider: int, tenant: int) -> None:
-    """Operator action: let a provider team serve a client team (both must exist and be active)."""
+    """Operator action: let a provider team serve a client team (both must exist and be active), recorded in both teams.
+
+    Running it again for a linked pair re-affirms the link: the client team's withdrawals of provider members (grants it
+    ended itself, which the provider cannot grant again, see ``grant_create``) are lifted, and the count is recorded."""
     for workspace in (provider, tenant):
         if not connection.execute("SELECT 1 FROM workspaces WHERE id = ? AND is_active = 1", (workspace,)).fetchone():
             raise ValueError(f"team {workspace} does not exist or is inactive")
@@ -109,7 +116,37 @@ def link(connection: sqlite3.Connection, provider: int, tenant: int) -> None:
     connection.execute(
         "INSERT OR IGNORE INTO mssp_tenants(provider_workspace_id, tenant_workspace_id, linked_at) VALUES (?, ?, ?)", (provider, tenant, iso_now())
     )
-    record_audit(connection, "link", "mssp_tenant", tenant, details={"provider_workspace_id": provider}, workspace=provider)
+    cleared = connection.execute(
+        "UPDATE tenant_grants SET withdrawn_by_client = 0 WHERE provider_workspace_id = ? AND tenant_workspace_id = ? AND withdrawn_by_client = 1",
+        (provider, tenant),
+    ).rowcount
+    details: dict[str, Any] = {"provider_workspace_id": provider}
+    if cleared:
+        details["client_withdrawals_cleared"] = cleared
+    for workspace in (provider, tenant):
+        record_audit(connection, "link", "mssp_tenant", tenant, details=details, workspace=workspace)
+
+
+def unlink(provider: int, tenant: int) -> int:
+    """Operator action: the provider team stops serving the client team. Every active grant ends as a revoke would
+    (linked accounts switched off with their sessions, what they set up retired, the client's managers told about work
+    left open), then the link goes; recorded in both teams. Runs inside the caller's transaction, in an application
+    context. Raises ValueError when the two teams are not linked; returns how many grants ended."""
+    pair = (provider, tenant)
+    if not get_db().execute("SELECT 1 FROM mssp_tenants WHERE provider_workspace_id = ? AND tenant_workspace_id = ?", pair).fetchone():
+        raise ValueError(f"team {tenant} is not served by team {provider}")
+    grants = (
+        get_db()
+        .execute("SELECT * FROM tenant_grants WHERE provider_workspace_id = ? AND tenant_workspace_id = ? AND revoked_at IS NULL ORDER BY id", pair)
+        .fetchall()
+    )
+    for grant in grants:
+        revoke(grant, None, origin="unlink")
+    get_db().execute("DELETE FROM mssp_tenants WHERE provider_workspace_id = ? AND tenant_workspace_id = ?", pair)
+    details = {"provider_workspace_id": provider, "grants_revoked": len(grants)}
+    for workspace in pair:
+        record_audit(get_db(), "unlink", "mssp_tenant", tenant, details=details, workspace=workspace)
+    return len(grants)
 
 
 # Sessions ----------------------------------------------------------------------------------------------------------
@@ -171,10 +208,14 @@ def _switch_session(target_user_id: int, home: int | None) -> None:
     from .auth import _start_session
 
     raw = session.get("session_id")
+    expires_at: str | None = None
     if isinstance(raw, str):
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        current = get_db().execute("SELECT expires_at FROM auth_sessions WHERE session_hash = ? AND revoked_at IS NULL", (digest,)).fetchone()
+        expires_at = current["expires_at"] if current else None
         get_db().execute(
             "UPDATE auth_sessions SET revoked_at = ?, revoked_reason = 'switched' WHERE session_hash = ? AND revoked_at IS NULL",
-            (iso_now(), hashlib.sha256(raw.encode()).hexdigest()),
+            (iso_now(), digest),
         )
     row = (
         get_db()
@@ -186,7 +227,8 @@ def _switch_session(target_user_id: int, home: int | None) -> None:
     )
     if row is None:
         raise PermissionError("account unavailable")
-    _start_session(row)
+    # The new session ends when the one it replaces would have: the absolute lifetime runs from the sign-in.
+    _start_session(row, not_after=expires_at)
     if home is not None:
         session["mssp_home"] = home
 
@@ -211,6 +253,7 @@ def _provider_manager(user: dict[str, Any]) -> bool:
 
 
 @mssp_api.get("/api/mssp/context")
+@answers(200)
 @login_required
 def context():
     """Where this person works now, and the client teams they may switch to."""
@@ -235,12 +278,14 @@ def context():
 
 
 @mssp_api.post("/api/mssp/switch")
+@answers(200, 403, 422)
 @login_required
+@request_body({"workspace_id": integer(description="A client team this person holds an active grant in")}, required=("workspace_id",))
 def switch():
     """Act in a client team through this person's linked account there (an active grant is required)."""
     user = current_user() or {}
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or set(data) != {"workspace_id"} or type(data["workspace_id"]) is not int:
+    if not isinstance(data, dict) or "workspace_id" not in data or type(data["workspace_id"]) is not int:
         return error_response("INVALID_TENANT_SWITCH", "حدد الفريق العميل", 422)
     home = _home_id(user)
     home_workspace = _workspace_of(home)
@@ -251,6 +296,13 @@ def switch():
         with transaction():
             record_audit(get_db(), "switch", "mssp_tenant", data["workspace_id"], "denied", {"home_user_id": home}, actor=home, workspace=home_workspace)
         return error_response("TENANT_NOT_GRANTED", "لا تملك صلاحية العمل لدى هذا العميل", 403)
+    from .account_policy import MFA_ENROLMENT, REFUSALS, mfa_missing_for_role
+
+    if mfa_missing_for_role(grant["role"], home):
+        # A manager grant held by someone whose home account has no MFA: the server requires MFA of every manager, and a
+        # linked account has no MFA of its own (it is entered from the home session), so the home account must have it.
+        code, message = REFUSALS[MFA_ENROLMENT]
+        return error_response(code, message, 403, {"restriction": MFA_ENROLMENT})
     left = int(user["workspace_id"]) if user.get("delegate_of") and int(user["workspace_id"]) != int(grant["tenant_workspace_id"]) else None
     with transaction():
         # Read again where the session is written: a grant revoked, or an account or team switched off, a moment ago
@@ -272,6 +324,7 @@ def switch():
 
 
 @mssp_api.post("/api/mssp/return")
+@answers(200, 401, 409)
 @login_required
 def return_home():
     user = current_user() or {}
@@ -350,29 +403,77 @@ def tenant_overview(viewer: dict[str, Any]) -> dict[str, Any]:
         (workspace, *scope_args),
     ):
         load[row["name"]] = row["total"]
+    # The counts are counted in the database, over every open case, not over the newest 500 read above for the
+    # regulatory deadlines. A case whose response clock is paused is not overdue (socify.cases._case_view).
+    counts = (
+        get_db()
+        .execute(
+            "SELECT COUNT(*) AS open_cases, COALESCE(SUM(c.severity = 'critical'), 0) AS critical_cases, COALESCE(SUM(c.severity = 'high'), 0) AS high_cases, "
+            "COALESCE(SUM(c.sla_due_at IS NOT NULL AND c.sla_paused_at IS NULL AND julianday(c.sla_due_at) < julianday(?)), 0) AS response_overdue "
+            f"FROM incident_cases c WHERE c.workspace_id = ? AND c.archived_at IS NULL AND c.status NOT IN {SQL_NO_NEW_WORK}{scope}",  # nosec B608  # fixed SQL
+            (now, workspace, *scope_args),
+        )
+        .fetchone()
+    )
     critical = [
         {"reference": case["reference"], "title": case["title"], "title_en": case["title_en"], "severity": case["severity"], "status": case["status"]}
-        for case in open_cases
-        if case["severity"] in {"critical", "high"}
-    ][:5]
+        for case in get_db().execute(
+            "SELECT c.reference, c.title, c.title_en, c.severity, c.status FROM incident_cases c WHERE c.workspace_id = ? AND c.archived_at IS NULL "
+            f"AND c.status NOT IN {SQL_NO_NEW_WORK} AND c.severity IN ('critical', 'high'){scope} ORDER BY c.id DESC LIMIT 5",  # nosec B608  # fixed SQL
+            (workspace, *scope_args),
+        )
+    ]
     return {
         # "team": every open case in the client team; "member": only the cases this account is a member of.
         "case_access": "member" if scope else "team",
-        "open_cases": len(open_cases),
-        "critical_cases": sum(1 for case in open_cases if case["severity"] == "critical"),
-        "high_cases": sum(1 for case in open_cases if case["severity"] == "high"),
-        "response_overdue": sum(1 for case in open_cases if case["sla_due_at"] and case["sla_due_at"] < now),
+        "open_cases": int(counts["open_cases"]),
+        "critical_cases": int(counts["critical_cases"]),
+        "high_cases": int(counts["high_cases"]),
+        "response_overdue": int(counts["response_overdue"]),
         "regulatory": regulatory,
+        # The regulatory deadlines are read from the newest 500 open cases; true when the team has more.
+        "truncated": int(counts["open_cases"]) > len(open_cases),
         "load": load,
         "top_cases": critical,
     }
 
 
+# A recent overview record by the same person in a client team; idx_audit_workspace serves it.
+RECENT_OVERVIEW = (
+    "SELECT 1 FROM security_audit_logs WHERE workspace_id = ? AND action = 'overview' AND resource_type = 'mssp_tenant' AND actor_id = ? "
+    "AND created_at >= ? LIMIT 1"
+)
+
+
+def _record_overview(home: int, grants: list[sqlite3.Row]) -> None:
+    """Tell each client team that a provider member read its overview (counts, case titles, analyst names), at most once
+    per person, client and hour, so a dashboard that refreshes every minute does not flood the client's log. Checked
+    first without a write; a client still due is checked again inside the write, where two requests at once queue."""
+    since = iso_stamp(utc_now() - timedelta(hours=1))
+    due = [row for row in grants if not get_db().execute(RECENT_OVERVIEW, (row["tenant_workspace_id"], home, since)).fetchone()]
+    if not due:
+        return
+    with transaction():
+        for row in due:
+            tenant = int(row["tenant_workspace_id"])
+            if not get_db().execute(RECENT_OVERVIEW, (tenant, home, since)).fetchone():
+                record_audit(get_db(), "overview", "mssp_tenant", tenant, details={"home_user_id": home, "grant_id": row["id"]}, actor=home, workspace=tenant)
+
+
 @mssp_api.get("/api/mssp/overview")
+@answers(200)
 @login_required
 def overview():
+    from .account_policy import MFA_ENROLMENT, mfa_missing_for_role
+
     user = current_user() or {}
-    grants = _grants_for(_home_id(user))
+    home = _home_id(user)
+    grants = _grants_for(home)
+    # A manager grant held without the MFA the server requires of managers opens nothing in that client (switch refuses
+    # it the same way), so its overview shows no counts, case titles or names either, and the client is not told of a
+    # read that did not happen.
+    held = {int(row["id"]) for row in grants if mfa_missing_for_role(row["role"], home)}
+    _record_overview(home, [row for row in grants if int(row["id"]) not in held])
     return jsonify(
         {
             "items": [
@@ -380,7 +481,7 @@ def overview():
                     "workspace_id": row["tenant_workspace_id"],
                     "name": row["tenant_name"],
                     "role": row["role"],
-                    **tenant_overview(delegate_principal(row)),
+                    **({"case_access": "none", "restriction": MFA_ENROLMENT} if int(row["id"]) in held else tenant_overview(delegate_principal(row))),
                 }
                 for row in grants
             ],
@@ -393,6 +494,7 @@ def overview():
 
 
 @mssp_api.get("/api/mssp/grants")
+@answers(200, 403)
 @require_permission("users.read")
 def grants_view():
     user = current_user() or {}
@@ -434,7 +536,17 @@ def grants_view():
 
 
 @mssp_api.post("/api/mssp/grants")
+@answers(201, 403, 404, 409, 422, 429)
 @require_permission("users.read")
+@request_body(
+    {
+        "tenant_workspace_id": integer(description="A client team linked to this provider team"),
+        "user_id": integer(description="An active member of the provider team"),
+        "role": text(choices=GRANT_ROLES),
+        "current_password": text(72, description="The acting manager's own password, needed to grant a manager role"),
+    },
+    required=("tenant_workspace_id", "user_id", "role"),
+)
 def grant_create():
     """Give a provider team member a role in a linked client team, through a linked account there."""
     user = current_user() or {}
@@ -443,7 +555,7 @@ def grant_create():
     data = request.get_json(silent=True)
     if (
         not isinstance(data, dict)
-        or not {"tenant_workspace_id", "user_id", "role"} <= set(data) <= {"tenant_workspace_id", "user_id", "role", "current_password"}
+        or not {"tenant_workspace_id", "user_id", "role"} <= data.keys()
         or type(data["tenant_workspace_id"]) is not int
         or type(data["user_id"]) is not int
         or not isinstance(data["role"], str)
@@ -489,6 +601,19 @@ def grant_create():
             .fetchone()
         ):
             return error_response("TENANT_GRANT_EXISTS", "لهذا العضو صلاحية قائمة لدى العميل؛ ألغها ثم امنح الدور الجديد", 409)
+        if (
+            get_db()
+            .execute(
+                "SELECT 1 FROM tenant_grants WHERE user_id = ? AND provider_workspace_id = ? AND tenant_workspace_id = ? AND withdrawn_by_client = 1",
+                (member["id"], provider, data["tenant_workspace_id"]),
+            )
+            .fetchone()
+        ):
+            # The client team withdrew this person itself; the provider alone cannot undo that. The server administrator
+            # lifts it by linking the two teams again (``link``).
+            return error_response(
+                "GRANT_WITHDRAWN_BY_CLIENT", "سحب الفريق العميل صلاحية هذا العضو؛ لا تُمنح من جديد إلا بعد أن يعيد مسؤول الخادم ربط العميل بفريقك", 409
+            )
         delegate = _delegate(member, data["tenant_workspace_id"], data["role"])
         grant_id = inserted_id(
             get_db().execute(
@@ -535,6 +660,7 @@ def _delegate(member: sqlite3.Row, tenant: int, role: str) -> int:
 
 
 @mssp_api.delete("/api/mssp/grants/<int:grant_id>")
+@answers(200, 403, 404)
 @require_permission("users.read")
 def grant_revoke(grant_id: int):
     user = current_user() or {}
@@ -552,21 +678,31 @@ def grant_revoke(grant_id: int):
     return jsonify({"revoked": True, "open_work": open_work})
 
 
-def withdraw_delegate_invitations(delegate_user_id: int, connection: sqlite3.Connection | None = None) -> int:
-    """Delete the unused team invitations a linked account issued: whatever it set up must end with its grant, and an
-    invitation would otherwise create a permanent member of the client team after the grant is gone. Linked accounts
-    can no longer issue invitations (socify.teams.delegate_persistence_refused); this clears any issued before."""
-    database = connection or get_db()
-    return int(database.execute("DELETE FROM team_invitations WHERE created_by = ? AND consumed_at IS NULL", (delegate_user_id,)).rowcount)
-
-
-# The account that issued a log source's ingest key in force (a source made on the Sources page or a case's SIEM
+# The audit entry that issued a log source's ingest key in force (a source made on the Sources page or a case's SIEM
 # connector, both rows of event_sources): the last key-issuing entry in the source's audit trail, read within the
 # source's own team (idx_audit_workspace), where every such entry is written.
-KEY_ISSUER = (
-    "SELECT a.actor_id FROM security_audit_logs a WHERE a.workspace_id = event_sources.workspace_id AND a.resource_type = 'source' "
+KEY_ISSUING_ENTRY = (
+    "SELECT a.id FROM security_audit_logs a WHERE a.workspace_id = event_sources.workspace_id AND a.resource_type = 'source' "
     "AND a.resource_id = CAST(event_sources.id AS TEXT) AND a.action IN ('create', 'rotate_key', 'create_case_connector') ORDER BY a.id DESC LIMIT 1"
 )
+# The account that issued it.
+KEY_ISSUER = f"SELECT k.actor_id FROM security_audit_logs k WHERE k.id = ({KEY_ISSUING_ENTRY})"  # nosec B608  # fixed subquery
+
+
+def withdraw_case_connector_keys(user_id: int, workspace: int) -> int:
+    """Withdraw the ingest keys in force that a member issued through a case's SIEM connector, when the member is
+    deactivated: such a key is their own case work and would otherwise go on pushing events into the case after they
+    left (the connector stays; a manager issues a new key). A log source's key, or a connector key a manager issued
+    again since, is a team asset its managers look after, and stays. Returns how many keys were withdrawn."""
+    return int(
+        get_db()
+        .execute(
+            "UPDATE event_sources SET ingest_token_hash = NULL, updated_at = ? WHERE workspace_id = ? AND ingest_token_hash IS NOT NULL AND EXISTS "
+            f"(SELECT 1 FROM security_audit_logs k WHERE k.id = ({KEY_ISSUING_ENTRY}) AND k.actor_id = ? AND k.action = 'create_case_connector')",  # nosec B608  # fixed subquery
+            (iso_now(), workspace, user_id),
+        )
+        .rowcount
+    )
 
 
 def retire_delegate_setup(delegate_user_id: int, connection: sqlite3.Connection | None = None) -> dict[str, int]:
@@ -577,10 +713,12 @@ def retire_delegate_setup(delegate_user_id: int, connection: sqlite3.Connection 
     any more (socify.teams.delegate_persistence_refused); this clears what one did before that rule. A team manager who
     switches such an integration back on takes it over (socify.intake.update_integration), so it is not switched off
     again. Returns the counts that are above zero."""
+    from .teams import withdraw_issued_invitations
+
     database = connection or get_db()
     workspace = database.execute("SELECT workspace_id FROM users WHERE id = ?", (delegate_user_id,)).fetchone()
     counts = {
-        "invitations_withdrawn": withdraw_delegate_invitations(delegate_user_id, database),
+        "invitations_withdrawn": withdraw_issued_invitations(delegate_user_id, database),
         "integrations_disabled": int(
             database.execute("UPDATE intake_integrations SET enabled = 0 WHERE created_by = ? AND enabled = 1", (delegate_user_id,)).rowcount
         ),
@@ -618,7 +756,8 @@ def revoke(grant: sqlite3.Row, actor: int | None, *, origin: str = "provider", r
     """End a grant now: the linked account is deactivated and every session it has is ended, recorded in both teams.
 
     ``origin`` says who ended it: the provider's manager ("provider"), the provider deactivating the member themselves
-    ("member_deactivated"), or the client team's own manager withdrawing the access ("client"). The
+    ("member_deactivated"), the server administrator unlinking the two teams ("unlink"), or the client team's own manager
+    withdrawing the access ("client"), which the provider cannot simply grant again (``grant_create``). The
     client's manager hands the account's work over before withdrawing it (socify.teams); the provider cannot, since the
     work lives in the client team. So a provider revoke counts what the account still holds there, records it, and tells
     the client team's own managers, so no case, task or escalation is left with nobody. Returns that count."""
@@ -627,7 +766,9 @@ def revoke(grant: sqlite3.Row, actor: int | None, *, origin: str = "provider", r
     now = iso_now()
     tenant, delegate = int(grant["tenant_workspace_id"]), int(grant["delegate_user_id"])
     _, open_work = member_open_work(tenant, delegate)
-    get_db().execute("UPDATE tenant_grants SET revoked_at = ?, revoked_by = ? WHERE id = ?", (now, actor, grant["id"]))
+    get_db().execute(
+        "UPDATE tenant_grants SET revoked_at = ?, revoked_by = ?, withdrawn_by_client = ? WHERE id = ?", (now, actor, int(origin == "client"), grant["id"])
+    )
     get_db().execute("UPDATE users SET is_active = 0 WHERE id = ?", (delegate,))
     get_db().execute("UPDATE auth_sessions SET revoked_at = ?, revoked_reason = 'grant_revoked' WHERE user_id = ? AND revoked_at IS NULL", (now, delegate))
     details: dict[str, Any] = {"grant_id": grant["id"], "user_id": grant["user_id"], "origin": origin}

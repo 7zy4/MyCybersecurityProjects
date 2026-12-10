@@ -10,6 +10,8 @@ check it against SOCify.
 
 from typing import Any
 
+from .case_states import STATE_WORDS
+from .report_language import english
 from .timeutils import parse_timestamp
 
 TEMPLATES = ("investigation", "executive_brief", "nca_notification", "sama_formal")
@@ -23,13 +25,14 @@ STATUS = {
     "completed": ("مكتمل", "Completed"),
     "validated": ("مكتمل ومتحقق منه", "Completed and validated"),
     "planned": ("مخطط", "Planned"),
-    "succeeded": ("نُفذ", "Done"),
+    "succeeded": ("نُفذ", "Executed"),
     "failed": ("فشل", "Failed"),
+    "outcome_unknown": ("نتيجة غير معروفة", "Outcome unknown"),
     "pending_approval": ("بانتظار الاعتماد", "Awaiting approval"),
     "approved": ("معتمد", "Approved"),
     "executing": ("قيد التنفيذ", "Running"),
     "rejected": ("مرفوض", "Rejected"),
-    "cancelled": ("ملغى", "Cancelled"),
+    "cancelled": ("ملغى", "Canceled"),
     "rolling_back": ("قيد التراجع", "Rolling back"),
     "rolled_back": ("تم التراجع", "Rolled back"),
     "rollback_failed": ("فشل التراجع", "Rollback failed"),
@@ -77,14 +80,14 @@ DEADLINE_STATUS = {
     "missed": ("فات الموعد", "Missed"),
     "open": ("مفتوح", "Open"),
 }
-CASE_STATUS = {
-    "new": ("جديدة", "New"), "open": ("مفتوحة", "Open"), "triaged": ("مفروزة", "Triaged"), "investigating": ("قيد التحقيق", "Investigating"),
-    "escalated": ("مصعّدة", "Escalated"), "contained": ("محتواة", "Contained"), "remediated": ("معالجة", "Remediated"), "recovered": ("متعافية", "Recovered"),
-    "closed": ("مغلقة", "Closed"), "reopened": ("أعيد فتحها", "Reopened"), "false_positive": ("إنذار كاذب", "False positive"), "cancelled": ("ملغاة", "Cancelled"),
-    "awaiting_review": ("بانتظار المراجعة", "Awaiting review"), "resolved": ("تم الحل", "Resolved"),
-}  # fmt: skip
+# A case's state in the words of the case screens, in both languages: the table the investigation report words it from.
+CASE_STATUS = {state: (word, english(word)) for state, word in STATE_WORDS.items()}
 CLASSIFICATION = {"internal": ("داخلي", "Internal"), "confidential": ("سري", "Confidential"), "restricted": ("مقيد", "Restricted")}
-OUTCOME = {"successful": ("ناجح", "Successful"), "blocked": ("محجوب", "Blocked"), "partial": ("جزئي", "Partial"), "unknown": ("غير معروف", "Unknown")}
+# The attack's outcome as the case context form words it.
+OUTCOME = {
+    "successful": ("ناجح", "Successful"), "blocked": ("فاشل أو محجوب", "Failed or blocked"), "partial": ("نجاح جزئي", "Partially successful"),
+    "unknown": ("غير معروف", "Unknown"),
+}  # fmt: skip
 ROLE = {
     "suspected_attacker": ("مشتبه بأنه للمهاجم", "Suspected attacker"), "defender": ("دفاعي", "Defender"), "affected": ("متأثر", "Affected"),
     "intermediary": ("وسيط", "Intermediary"), "unknown": ("غير معروف", "Unknown"),
@@ -195,6 +198,19 @@ def _text(text: Any) -> dict[str, Any]:
     return {"kind": "text", "text": text}
 
 
+def detection_time(case: dict[str, Any], compliance: dict[str, Any], milestones: dict[str, Any]) -> Any:
+    """When the incident was detected, as the case holds it: the clock start a person recorded, then the evidenced
+    detection milestone, else None (printed as not recorded). The case creation time the deadlines fall back to is
+    never printed as the detection time. A snapshot stored before the basis was kept has a clock start always filled,
+    with the creation time when nobody set one: there a value equal to the creation time is read as not recorded."""
+    clock = compliance.get("clock_started_at")
+    if "clock_basis" in compliance:
+        recorded = clock if compliance["clock_basis"] == "recorded" else None
+    else:
+        recorded = clock if clock != case.get("created_at") else None
+    return recorded or milestones.get("detection")
+
+
 def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """The sections of a regulatory template, every label and enumerated value already in the report's language."""
     language = payload.get("language", "ar")
@@ -207,6 +223,7 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
     figures = compliance.get("figures") or {}
     gates = compliance.get("gates") or {}
     context = payload.get("context") or {}
+    detected = detection_time(case, compliance, milestones)
 
     def value(item: Any) -> Any:
         return missing if item in (None, "", []) else item
@@ -320,11 +337,15 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
         for item in compliance.get("controls") or []:
             if authority is not None and item.get("authority") != authority:
                 continue
+            if item.get("in_catalog") is False:
+                # Kept on the case after a later edition of its catalogue dropped it (socify.compliance.case_view).
+                rows.append([f"{item['code']} {item['id']}", pick(("لم يعد في الكتالوج", "No longer in the catalog"))])
+                continue
             text = item.get("text") or item.get("name") or {}
             rows.append([f"{item['code']} {item['id']}", text.get(language) or text.get("ar") or missing])
         return table_or_empty([(pick(("الضابط", "Control")), 24), (pick(("المتطلب", "Requirement")), 76)], rows, {0})
 
-    def deadlines(regulator: str | None = None) -> dict[str, Any]:
+    def deadlines(regulator: str | None = None) -> list[dict[str, Any]]:
         rows = [
             [
                 enum(STEPS, item.get("step")),
@@ -343,7 +364,21 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
             (pick(("الموعد", "Due")), 25),
             (pick(("أُنجز", "Done")), 25),
         ]
-        return table_or_empty(columns, rows, {1, 3, 4})
+        blocks = [table_or_empty(columns, rows, {1, 3, 4})]
+        # Deadlines counted from an assumed start say so where they are printed: a regulator reading the table must not
+        # take the case creation time for the recorded detection.
+        if rows and compliance.get("clock_basis") == "case_created":
+            blocks.append(
+                _text(
+                    pick(
+                        (
+                            "تُحسب المهل من وقت إنشاء القضية لأنه لم يُسجل وقت بدء العد.",
+                            "Deadlines are counted from the case creation time because no clock start was recorded.",
+                        )
+                    )
+                )
+            )
+        return blocks
 
     def gate_rows(keys: tuple[str, ...]) -> dict[str, Any]:
         rows = []
@@ -359,7 +394,7 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
     def timeline() -> dict[str, Any]:
         rows = [
             [pick(("أقدم نشاط مثبت", "Earliest evidenced activity")), value(when(milestones.get("first_evidenced_activity")))],
-            [pick(("الاكتشاف", "Detection")), value(when(compliance.get("clock_started_at") or milestones.get("detection")))],
+            [pick(("الاكتشاف", "Detection")), value(when(detected))],
             [pick(("الاحتواء", "Containment")), value(when(milestones.get("containment")))],
             [pick(("التعافي", "Recovery")), value(when(milestones.get("recovery")))],
             [pick(("الإغلاق", "Closure")), value(when(case.get("closed_at")))],
@@ -372,7 +407,7 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
             (pick(("المرجع", "Reference")), case["reference"]),
             (pick(("الخطورة", "Severity")), enum(SEVERITY, case.get("severity"))),
             (pick(("الحالة", "Status")), enum(CASE_STATUS, case.get("status"))),
-            (pick(("وقت الاكتشاف", "Detected")), value(when(compliance.get("clock_started_at") or milestones.get("detection")))),
+            (pick(("وقت الاكتشاف", "Detected")), value(when(detected))),
         ]
     )
     template = payload.get("template")
@@ -392,7 +427,7 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
             section(("السبب الجذري", "Root cause"), causes()),
             section(("الأثر", "Impact"), impact),
             section(("ما نُفذ", "Actions taken"), *containment()),
-            section(("الموقف التنظيمي", "Regulatory status"), deadlines()),
+            section(("الموقف التنظيمي", "Regulatory status"), *deadlines()),
             section(("الخطوات التالية", "Next steps"), corrective({"open", "in_progress", "planned"})),
         ]
     if template == "nca_notification":
@@ -415,7 +450,7 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 ("سجل الإبلاغ", "Reporting record"),
                 gate_rows(("nca_initial_notification", "nca_haseen_reference", "nca_ioc_sharing", "nca_detailed_report", "nca_closure_report")),
             ),
-            section(("المهل", "Deadlines"), deadlines("nca")),
+            section(("المهل", "Deadlines"), *deadlines("nca")),
         ]
     if template == "sama_formal":
         fields = {field: pick(names) for field, names in SAMA_FIELDS.items()}
@@ -430,7 +465,7 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
             section(fields["a"], _text(name())),
             section(fields["b"], _text(pick(level) if level else pick(("دون حد الإبلاغ (منخفضة)", "Below the reporting threshold (low)")))),
             section(fields["c"], _text(value(when(milestones.get("first_evidenced_activity"))))),
-            section(fields["d"], _text(value(when(compliance.get("clock_started_at") or milestones.get("detection"))))),
+            section(fields["d"], _text(value(when(detected)))),
             section(fields["e"], assets()),
             section(fields["f"], *technical),
             section(fields["g"], causes()),
@@ -456,36 +491,9 @@ def document(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 ("الإبلاغ وعدم الممانعة", "Notification and media clearance"),
                 gate_rows(("sama_it_risk_notified", "sama_media_no_objection", "sama_formal_report")),
             ),
-            section(("المهل", "Deadlines"), deadlines("sama")),
+            section(("المهل", "Deadlines"), *deadlines("sama")),
         ]
     raise ValueError("unknown report template")
-
-
-def block_lines(block: dict[str, Any]) -> list[str]:
-    """A block as plain lines (label: value), for the Markdown copy and the investigation-style fallbacks."""
-    if block["kind"] == "text":
-        return [str(block["text"])]
-    if block["kind"] == "facts":
-        return [f"{label}: {cell}" for label, cell in block["rows"]]
-    headers = [header for header, _ in block["columns"]]
-    return [" | ".join(f"{header}: {cell}" for header, cell in zip(headers, row, strict=True)) for row in block["rows"]]
-
-
-def sections(payload: dict[str, Any]) -> list[tuple[str, Any]]:
-    """The document as (title, value) pairs: one text value, or a mapping of each row's first cell to the rest."""
-    result: list[tuple[str, Any]] = []
-    for part in document(payload):
-        values: dict[str, Any] = {}
-        texts = []
-        for block in part["blocks"]:
-            if block["kind"] == "text":
-                texts.append(block["text"])
-            elif block["kind"] == "facts":
-                values.update({str(label): cell for label, cell in block["rows"]})
-            else:
-                values.update({str(row[0]): " | ".join(str(cell) for cell in row[1:]) for row in block["rows"]})
-        result.append((part["title"], values if values else (texts[0] if len(texts) == 1 else texts)))
-    return result
 
 
 def _money(amount: Any, currency: Any, missing: str) -> str:

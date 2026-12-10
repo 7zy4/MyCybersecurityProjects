@@ -62,7 +62,8 @@ def tls_source(tmp_path, monkeypatch):
                 suffix = b"\r\nContent-Length: 1\r\n\r\nx" if self.path == "/slow-headers" else b"\r\nx\r\n0\r\n\r\n"
                 try:
                     self.wfile.write(prefix)
-                    for _ in range(50):
+                    # Six seconds of drip: a deadline restarted by each byte would see the whole response arrive.
+                    for _ in range(120):
                         self.wfile.write(b"a")
                         self.wfile.flush()
                         threading.Event().wait(0.05)
@@ -201,17 +202,21 @@ def test_provider_status_explains_recovery_without_accepting_its_json(tls_source
     assert len(tls_source["requests"]) == 1
 
 
+DEADLINE = 0.75
+
+
 @pytest.mark.parametrize("path", ["/slow-headers", "/slow-chunk-header"])
 def test_drip_fed_headers_cannot_restart_the_request_deadline(tls_source, monkeypatch, path):
     original = outbound._PinnedHTTPSConnection
 
     class ShortDeadlineConnection(original):
         def __init__(self, target, deadline):
-            super().__init__(target, time.monotonic() + 0.75)
+            super().__init__(target, time.monotonic() + DEADLINE)
 
     monkeypatch.setattr(outbound, "_PinnedHTTPSConnection", ShortDeadlineConnection)
     started = time.monotonic()
     with pytest.raises(TimeoutError):
         fetch_source_bytes(tls_source["url"] + path, {}, {"siem.example"}, 1024)
-    assert time.monotonic() - started < 1.75
+    # Well past the deadline for a loaded runner, and still well before the drip would have finished.
+    assert time.monotonic() - started < DEADLINE + 3
     assert len(tls_source["requests"]) == 1

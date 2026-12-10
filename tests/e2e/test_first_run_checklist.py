@@ -6,7 +6,7 @@ import pytest
 from conftest import DEMO_LOGIN_VALUE
 from playwright.sync_api import expect
 
-from tests.e2e.browser_helpers import account_menu, assert_accessible, launch_browser, serve_app, shared_playwright
+from tests.e2e.browser_helpers import account_menu, assert_accessible, launch_browser, row_action, serve_app, shared_playwright
 
 
 @pytest.mark.e2e
@@ -39,9 +39,12 @@ def test_manager_marks_a_set_up_step_and_hides_the_checklist(app, language):
             before = int(re.search(r"\d+", summary.inner_text())[0])
             step = checklist.locator(".onboarding-steps > li").filter(has_text="ATT&CK")
             expect(step).to_contain_text(text("لم يتم", "Not done"))
-            step.get_by_role("button", name=text("تحديد كمنجز", "Mark as done"), exact=True).click()
+            # Each step's button names its step; after the panel redraws, focus is on the same step's button.
+            step.get_by_role("button", name=row_action(text("تحديد كمنجز", "Mark as done"))).click()
             step = page.locator(".onboarding-panel .onboarding-steps > li").filter(has_text="ATT&CK")
-            expect(step.get_by_role("button", name=text("إلغاء التحديد", "Clear mark"), exact=True)).to_be_visible()
+            cleared = step.get_by_role("button", name=re.compile(rf"^{re.escape(text('إلغاء التحديد', 'Clear mark'))}: .*ATT&CK"))
+            expect(cleared).to_be_visible()
+            expect(cleared).to_be_focused()
             expect(page.locator(".onboarding-progress")).to_contain_text(str(before + 1))
             for theme in ("light", "dark"):
                 account_menu(page).locator(f'[data-theme-option="{theme}"]').click()
@@ -52,6 +55,7 @@ def test_manager_marks_a_set_up_step_and_hides_the_checklist(app, language):
                     assert_accessible(page)
             page.locator(".onboarding-panel").get_by_role("button", name=text("إخفاء القائمة", "Hide checklist"), exact=True).click()
             expect(page.locator(".onboarding-panel")).to_have_count(0)
+            expect(page.locator("#workspace h1")).to_be_focused()
             page.reload()
             page.locator('#workspace[aria-busy="false"]').wait_for()
             expect(page.locator(".onboarding-panel")).to_have_count(0)

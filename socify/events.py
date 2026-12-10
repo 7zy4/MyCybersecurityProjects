@@ -34,16 +34,27 @@ def _raw_object(value: object) -> dict[str, Any]:
 def _string(value: object, maximum: int, required: bool = False) -> str | None:
     if value is None:
         if required:
-            raise ValidationError("required string is missing")
+            raise ValidationError("حقل نصي مطلوب مفقود")
         return None
     if not isinstance(value, str):
-        raise ValidationError("value must be a string")
+        raise ValidationError("قيمة الحقل يجب أن تكون نصًا")
     normalized = value.strip()
     if required and not normalized:
-        raise ValidationError("required string is empty")
+        raise ValidationError("حقل نصي مطلوب فارغ")
     if len(normalized) > maximum:
-        raise ValidationError(f"string exceeds {maximum} characters")
+        raise ValidationError("نص حقل أطول من الحد المسموح له")
     return normalized or None
+
+
+def event_lists(tags: object, mitre_ids: object) -> tuple[list[str], list[str]]:
+    """An event's tags and ATT&CK identifiers as every stored event holds them: at most 50 tags of 80 characters, and at
+    most 20 identifiers, all text. A capsule restore applies the same check to an archived event
+    (socify.autopsy_capsules), so it accepts exactly what ingestion stores."""
+    if not isinstance(tags, list) or len(tags) > 50 or any(not isinstance(item, str) or len(item) > 80 for item in tags):
+        raise ValidationError("الوسوم يجب أن تكون قائمة من 50 نصًا على الأكثر، لا يتجاوز كل منها 80 محرفًا")
+    if not isinstance(mitre_ids, list) or len(mitre_ids) > 20 or any(not isinstance(item, str) for item in mitre_ids):
+        raise ValidationError("معرفات ATT&CK يجب أن تكون قائمة نصية من 20 معرفًا على الأكثر")
+    return tags, mitre_ids
 
 
 def normalize_event(data: dict[str, Any]) -> dict[str, Any]:
@@ -51,7 +62,7 @@ def normalize_event(data: dict[str, Any]) -> dict[str, Any]:
     source = _string(data.get("source"), 100, True)
     severity = str(data.get("severity", "medium")).lower()
     if severity not in SEVERITIES:
-        raise ValidationError("severity must be critical, high, medium, or low")
+        raise ValidationError("الخطورة يجب أن تكون إحدى القيم critical أو high أو medium أو low")
     category = _string(data.get("category", data.get("event_type", "general")), 100, True)
     event_type = _string(data.get("event_type", raw.get("event_type")), 100) or str(category).lower().replace(" ", "_")
     lowered_category = str(category).casefold()
@@ -101,13 +112,8 @@ def normalize_event(data: dict[str, Any]) -> dict[str, Any]:
         try:
             extracted["http_status"] = int(extracted["http_status"])
         except (TypeError, ValueError) as exc:
-            raise ValidationError("http_status must be an integer") from exc
-    tags = data.get("tags", [])
-    mitre_ids = data.get("mitre_ids", [])
-    if not isinstance(tags, list) or len(tags) > 50 or any(not isinstance(item, str) or len(item) > 80 for item in tags):
-        raise ValidationError("tags must be a list of short strings")
-    if not isinstance(mitre_ids, list) or len(mitre_ids) > 20 or any(not isinstance(item, str) for item in mitre_ids):
-        raise ValidationError("mitre_ids must be a list of identifiers")
+            raise ValidationError("رمز حالة HTTP يجب أن يكون عددًا صحيحًا") from exc
+    tags, mitre_ids = event_lists(data.get("tags", []), data.get("mitre_ids", []))
     from .content_inspection import RESERVED_FIELDS
 
     merged_normalized = {
@@ -148,6 +154,58 @@ def normalize_event(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Fields the server or the transport sets on a record (where it came from in a file or batch, and the key derived
+# here), left out of the content a client event key covers so that the same event re-sent in another batch matches.
+_TRANSPORT_FIELDS = frozenset({"provenance", "idempotency_key"})
+
+
+def event_reference(value: object) -> str | None:
+    """A client's own event ID as short text, or None. Vendors send it as text or as a whole number (Windows logs a
+    logon failure as 4625), so a number is kept as its digits; true/false, fractions and anything else are refused."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if value is not None and not isinstance(value, str):
+        raise ValidationError("معرف الحدث يجب أن يكون نصًا أو عددًا صحيحًا")
+    return _string(value, 80)
+
+
+def _client_content(data: dict[str, Any], scope: object) -> object:
+    """What the client sent, for the client event key: a parsed record carries it as ``raw_payload`` (the parser fills
+    defaults such as a missing event time with the time it read the record, so the parsed record of the same event
+    differs from batch to batch), anything else is the payload itself.
+
+    The scope is where the record came in, as the caller names it: the registered source a push or an import came
+    through, or one marker shared by imports without a registered source. One source's records never match another's,
+    and a source name, which a person sets and may give two sources, never decides it. Without a scope (a direct call)
+    the record's own source name stands in."""
+    raw = data.get("raw_payload")
+    record = raw if isinstance(raw, dict) else {key: item for key, item in data.items() if key not in _TRANSPORT_FIELDS}
+    return {"scope": scope if scope is not None else {"source": data.get("source")}, "record": record}
+
+
+def client_event_key(data: dict[str, Any], scope: object = None) -> str | None:
+    """The de-duplication key, within its team, of the event ID a client gave (text or a whole number), or None.
+
+    The stored public ID is always the server's: ``security_events.event_id`` is unique across every team, so a value a
+    client chose there would let one team's event refuse another team's with the same value, and show that it exists.
+    The client's value is kept as the event's ``external_id`` and finds a re-sent event within the same team only.
+
+    The key covers the ID and a hash of the record's canonical content: vendors reuse one code for many events (Windows
+    logs every logon failure as 4625), so the ID alone would store the first and skip every later one, and would let a
+    holder of one source key hide another source's events by sending their IDs first. Only the same record sent again
+    is a duplicate."""
+    value = event_reference(data.get("event_id"))
+    if not value:
+        return None
+    from .event_identity import canonical
+
+    try:
+        content = canonical(_client_content(data, scope))
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("محتوى الحدث يجب أن يكون JSON عاديًا") from exc
+    return f"event:{value}:{hashlib.sha256(content.encode()).hexdigest()}"
+
+
 def ingest_event(
     connection: sqlite3.Connection,
     data: dict[str, Any],
@@ -157,7 +215,15 @@ def ingest_event(
     import_job_id: int | None = None,
     is_active: bool = True,
     import_row: int | None = None,
+    *,
+    transport_key: str | None = None,
+    key_scope: object = None,
 ) -> tuple[int, list[int], bool]:
+    """Store one event, or find the stored one it repeats; returns (event row id, alert ids, whether it was a repeat).
+
+    Outside a case the event's de-duplication key is chosen here, by one rule for every path: a key the payload gives
+    itself, else the client's own event ID with the record's content (client_event_key, within ``key_scope``), else the
+    caller's ``transport_key`` (the record's place in its file or batch, so a retried batch stores nothing twice)."""
     normalized = normalize_event(data)
     from .event_identity import identity_key, occurrence_key, retain_occurrence
 
@@ -182,9 +248,12 @@ def ingest_event(
             type(case_id) is not int
             or not connection.execute("SELECT 1 FROM incident_cases WHERE id = ? AND workspace_id = ? AND archived_at IS NULL", (case_id, workspace)).fetchone()
         ):
-            raise ValidationError("invalid case context")
+            raise ValidationError("القضية غير متاحة لهذا الحدث")
         if normalized["idempotency_key"]:
             normalized["idempotency_key"] = f"case:{case_id}:{normalized['idempotency_key']}"
+    else:
+        normalized["external_id"] = normalized["external_id"] or event_reference(data.get("event_id"))
+        normalized["idempotency_key"] = normalized["idempotency_key"] or client_event_key(data, key_scope) or transport_key
     mitre_ids = json.loads(str(normalized["mitre_ids"]))
     if mitre_ids:
         placeholders = ",".join("?" for _ in mitre_ids)
@@ -194,7 +263,7 @@ def ingest_event(
         }
         unknown = sorted(set(mitre_ids) - known)
         if unknown:
-            raise ValidationError(f"unknown ATT&CK technique identifiers: {', '.join(unknown)}")
+            raise ValidationError("يذكر الحدث معرفات تقنيات ATT&CK ليست في الفهرس")
     idempotency_key = normalized["idempotency_key"]
     if idempotency_key:
         existing = connection.execute(
@@ -214,7 +283,7 @@ def ingest_event(
 
         fields = inspect_event_fields(normalized["raw_data"], json.loads(normalized["normalized_fields"]), normalized["description"])
         normalized["normalized_fields"] = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    event_public_id = public_id("EVT") if case_id is not None else _string(data.get("event_id"), 80) or public_id("EVT")
+    event_public_id = public_id("EVT")
     now = iso_now()
     (event_id,) = _insert_event(actor, connection, event_public_id, idempotency_key, normalized, now, workspace)
     if case_id is not None:

@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import time
 from datetime import timedelta
 
@@ -28,7 +29,7 @@ def _move(client, case_id, *states):
     for state in states:
         version = client.get(f"/api/cases/{case_id}").json["version"]
         moved = client.post(f"/api/cases/{case_id}/transitions", json={"status": state, "reason": f"Moving to {state}", "version": version})
-        assert moved.status_code in {200, 201}, moved.json
+        assert moved.status_code == 200, moved.json
 
 
 def test_an_assigned_case_reaches_its_analyst_and_not_the_person_who_assigned_it(client, database, login_as, user_ids):
@@ -158,6 +159,31 @@ def test_the_sla_check_warns_at_eighty_percent_and_reports_a_breach_once(app, cl
     assert ("sla_breached", breached["id"]) in kinds and ("sla_warning", warned["id"]) not in kinds
 
 
+def test_a_case_whose_response_deadline_cannot_be_computed_is_skipped_and_the_others_are_notified(app, client, database, login_as, user_ids, caplog):
+    from socify.notifications import check_sla_deadlines
+
+    login_as("soc_manager")
+    calendar = {"mode": "business", "timezone": "Asia/Riyadh", "weekdays": [0, 1, 2, 3, 4, 5, 6], "start_hour": 0, "end_hour": 24, "holidays": []}
+    minutes = dict.fromkeys(("critical", "high", "medium", "low"), 10)
+    assert client.put("/api/team/sla-policy", json={"minutes": minutes, "calendar": calendar}).status_code == 200
+    broken = _case(client, severity="high", assignee=user_ids["analyst"])
+    healthy = _case(client, severity="high", assignee=user_ids["analyst"])
+    stamp = (utc_now() - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+    database.execute("UPDATE incident_cases SET created_at = ? WHERE id IN (?, ?)", (stamp, broken["id"], healthy["id"]))
+    # The first case's calendar names a time zone the system no longer has (dropped by a time zone data update).
+    gone = "UPDATE autopsy_records SET payload = json_set(payload, '$.calendar.timezone', 'Gone/Zone') WHERE case_id = ? AND kind = 'workflow_sla'"
+    database.execute(gone, (broken["id"],))
+    with caplog.at_level(logging.ERROR, logger="socify.notifications"), app.app_context():
+        assert check_sla_deadlines() >= 2
+    login_as("analyst")
+    kinds = {(item["kind"], item["case"]["id"]) for item in _inbox(client)["items"] if item["kind"].startswith("sla_")}
+    assert kinds == {("sla_breached", healthy["id"])}
+    # Its id and the error's class only: no case content in the log.
+    assert [record.getMessage() for record in caplog.records if record.name == "socify.notifications"] == [
+        f"deadline_check_failed case_id={broken['id']} error_type=ZoneInfoNotFoundError"
+    ]
+
+
 def test_old_notifications_are_pruned(app, client, database, login_as, user_ids):
     from socify.notifications import check_sla_deadlines
 
@@ -214,3 +240,54 @@ def test_regulatory_deadlines_ring_the_bell_once_when_due_soon_and_once_when_ove
     assert client.post(f"/api/cases/{case['id']}/compliance/gates", json={"gate": "nca_initial_notification"}).status_code == 201
     with app.app_context():
         assert check_regulatory_deadlines(utc_now() + timedelta(minutes=45)) == 0
+
+
+def test_a_case_whose_regulatory_deadline_cannot_be_computed_is_skipped_and_the_others_are_notified(app, client, database, login_as, user_ids, caplog):
+    from socify.compliance import check_regulatory_deadlines
+
+    login_as("soc_manager")
+    settings = {
+        "regulators": ["nca", "sama"],
+        "cloud_role": "none",
+        "deadlines": {"nca": {"initial": 60, "report": None, "closure": None}, "sama": {"initial": 600}},
+    }
+    assert client.put("/api/compliance/settings", json=settings).status_code == 200
+    broken = _case(client, severity="high", assignee=user_ids["analyst"])
+    healthy = _case(client, severity="high", assignee=user_ids["analyst"])
+    # The first case's clock starts so late that its deadline falls past the last date there is.
+    database.execute("UPDATE incident_cases SET created_at = '9999-12-31T23:30:00Z' WHERE id = ?", (broken["id"],))
+    started = (utc_now() - timedelta(minutes=50)).isoformat().replace("+00:00", "Z")
+    database.execute("UPDATE incident_cases SET created_at = ? WHERE id = ?", (started, healthy["id"]))
+    with caplog.at_level(logging.ERROR, logger="socify.notifications"), app.app_context():
+        assert check_regulatory_deadlines() >= 2
+    login_as("analyst")
+    items = [(item["kind"], item["case"]["id"]) for item in _inbox(client)["items"] if item["kind"].startswith("regulatory_")]
+    assert items == [("regulatory_due_soon", healthy["id"])]
+    assert [record.getMessage() for record in caplog.records if record.name == "socify.notifications"] == [
+        f"deadline_check_failed case_id={broken['id']} error_type=OverflowError"
+    ]
+
+
+def test_deadline_sweeps_leave_a_case_alone_until_it_is_approved(app, client, database, login_as, user_ids):
+    from socify.notifications import check_sla_deadlines
+
+    app.config.update(REQUIRE_CASE_APPROVAL=True)
+    login_as("soc_manager")
+    minutes = {"critical": 10, "high": 10, "medium": 10, "low": 10}
+    assert client.put("/api/team/sla-policy", json={"minutes": minutes, "calendar": {"mode": "24x7", "timezone": "UTC"}}).status_code == 200
+    settings = {"regulators": ["nca"], "cloud_role": "none", "deadlines": {"nca": {"initial": 60, "report": None, "closure": None}}}
+    assert client.put("/api/compliance/settings", json=settings).status_code == 200
+    case = _case(client, severity="high", assignee=user_ids["analyst"])
+    assert client.get(f"/api/cases/{case['id']}").json["approval"]["state"] == "pending"
+    started = (utc_now() - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+    database.execute("UPDATE incident_cases SET created_at = ? WHERE id = ?", (started, case["id"]))
+    reminders = "SELECT kind FROM notifications WHERE case_id = ? AND (kind LIKE 'sla_%' OR kind LIKE 'regulatory_%')"
+    with app.app_context():
+        check_sla_deadlines()
+    assert database.execute(reminders, (case["id"],)).fetchall() == []
+    login_as("admin")
+    approved = client.post(f"/api/cases/{case['id']}/approval", json={"decision": "approved", "version": 1, "reason": "Scope confirmed"})
+    assert approved.status_code == 200, approved.json
+    with app.app_context():
+        check_sla_deadlines()
+    assert {row[0] for row in database.execute(reminders, (case["id"],))} >= {"sla_breached", "regulatory_overdue"}

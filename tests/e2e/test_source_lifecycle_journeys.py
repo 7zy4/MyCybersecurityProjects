@@ -1,17 +1,35 @@
 """Operate an existing source through the interface without creating replacement sources."""
 
 import json
+import sqlite3
 
 import pytest
 from playwright.sync_api import expect
 
 from tests.e2e.test_review_workflow import review_session
-from tests.e2e.test_source_goal_journeys import create_connector, send_records, visible_logs
+from tests.e2e.test_source_goal_journeys import create_case_source, send_records, visible_logs
 
 
 def source_row(journey):
     panel = journey.page.locator("section.panel").filter(has=journey.page.get_by_role("heading", name=journey.text("ربط SIEM مباشر بالقضية"), exact=True))
     return panel.get_by_role("row").filter(has=journey.page.get_by_role("cell", name="Identity gateway records", exact=True))
+
+
+def closed_case_pull_refusal(journey, case_id, connector):
+    """On a closed case the source row stays listed but offers no pull, and the server refuses a pull sent anyway, before
+    anything is fetched. Returns the refusal's status and error code."""
+    row = source_row(journey)
+    expect(row).to_be_visible()
+    expect(row.get_by_role("button", name=journey.row_action("سحب السجلات الآن"))).to_have_count(0)
+    refused = journey.page.evaluate(
+        """async ([caseId, sourceId]) => {
+            try { await api(`/api/cases/${caseId}/siem-connectors/${sourceId}/pull`, { method: "POST", body: {} }); return null; }
+            catch (error) { return [error.status, error.code]; }
+        }""",
+        [case_id, connector["id"]],
+    )
+    assert refused == [409, "CASE_CLOSED"], refused
+    return refused
 
 
 def source_actions(journey):
@@ -36,16 +54,17 @@ def source_actions(journey):
 )
 def test_source_owner_can_manage_delivery_without_losing_retained_records(app, language, scenario):
     with review_session(app, language, scenario) as (j, manager, result):
-        connector = create_connector(j)
+        connector = create_case_source(j, manager)
         payload = json.dumps({"events": [{"external_id": "lifecycle-001", "title": "Retained gateway record", "hostname": "ID-GATEWAY"}]}).encode()
         assert send_records(j.base, connector, payload)[1]["accepted"] == 1
         if scenario == "source-analyst-management":
             visible_logs(j)
-            expect(j.page.get_by_role("button", name=j.text("تجديد مفتاح الإرسال"), exact=True)).to_have_count(0)
-            expect(j.page.get_by_role("button", name=j.text("إيقاف استقبال السجلات"), exact=True)).to_have_count(0)
+            expect(j.page.get_by_role("button", name=j.row_action("تجديد مفتاح الإرسال"))).to_have_count(0)
+            expect(j.page.get_by_role("button", name=j.row_action("إيقاف استقبال السجلات"))).to_have_count(0)
+            # Nor may the analyst set up another source for the case.
+            expect(j.page.locator("summary").filter(has_text=j.text("إضافة مصدر SIEM"))).to_have_count(0)
             result["outcomes"] = ["analyst retains evidence access", "source management follows the existing manager permission"]
             return
-        manager.login("manager@socify.local")
         manager.page.goto(j.case_url + "?tab=logs")
         manager.settle()
         row = source_actions(manager)
@@ -99,8 +118,8 @@ def test_source_owner_can_manage_delivery_without_losing_retained_records(app, l
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_sender_retry_does_not_invalidate_the_investigators_report(app, language):
-    with review_session(app, language, "source-retry-report-freshness") as (j, _manager, result):
-        connector = create_connector(j)
+    with review_session(app, language, "source-retry-report-freshness") as (j, manager, result):
+        connector = create_case_source(j, manager)
         payload = json.dumps({"events": [{"title": "Retained identity result", "hostname": "ID-GATEWAY"}]}).encode()
         assert send_records(j.base, connector, payload)[1]["accepted"] == 1
         j.click("link", "التقارير والمراجعة")
@@ -116,3 +135,59 @@ def test_sender_retry_does_not_invalidate_the_investigators_report(app, language
         assert len(after["evidence"]) == len(before["evidence"]) == 1
         assert len(j.page.evaluate("id => api(`/api/cases/${id}/imports`)", j.case_id)["items"]) == 1
         result["outcomes"] = ["delivery retry acknowledged", "no duplicated evidence or import", "case and report stay current when evidence is unchanged"]
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("language", ["ar", "en"])
+@pytest.mark.parametrize("scenario", ["source-retire", "source-credential-on-new-address"])
+def test_a_source_is_retired_after_a_warning_and_a_new_address_asks_for_its_credential(app, language, scenario):
+    with review_session(app, language, scenario) as (j, manager, result):
+        connector = create_case_source(j, manager)
+        payload = json.dumps({"events": [{"external_id": "retire-001", "title": "Retained gateway record", "hostname": "ID-GATEWAY"}]}).encode()
+        assert send_records(j.base, connector, payload)[1]["accepted"] == 1
+        if scenario == "source-credential-on-new-address":
+            database = sqlite3.connect(app.config["DATABASE"])
+            with database:
+                database.execute(
+                    "UPDATE event_sources SET endpoint = 'https://siem.example/api/events', credential_ciphertext = 'sealed', credential_configured = 1 WHERE id = ?",
+                    (connector["id"],),
+                )
+            database.close()
+        manager.page.goto(j.case_url + "?tab=logs")
+        manager.settle()
+        # The ingest path is machine text: it reads left to right in either language.
+        expect(source_row(manager).locator('bdi[dir="ltr"]').filter(has_text=f"/api/sources/{connector['id']}/ingest")).to_be_visible()
+        row = source_actions(manager)
+        if scenario == "source-retire":
+            asked = []
+            manager.page.once("dialog", lambda dialog: (asked.append(dialog.message), dialog.dismiss()))
+            manager.click("button", "إنهاء المصدر نهائيًا", row)
+            assert asked and "Identity gateway records" in asked[0], asked
+            assert manager.text("لا يمكن التراجع") in asked[0] or "cannot be undone" in asked[0], asked
+            assert send_records(j.base, connector, payload)[1]["skipped"] == 1
+            manager.page.once("dialog", lambda dialog: dialog.accept())
+            manager.click("button", "إنهاء المصدر نهائيًا", row)
+            retired = source_row(manager)
+            expect(retired.locator('[data-source-state="retired"]')).to_have_text(manager.text("أُنهي"))
+            expect(retired.locator("summary")).to_have_count(0)
+            # A retired source has no key left: its collector gets the refusal any wrong key gets.
+            status, refused = send_records(j.base, connector, payload)
+            assert (status, refused["error"]["code"]) == (401, "INVALID_SOURCE_KEY"), refused
+            assert visible_logs(manager)["total"] == 1
+            result["outcomes"] = [scenario, "retire confirmed with the source named", "retired state shown", "records kept"]
+            return
+        manager.click("button", "تعديل المصدر", row)
+        dialog = manager.page.get_by_role("dialog")
+        credential = dialog.locator("input[name=credential]")
+        hint = dialog.locator("#" + credential.get_attribute("aria-describedby"))
+        expect(hint).to_be_hidden()
+        expect(credential).not_to_have_attribute("required", "")
+        dialog.locator("input[name=endpoint]").fill("https://other-siem.example/api/events")
+        # A new address with a stored credential: the credential is asked for again, or its removal.
+        expect(hint).to_be_visible()
+        expect(credential).to_have_attribute("required", "")
+        dialog.locator("input[name=remove_credential]").check()
+        expect(credential).to_be_disabled()
+        expect(credential).not_to_have_attribute("required", "")
+        manager.click("button", "إغلاق", dialog)
+        result["outcomes"] = [scenario, "credential required for a new address", "removal offered instead"]

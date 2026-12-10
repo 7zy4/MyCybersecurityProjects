@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from socify import ai_provider
-from socify.outbound import policy_address, send_https
+from socify.outbound import policy_address, request_not_sent, send_https
 from socify.validation import ValidationError
 
 HOST = "relay.example.test"
@@ -173,6 +173,30 @@ def test_one_deadline_covers_the_whole_exchange(relay, network):
     with pytest.raises((TimeoutError, OSError, ValidationError)):
         _send(certificate, "/slow", timeout=1.5)
     assert time.monotonic() - started < 4
+
+
+def test_a_failure_before_the_request_is_sent_is_marked_and_one_after_it_is_not(relay, network):
+    """A containment order is sent again only when it provably never left (socify.containment.connectors._change)."""
+    server, certificate = relay
+    network.update(port=server.server_address[1], answers=["8.8.8.8"])
+    # The host is not allowlisted, the TLS handshake fails, or the connection is refused: nothing reached the server.
+    with pytest.raises(ValidationError) as refused:
+        _send(certificate, "/ok", allowed_hosts={"other.example.test"})
+    with pytest.raises(ssl.SSLError) as handshake:
+        send_https("POST", f"https://{HOST}/ok", allowed_hosts={HOST}, body=b"{}")
+    network.update(answers=["1.1.1.1"], lookups=0)
+    with pytest.raises(OSError) as unreachable:
+        _send(certificate, "/ok")
+    assert request_not_sent(refused.value) and request_not_sent(handshake.value) and request_not_sent(unreachable.value)
+    assert server.seen == []
+    # Sent, then the answer did not arrive in time, or was a redirect: it may have been acted on.
+    network.update(answers=["8.8.8.8"], lookups=0)
+    with pytest.raises((TimeoutError, OSError, ValidationError)) as slow:
+        _send(certificate, "/slow", timeout=1.0)
+    with pytest.raises(ValidationError) as redirected:
+        _send(certificate, "/redirect")
+    assert not request_not_sent(slow.value) and not request_not_sent(redirected.value)
+    assert server.seen == [("GET", "/slow"), ("GET", "/redirect")]
 
 
 def test_a_private_address_needs_the_host_listed_as_internal_and_loopback_never_passes(relay, network):

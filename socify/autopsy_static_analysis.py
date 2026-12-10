@@ -5,6 +5,7 @@ import math
 import re
 import struct
 import zipfile
+import zlib
 from collections import Counter
 from pathlib import PurePosixPath
 
@@ -336,6 +337,13 @@ def _flag_type_mismatch(add_flag, declared_ext, magic_code, magic_desc):
     return (extension_mismatch,)
 
 
+# What reading a crafted ZIP directory raises besides BadZipFile: UnicodeDecodeError (a ValueError) for a name marked
+# UTF-8 that is not, NotImplementedError for a "version needed" above what zipfile reads, struct, OS and end-of-file
+# errors for cut records. Each is the corrupt container the flag names, never a failed analysis: a malformed archive is
+# a known way past scanners, and one attachment must not stop the triage of the rest of a message.
+ZIP_DIRECTORY_ERRORS = (zipfile.BadZipFile, NotImplementedError, ValueError, OSError, RuntimeError, struct.error, EOFError, zlib.error)
+
+
 def _inspect_archive(add_flag, content, magic_code, magic_desc):
     """Read a ZIP or OOXML central directory without extracting it, flagging macros, executables and unsafe paths."""
     archive_summary: dict | None = None
@@ -368,6 +376,7 @@ def _inspect_archive(add_flag, content, magic_code, magic_desc):
                 ]
                 if macro_entries:
                     macro_keywords: list[str] = []
+                    unreadable = 0
                     for m_info in macro_entries[:3]:
                         try:
                             with zf.open(m_info) as m_stream:
@@ -384,8 +393,12 @@ def _inspect_archive(add_flag, content, magic_code, magic_desc):
                             ):
                                 if kw in macro_buf:
                                     macro_keywords.append(kw.decode("ascii"))
-                        except (RuntimeError, zipfile.BadZipFile, OSError):
-                            pass
+                        except (RuntimeError, zipfile.BadZipFile, OSError, zlib.error, EOFError):
+                            # A damaged or truncated compressed stream (zlib.error, EOFError) or an encrypted member: the
+                            # directory entry alone still raises the flag, and the summary says a stream was unreadable.
+                            unreadable += 1
+                    if unreadable:
+                        archive_summary["unreadable_macro_streams"] = unreadable
                     kw_note = f" ({', '.join(dict.fromkeys(macro_keywords))})" if macro_keywords else ""
                     add_flag(
                         "vba_macro_detected",
@@ -401,7 +414,7 @@ def _inspect_archive(add_flag, content, magic_code, magic_desc):
                         55,
                         f"يحتوي الأرشيف على ملفات تنفيذية أو سكربتات مضمّنة: {', '.join(risky_members[:5])}",
                     )
-        except zipfile.BadZipFile:
+        except ZIP_DIRECTORY_ERRORS:
             add_flag("corrupt_zip_container", "medium", 20, "ترويسة PK غير صالحة أو أرشيف ZIP تالف/مشفر.")
     return archive_summary, magic_code, magic_desc
 

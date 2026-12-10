@@ -20,7 +20,7 @@ def test_member_responsibilities_in_the_audit_log_read_as_words(app, client, log
         )
         assert created.status_code == 201, created.json
         assigned = client.post(f"/api/cases/{created.json['id']}/members", json={"user_id": user_ids["analyst"], "responsibility": responsibility})
-        assert assigned.status_code in (200, 201), assigned.json
+        assert assigned.status_code == 200, assigned.json
     app.config.update(WTF_CSRF_ENABLED=True)
     server = serve_app(app)
     errors: list[str] = []
@@ -58,6 +58,12 @@ def test_member_responsibilities_in_the_audit_log_read_as_words(app, client, log
                 for word in found["words"]:
                     assert word not in RESPONSIBILITIES, found["words"]
                     assert word in found["values"], json.dumps({"missing": word, "values": found["values"][:40]}, ensure_ascii=False)
+                # Every entry's details control says which entry it opens (its operation and time), not only "details".
+                details = page.evaluate("() => SOCifyLocale.text('تفاصيل العملية')")
+                names = page.locator("details.audit-entry-details > summary").evaluate_all(
+                    "items => items.map((item) => item.getAttribute('aria-label') || '')"
+                )
+                assert names and all(name.startswith(f"{details}: ") and len(name) > len(details) + 2 for name in names), names
                 assert_accessible(page)
                 assert not errors, errors
             finally:

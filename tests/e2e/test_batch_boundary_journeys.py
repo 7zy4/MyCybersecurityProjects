@@ -80,7 +80,8 @@ def test_analyst_only_uses_the_granted_batch(app, language, scenario):
             assert len(rows) == 1 and rows[0]["title"] == "[REDACTED]"
             assert "Restricted identity review record" not in content
             response = j.page.goto(j.base + previous_export)
-            assert response.status in {403, 404}
+            # The whole-case package needs every batch: a member left with some of them is told so.
+            assert (response.status, response.json()["error"]["code"]) == (403, "BATCH_SCOPE_REQUIRED")
             assert "Restricted identity review record" not in j.page.locator("body").inner_text()
             j.page.goto(j.case_url + "?tab=logs")
             j.settle()

@@ -1,8 +1,9 @@
 """Write the working tree, as the tests should see it, into a tar for a test container.
 
 Tracked and new files (never ignored ones), with the line endings the repository stores (LF, so shell scripts run on
-Linux even from a Windows checkout), owned by the container's ``socify`` user, plus the repository's ``.git`` so a
-journey can read the checked revision. The container then starts with nothing to fix: no ``git init``, no ``sed``.
+Linux even from a Windows checkout), owned by the container's ``socify`` user, plus a list of those files
+(``MANIFEST``), which the documentation checks read where a checkout would ask git. The repository itself is not
+copied: the container needs neither its history nor git. It starts with nothing to fix: no ``git init``, no ``sed``.
 
 Usage: python -m tools.test_snapshot <output.tar>
 """
@@ -16,6 +17,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# The file list inside the snapshot, one repository path per line (tests/unit/test_documentation_links.py reads it).
+MANIFEST = ".socify-snapshot-files"
 OWNER = {"uid": 10001, "gid": 10001, "uname": "socify", "gname": "socify"}
 
 
@@ -39,12 +42,19 @@ def _tree_archive() -> bytes:
 
 def write(output: Path) -> int:
     count = 0
+    files = []
     with tarfile.open(output, "w") as target:
         with tarfile.open(fileobj=io.BytesIO(_tree_archive())) as source:
             for member in source.getmembers():
                 target.addfile(_owned(member), source.extractfile(member) if member.isfile() else None)
                 count += 1
-        target.add(ROOT / ".git", arcname=".git", filter=_owned)
+                if not member.isdir():
+                    files.append(member.name)
+        listing = "".join(f"{name}\n" for name in sorted(files)).encode("utf-8")
+        manifest = tarfile.TarInfo(MANIFEST)
+        manifest.size = len(listing)
+        manifest.mode = 0o644
+        target.addfile(_owned(manifest), io.BytesIO(listing))
     return count
 
 

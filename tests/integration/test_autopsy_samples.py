@@ -71,7 +71,7 @@ def test_quarantine_local_analysis_and_manual_virustotal_join_the_case(autopsy_c
     assert client.get(base).json["version"] == version
     login_as("soc_manager")
     downloaded = client.get(base + f"/samples/{sample_id}/download")
-    # D5 (2026-12-01): the sample leaves inside a ZIP encrypted with the conventional password "infected".
+    # The sample leaves inside a ZIP encrypted with the conventional password "infected".
     archive_password = downloaded.headers["X-SOCify-Archive-Password"]
     assert downloaded.mimetype == "application/zip" and archive_password == "infected"  # noqa: S105  # pragma: allowlist secret
     archive = zipfile.ZipFile(io.BytesIO(downloaded.data))
@@ -151,3 +151,15 @@ def test_a_sample_named_for_a_windows_device_extracts_under_a_safe_name(autopsy_
     downloaded = client.get(f"/api/cases/{autopsy_case}/samples/{created.json['id']}/download")
     (member,) = zipfile.ZipFile(io.BytesIO(downloaded.data)).infolist()
     assert member.filename == f"quarantined-{created.json['id']}.bin"
+
+
+def test_the_sample_list_pages_newest_first_and_says_when_there_are_more(autopsy_case, client):
+    identifiers = [sample_upload(client, autopsy_case, f"Synthetic specimen {index}".encode(), f"s{index}.bin").json["id"] for index in range(3)]
+    base = f"/api/cases/{autopsy_case}/samples"
+    first = client.get(base + "?limit=2").json
+    assert [item["id"] for item in first["items"]] == identifiers[:0:-1] and first["has_more"] is True
+    rest = client.get(base + f"?limit=2&before={first['next_before']}").json
+    assert [item["id"] for item in rest["items"]] == identifiers[:1] and rest["has_more"] is False and rest["next_before"] is None
+    for query in ("limit=0", "limit=201", "before=0", "before=x", "page=2"):
+        refused = client.get(f"{base}?{query}")
+        assert refused.status_code == 422 and refused.json["error"]["code"] == "INVALID_PAGINATION", query

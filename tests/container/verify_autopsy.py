@@ -4,7 +4,6 @@ import http.client
 import json
 import os
 import secrets
-import tempfile
 import time
 from http.cookies import SimpleCookie
 
@@ -63,7 +62,19 @@ def main():
             lambda: (result := call(path))[field] not in pending and result, 50, message="Synthetic local worker did not finish within the acceptance deadline"
         )
 
-    call("/api/auth/login", {"email": email, "password": password})
+    signed_in = call("/api/auth/login", {"email": email, "password": password})
+    # The bootstrapped account is a team administrator with a temporary password: its first session can only replace
+    # that password and then, when the server requires MFA of managers, enrol MFA, before anything else.
+    if signed_in.get("session_restriction") == "password_change":
+        replacement = secrets.token_urlsafe(28) + "Bb8!"
+        call("/api/profile/password", {"current_password": password, "new_password": replacement})
+        password = replacement
+    if call("/api/auth/me").get("session_restriction") == "mfa_enrolment":
+        from socify.security import totp_code
+
+        enrolment = call("/api/auth/mfa/enroll", {"current_password": password})
+        call("/api/auth/mfa/verify", {"code": totp_code(enrolment["secret"])})
+    assert call("/api/auth/me").get("session_restriction") is None
     case = call(
         "/api/cases",
         {
@@ -135,9 +146,6 @@ def main():
     assert content.startswith(b"%PDF-")
     assert hashlib.sha256(content).hexdigest() == headers["X-Content-SHA256"]
     assert "default-src 'none'" in headers["Content-Security-Policy"]
-    descriptor, artifact = tempfile.mkstemp(prefix="socify-acceptance-", suffix=".pdf")
-    with os.fdopen(descriptor, "wb") as output:
-        output.write(content)
     print(
         json.dumps(
             {
@@ -151,7 +159,6 @@ def main():
                 "report_state": state["state"],
                 "formats": ready["formats"],
                 "pdf_sha256_verified": True,
-                "pdf_artifact": artifact,
             },
             sort_keys=True,
         )

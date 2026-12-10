@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from socify.analysis_transport import AnalysisUnavailableError, remote_artifacts
+from socify.analysis_transport import BUSY, AnalysisUnavailableError, remote_artifacts
 
 
 class Stream:
@@ -81,6 +81,14 @@ def test_incomplete_response_never_replays_submitted_work(monkeypatch):
     stream.response = b"\x00\x00"
     attempts, waits = setup_streams(monkeypatch, [stream])
     with pytest.raises(AnalysisUnavailableError, match="interrupted"):
+        remote_artifacts("/ipc/analysis.sock", {}, "sample", ["analysis"], 1)
+    assert len(attempts) == 1 and len(stream.sent) == 1 and waits == [] and stream.closed
+
+
+def test_a_busy_service_is_temporary_and_the_request_is_sent_once(monkeypatch):
+    stream = Stream(reply={"error": BUSY})
+    attempts, waits = setup_streams(monkeypatch, [stream])
+    with pytest.raises(AnalysisUnavailableError, match="busy; try again"):
         remote_artifacts("/ipc/analysis.sock", {}, "sample", ["analysis"], 1)
     assert len(attempts) == 1 and len(stream.sent) == 1 and waits == [] and stream.closed
 

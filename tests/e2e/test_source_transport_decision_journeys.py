@@ -122,7 +122,6 @@ def test_source_owner_recovers_incomplete_delivery_without_partial_evidence(app,
         assert prior_report["payload"]["imports"] == [] and prior_report["payload"]["summary"]["counts"]["normalized_logs"] == 0
         assert report(manager, prior_path)["payload"] == prior_report["payload"]
         assert_accessible(manager.page)
-        result["plan_id"] = "NEXT-06" if fault == "truncated" else "NEXT-07"
         result["outcomes"] = [
             "An incomplete or timed-out TLS response retained no partial event, evidence or case revision",
             "The visible source form corrected the destination and a complete response delivered both records and an evidenced alert",

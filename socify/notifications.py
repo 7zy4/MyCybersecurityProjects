@@ -7,6 +7,7 @@ stops seeing its notifications. The SLA check runs in the case worker once a min
 """
 
 import json
+import logging
 import sqlite3
 from collections.abc import Iterable
 from datetime import timedelta
@@ -14,13 +15,15 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, request_body
 from .case_states import NO_NEW_WORK, SQL_NO_NEW_WORK
 from .db import get_db, transaction
 from .operational import case_scope
 from .security import current_user, error_response, has_permission, login_required
-from .timeutils import iso_now, parse_timestamp, utc_now
+from .timeutils import iso_now, iso_stamp, parse_timestamp, utc_now
 
 notifications_api = Blueprint("notifications", __name__)
+logger = logging.getLogger(__name__)
 
 KINDS = (
     "case_assigned",
@@ -41,6 +44,10 @@ KINDS = (
     "regulatory_due_soon",
     "regulatory_overdue",
     "delegate_withdrawn_open_work",
+    "mfa_locked",
+    # To the account's owner: one of their recovery codes signed in (detail purpose "sign_in", with "remaining") or
+    # removed their MFA (purpose "mfa_removal"); socify.auth._note_recovery_code_use.
+    "recovery_code_used",
 )
 MANAGER_ROLES = {"soc_manager", "admin"}
 RETENTION_DAYS = 90
@@ -163,6 +170,13 @@ def managers(workspace: int) -> list[int]:
     ]
 
 
+def account_administrators(workspace: int) -> list[int]:
+    """The team's own active accounts that manage accounts (users.manage, the administrators): the people who can unlock
+    or reset another member's sign-in. A linked MSSP account changes none of the team's members, so it is left out."""
+    rows = get_db().execute("SELECT id, role FROM users WHERE workspace_id = ? AND is_active = 1 AND delegate_of IS NULL ORDER BY id", (workspace,))
+    return [int(row["id"]) for row in rows if has_permission({"role": row["role"]}, "users.manage")]
+
+
 def case_people(case_id: int) -> list[int]:
     """The case's assignee, or its analysts when nobody is assigned."""
     row = get_db().execute("SELECT assignee FROM incident_cases WHERE id = ?", (case_id,)).fetchone()
@@ -188,7 +202,7 @@ def case_transition(case: sqlite3.Row, target: str, actor: int | None) -> None:
 
 def check_sla_deadlines(now=None) -> int:
     """Notify the case's people at 80% of its response budget and, with the managers, when it runs out; once each."""
-    from .autopsy_workflow import sla_status
+    from .autopsy_workspace import approved_cases_sql
 
     now = now or utc_now()
     sent = 0
@@ -196,37 +210,61 @@ def check_sla_deadlines(now=None) -> int:
         get_db()
         .execute(
             f"""SELECT * FROM incident_cases WHERE archived_at IS NULL AND status NOT IN {SQL_NO_NEW_WORK}
-        AND sla_due_at IS NOT NULL AND sla_paused_at IS NULL ORDER BY id"""
+        AND sla_due_at IS NOT NULL AND sla_paused_at IS NULL AND {approved_cases_sql("incident_cases")} ORDER BY id"""
         )
         .fetchall()
     )
     for case in rows:
-        status = sla_status(case, now)
-        if status["configured"]:
-            if status["status"] == "paused":
-                continue
-            budget, elapsed, version = status["policy"]["minutes"] * 60, status["elapsed_work_seconds"], f"p{status['policy']['policy_version']}"
-        else:
-            start, due = parse_timestamp(case["created_at"]), parse_timestamp(case["sla_due_at"])
-            budget, elapsed, version = (due - start).total_seconds(), (now - start).total_seconds(), f"d{case['sla_due_at']}"
-        if budget <= 0:
-            continue
-        ratio = elapsed / budget
-        workspace, case_id = int(case["workspace_id"]), int(case["id"])
-        with transaction():
-            if ratio >= 1:
-                sent += notify(
-                    case_people(case_id) + managers(workspace), "sla_breached", workspace=workspace, case_id=case_id, dedup_key=f"sla100:{case_id}:{version}"
-                )
-            elif ratio >= 0.8:
-                sent += notify(case_people(case_id), "sla_warning", workspace=workspace, case_id=case_id, dedup_key=f"sla80:{case_id}:{version}")
+        try:
+            sent += _sla_notify(case, now)
+        except Exception as exc:
+            # One case whose deadline cannot be computed (its calendar names a time zone the system no longer has, its
+            # budget runs past the last date) must not stop the sweep for every other case, nor the worker that runs it
+            # before its jobs. Its notification transaction rolled back whole; the next sweep tries the case again.
+            deadline_sweep_failed(case["id"], exc)
     from .compliance import check_regulatory_deadlines
 
     sent += check_regulatory_deadlines(now)
     with transaction():
-        cutoff = (now - timedelta(days=RETENTION_DAYS)).isoformat().replace("+00:00", "Z")
+        cutoff = iso_stamp(now - timedelta(days=RETENTION_DAYS))
         get_db().execute("DELETE FROM notifications WHERE created_at < ?", (cutoff,))
     return sent
+
+
+def _sla_notify(case: sqlite3.Row, now) -> int:
+    """One case's response-deadline notifications, in its own transaction."""
+    from .autopsy_workflow import sla_status
+
+    status = sla_status(case, now)
+    if status["configured"]:
+        if status["status"] == "paused":
+            return 0
+        budget, elapsed, version = status["policy"]["minutes"] * 60, status["elapsed_work_seconds"], f"p{status['policy']['policy_version']}"
+    else:
+        # The fixed budget runs from the case's opening, without the time it spent closed before a reopen: that time
+        # moved the due date later and is left out of both the budget and the time used, so a long closure never makes
+        # the case look nearly due the moment it is reopened.
+        start, due = parse_timestamp(case["created_at"]), parse_timestamp(case["sla_due_at"])
+        excluded = int(case["sla_excluded_seconds"])
+        budget = (due - start).total_seconds() - excluded
+        elapsed, version = (now - start).total_seconds() - excluded, f"d{case['sla_due_at']}"
+    if budget <= 0:
+        return 0
+    ratio = elapsed / budget
+    workspace, case_id = int(case["workspace_id"]), int(case["id"])
+    with transaction():
+        if ratio >= 1:
+            return notify(
+                case_people(case_id) + managers(workspace), "sla_breached", workspace=workspace, case_id=case_id, dedup_key=f"sla100:{case_id}:{version}"
+            )
+        if ratio >= 0.8:
+            return notify(case_people(case_id), "sla_warning", workspace=workspace, case_id=case_id, dedup_key=f"sla80:{case_id}:{version}")
+    return 0
+
+
+def deadline_sweep_failed(case_id: int, error: BaseException) -> None:
+    """Log a case a deadline sweep skipped: its id and the error's class only, never the case's content."""
+    logger.error("deadline_check_failed case_id=%s error_type=%s", case_id, type(error).__name__)
 
 
 # Reading --------------------------------------------------------------------------------------------------------
@@ -279,6 +317,7 @@ def _view(row: sqlite3.Row) -> dict[str, Any]:
 
 
 @notifications_api.get("/api/notifications")
+@answers(200)
 @login_required
 def list_notifications():
     user = current_user() or {}
@@ -294,12 +333,14 @@ def _unread(user: dict[str, Any]) -> int:
 
 
 @notifications_api.get("/api/notifications/unread")
+@answers(200)
 @login_required
 def unread_count():
     return jsonify({"unread": _unread(current_user() or {})})
 
 
 @notifications_api.post("/api/notifications/<int:notification_id>/read")
+@answers(200, 404)
 @login_required
 def mark_read(notification_id: int):
     user = current_user() or {}
@@ -322,7 +363,9 @@ def mark_read(notification_id: int):
 
 
 @notifications_api.post("/api/notifications/read-all")
+@answers(200, 422)
 @login_required
+@request_body({}, optional=True, description="Takes no fields: no body or an empty object")
 def mark_all_read():
     user = current_user() or {}
     if request.get_json(silent=True) not in (None, {}):

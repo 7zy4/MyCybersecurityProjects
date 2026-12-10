@@ -1,3 +1,5 @@
+import pytest
+
 from scripts.environment import load_environment
 from scripts.local_services import local_worker_services
 from tests.waiting import wait_until
@@ -37,3 +39,33 @@ def test_environment_loader_preserves_existing_root_database_and_saved_keys(monk
     load_environment(tmp_path)
     assert (tmp_path / "instance" / "codespaces.env").read_bytes() == saved
     assert database.read_bytes() == b"Existing database marker"
+
+
+@pytest.mark.parametrize(("kind", "swept"), [("autopsy", True), ("import", False)])
+def test_the_checkout_case_worker_runs_the_deadline_checks_as_the_compose_one_does(app, monkeypatch, kind, swept):
+    import os
+    import signal
+    import threading
+
+    from scripts import local_services, run_autopsy_worker
+
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def sweep():
+        calls.append("sla")
+        stop.set()
+
+    monkeypatch.setattr(run_autopsy_worker, "check_sla_deadlines", sweep)
+    # The import worker never sweeps, so its loop is ended from outside; the case worker's loop ends at its first sweep,
+    # and its outside stop only waits long enough for a busy test machine to reach that sweep.
+    timer = threading.Timer(30 if swept else 1.5, stop.set)
+    timer.start()
+    previous = signal.getsignal(signal.SIGINT)
+    configuration = {name: app.config[name] for name in ("DATABASE", "SECRET_KEY", "CREDENTIAL_KEY", "TESTING")}
+    try:
+        local_services.worker_loop(configuration, stop, os.getppid(), kind)
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGINT, previous)
+    assert (calls == ["sla"]) is swept and (calls == []) is not swept

@@ -31,7 +31,9 @@ def test_headings_draw_only_arabic_with_kufam_and_fall_back_to_the_text_face_for
     (heading,) = faces["Kufam Arabic"]
     (wordmark,) = faces["Kufam"]
     source = re.compile(r'src:\s*url\("([^"]+)"\)')
-    assert source.search(heading)[1] == source.search(wordmark)[1] == "fonts/Kufam.woff2"
+    # One file for both faces, linked with its content fingerprint (?v=...): one download, cached for a year.
+    assert source.search(heading)[1] == source.search(wordmark)[1]
+    assert source.search(heading)[1].split("?v=")[0] == "fonts/Kufam.woff2"
     # The wordmark's face covers every script of the file; the heading face covers the Arabic script only.
     assert "unicode-range" not in wordmark
     spans = _ranges(heading)

@@ -1,12 +1,10 @@
 """Follow-up user decisions at invitation, intelligence and queued-policy boundaries.
 
-These are scripted acceptance tasks, never observations of human comprehension.
 Clock/worker scheduling is explicit setup; decisions use visible controls.
 """
 
 import hashlib
 import json
-import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,56 +31,11 @@ from tests.e2e.test_watchlist_intelligence_journeys import IP, inspect_enrichmen
 from tests.e2e.test_watchlist_intelligence_journeys import upload as upload_indicator
 
 ARTIFACTS = Path("artifacts/e2e/followup")
-FILES = (
-    "socify/auth.py",
-    "socify/teams.py",
-    "socify/autopsy_intel.py",
-    "socify/autopsy_detection.py",
-    "socify/detection.py",
-    "socify/autopsy_worker.py",
-    "socify/autopsy_reports.py",
-    "socify/event_identity.py",
-    "socify/autopsy_pipeline.py",
-    "socify/security.py",
-    "static/register.js",
-    "static/autopsy_operations.js",
-    "static/autopsy_team.js",
-    "static/autopsy.js",
-    "static/localization.js",
-)
-SCENARIOS = {
-    "AFTER-37": {
-        "goal": "Renew an expired invitation, join the intended team and save the first permitted case action.",
-        "decision_hypothesis": "An expired invitation needs a new manager-issued credential, not a new workspace or broader role.",
-        "novelty": "Prior invite_join is an ordinary join; invite_email_recovery changes the email. This crosses invitation expiry and uses a newly issued credential before completing case work.",
-        "nearest": [
-            "tests/integration/test_teams.py:test_expired_invitation_and_malformed_management_payloads",
-            "tests/e2e/test_invitation_recovery.py:test_invitee_can_correct_an_email_without_reopening_the_invitation",
-        ],
-    },
-    "AFTER-38": {
-        "goal": "Revise an assessment when an active source's indicator expires, then use a genuinely valid update.",
-        "decision_hypothesis": "A formerly supported indicator becomes unknown when its validity ends; absence of a current match is not proof of safety.",
-        "novelty": "Prior unmatched/current-source stories start with no match or switch versions. Here entry validity expires during one investigation while its bundle remains active.",
-        "nearest": [
-            "tests/e2e/test_watchlist_intelligence_journeys.py:intel-unmatched-unknown",
-            "tests/e2e/test_intel_use_journeys.py:intel-recovery-colleague-source",
-        ],
-    },
-    "AFTER-42": {
-        "goal": "Review the completed scan after a manager changes its rule while the job is queued, and save a bounded investigation conclusion.",
-        "decision_hypothesis": "The scan uses active rules when execution begins; no new alerts under the revised rule does not establish benign activity.",
-        "novelty": "Prior rule-updated-detection runs sequential scans and detection-continue-batch keeps the policy stable. The rule changes while this real job is pending.",
-        "nearest": [
-            "tests/e2e/test_rule_authoring_journeys.py:rule-updated-detection",
-            "tests/e2e/test_detection_workflow_journeys.py:detection-continue-batch",
-        ],
-    },
+GOALS = {
+    "invitation-expired-renewal": "Renew an expired invitation, join the intended team and save the first permitted case action.",
+    "indicator-expiry": "Revise an assessment when an active source's indicator expires, then use a genuinely valid update.",
+    "rule-change-while-queued": "Review the completed scan after a manager changes its rule while the job is queued, and save a bounded investigation conclusion.",
 }
-
-
-def fingerprints():
-    return {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in FILES if Path(name).exists()}
 
 
 def stamp(value):
@@ -94,38 +47,9 @@ def decision_session(app, monkeypatch, language, scenario):
     folder = ARTIFACTS / "attempts" / f"{scenario}-{language}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}"
     folder.mkdir(parents=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", folder)
-    try:
-        with review_session(app, language, scenario) as (j, manager, result):
-            result.update(
-                **SCENARIOS[scenario],
-                plan_id=scenario,
-                phase="development acceptance; no clean-round claim",
-                interpretation_kind="Scripted decision hypothesis and observed interface behavior; no human interpretation or satisfaction measurement",
-                human_participants=0,
-                checked_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),  # noqa: S603,S607
-                test_file_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                production_hashes_before=fingerprints(),
-                setup_provenance="Isolated seeded accounts and one initial case. Clock aging and worker scheduling, if used, are setup only. All user decisions and corrections use visible controls.",
-                evidence_folder=str(folder),
-                clean_round_claim=False,
-            )
-            try:
-                yield j, manager, result, folder
-                result["outcome_classification"] = "completed scripted user task"
-            except Exception as error:
-                result["outcome_classification"] = "product failure" if "PRODUCT:" in str(error) else "unclassified failure pending review"
-                raise
-            finally:
-                result["production_hashes_after"] = fingerprints()
-                result["product_changed_during_attempt"] = result["production_hashes_before"] != result["production_hashes_after"]
-    finally:
-        path = folder / f"{scenario}-{language}.json"
-        if path.exists():
-            value = json.loads(path.read_text(encoding="utf-8"))
-            row = {key: value.get(key) for key in ("plan_id", "language", "status", "outcome_classification", "checked_revision", "error")}
-            row["evidence"] = str(path)
-            with (ARTIFACTS / "attempt-ledger.jsonl").open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with review_session(app, language, scenario) as (j, manager, result):
+        result["goal"] = GOALS[scenario]
+        yield j, manager, result, folder
 
 
 def capture(j, result, folder, stage):
@@ -187,7 +111,7 @@ def fill_registration(j, address, email, name, *, retained=False):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_expired_invitation_is_renewed_before_first_case_action(app, database, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "AFTER-37") as (j, manager, result, folder):
+    with decision_session(app, monkeypatch, language, "invitation-expired-renewal") as (j, manager, result, folder):
         manager_case(j, manager)
         email, name = "incoming.analyst@example.test", "Incoming Analyst"
         workspaces_before = database.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0]
@@ -274,7 +198,7 @@ def preview_note(j, text):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_indicator_expiry_changes_current_assessment_without_rewriting_history(app, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "AFTER-38") as (j, manager, result, folder):
+    with decision_session(app, monkeypatch, language, "indicator-expiry") as (j, manager, result, folder):
         manager_case(j, manager)
         start = datetime.now(UTC).replace(microsecond=0)
         current = [start]
@@ -335,7 +259,6 @@ def test_indicator_expiry_changes_current_assessment_without_rewriting_history(a
             "new_report_id": fresh["id"] if "id" in fresh else report_path(j),
             "retained_assessments": historical,
         }
-        result["native_delivery_claim"] = False
         result["outcomes"] = [
             "Entry expiry in an active bundle produced unknown, never benign",
             "Uncertainty documented through the investigation UI",
@@ -350,7 +273,7 @@ def test_indicator_expiry_changes_current_assessment_without_rewriting_history(a
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_rule_change_while_scan_is_pending_uses_start_time_policy(app, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "AFTER-42") as (j, manager, result, folder):
+    with decision_session(app, monkeypatch, language, "rule-change-while-queued") as (j, manager, result, folder):
         manager_case(j, manager)
         upload_scan(j, 2, prefix="Suspicious gateway")
         manager.nav("مكتبة القواعد")
@@ -398,12 +321,6 @@ def test_rule_change_while_scan_is_pending_uses_start_time_policy(app, monkeypat
                 if payload.get(key)
             ),
             None,
-        )
-        result["execution_contract_review"] = (
-            "Active rules at worker execution inside one BEGIN IMMEDIATE transaction; no within-batch policy drift established."
-        )
-        result["audit_enhancement"] = (
-            "Retain a rule-set fingerprint/reference with the run for later audit without adding rule revision numbers to the interface."
         )
         j.click("button", "إغلاق", dialog)
         note = "The queued scan completed over two retained events without new alerts after the detection rule changed before execution. No new alert is not proof of benign activity; retain the source events for manual investigation."

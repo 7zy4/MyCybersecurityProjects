@@ -40,9 +40,40 @@ def bounded_setting(name: str, default: int, low: int, high: int, *, zero_turns_
 MINIMUM_KEY_LENGTH = 32
 
 
+def secret_setting(name: str) -> str | None:
+    """A key from the file ``<name>_FILE`` names (a Docker or Kubernetes secret mounted as a file), else from ``<name>``.
+    The file wins when both are set, so a key moved into a secret is not overridden by a value left in the environment.
+    A file that cannot be read, or is empty, stops start-up naming the variable; the key itself is never repeated."""
+    path = os.environ.get(f"{name}_FILE", "").strip()
+    if not path:
+        return os.environ.get(name)
+    try:
+        value = Path(path).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"{name}_FILE names a file that cannot be read: {path}") from exc
+    if not value:
+        raise RuntimeError(f"{name}_FILE names an empty file: {path}")
+    return value
+
+
+def outbox_database_path(database: str) -> str:
+    """The outbox database: ``SOCIFY_OUTBOX_DATABASE``, or ``outbox.db`` next to the case database when it is unset.
+
+    The application and the backup service read it here, so a deployment without the variable backs up the outbox the
+    application actually writes."""
+    return os.environ.get("SOCIFY_OUTBOX_DATABASE", "").strip() or str(Path(database).with_name("outbox.db"))
+
+
+ENVIRONMENTS = ("development", "production", "test")
+
+
 def build_config() -> dict[str, object]:
     environment = os.environ.get("SOCIFY_ENV", "development").strip().lower()
-    secret_key = os.environ.get("SOCIFY_SECRET_KEY")
+    # A misspelt value ("prod", "Production " is fine) would otherwise run as neither: without production's key checks
+    # and HTTPS rules, and without development's conveniences either.
+    if environment not in ENVIRONMENTS:
+        raise RuntimeError(f"SOCIFY_ENV must be development, production or test, not {environment[:40]!r}")
+    secret_key = secret_setting("SOCIFY_SECRET_KEY")
     if environment == "production" and not secret_key:
         raise RuntimeError("SOCIFY_SECRET_KEY is required in production")
     # Measured without surrounding spaces or line ends: padding a short key does not make it stronger.
@@ -51,20 +82,23 @@ def build_config() -> dict[str, object]:
             f"SOCIFY_SECRET_KEY must be at least {MINIMUM_KEY_LENGTH} characters in production (README.md: generate it with secrets.token_urlsafe(48))"
         )
     effective_secret = secret_key or secrets.token_bytes(32)
-    credential_key = os.environ.get("SOCIFY_CREDENTIAL_KEY")
+    credential_key = secret_setting("SOCIFY_CREDENTIAL_KEY")
     if environment == "production" and not credential_key:
         raise RuntimeError("SOCIFY_CREDENTIAL_KEY is required in production; reuse the previous SOCIFY_SECRET_KEY value if data was encrypted without it")
     if environment == "production" and len(str(credential_key).strip()) < MINIMUM_KEY_LENGTH:
         raise RuntimeError(
             f"SOCIFY_CREDENTIAL_KEY must be at least {MINIMUM_KEY_LENGTH} characters in production (README.md: generate it with secrets.token_urlsafe(48))"
         )
-    previous_credential_key = os.environ.get("SOCIFY_CREDENTIAL_KEY_PREVIOUS") or None
+    previous_credential_key = secret_setting("SOCIFY_CREDENTIAL_KEY_PREVIOUS") or None
     metrics_token = os.environ.get("SOCIFY_METRICS_TOKEN", "").strip() or None
     if metrics_token is not None and len(metrics_token) < 32:
         raise RuntimeError("SOCIFY_METRICS_TOKEN must be at least 32 characters; leave it unset to keep /health/metrics disabled")
     session_idle = bounded_setting("SOCIFY_SESSION_IDLE_SECONDS", 3600, 300, 86400, zero_turns_off=True)
     database = os.environ.get("SOCIFY_DATABASE", str(Path.cwd() / "socify.db"))
-    trusted_hosts = [item.strip() for item in os.environ.get("SOCIFY_TRUSTED_HOSTS", "localhost,127.0.0.1").split(",") if item.strip()]
+    configured_hosts = [item.strip() for item in os.environ.get("SOCIFY_TRUSTED_HOSTS", "localhost,127.0.0.1").split(",") if item.strip()]
+    # Loopback names are always accepted, for the containers' own health checks: the host check keeps generated links
+    # from naming a host an attacker chose, and a loopback name cannot be one.
+    trusted_hosts = list(dict.fromkeys([*configured_hosts, "localhost", "127.0.0.1"]))
     codespace_name = os.environ.get("CODESPACE_NAME", "").strip()
     codespace_port = bounded_setting("SOCIFY_PORT", 5000, 1, 65535)
     codespace_host = None
@@ -95,11 +129,19 @@ def build_config() -> dict[str, object]:
         "MAX_IMPORT_ROWS": bounded_setting("SOCIFY_MAX_IMPORT_ROWS", 100000, 1, 10000000),
         "IMPORT_INLINE_EXECUTION": _boolean("SOCIFY_IMPORT_INLINE_EXECUTION", environment != "production"),
         "MAX_PENDING_IMPORT_JOBS": bounded_setting("SOCIFY_MAX_PENDING_IMPORT_JOBS", 100, 1, 10000),
+        # Reports one person may have queued or being prepared at once (the team's queue holds twenty).
+        "REPORT_JOBS_PER_PERSON": bounded_setting("SOCIFY_REPORT_JOBS_PER_PERSON", 3, 1, 20),
         "SESSION_COOKIE_HTTPONLY": True,
         "SESSION_COOKIE_SAMESITE": "Lax",
         "SESSION_COOKIE_SECURE": _boolean("SOCIFY_HTTPS"),
         "ALLOW_PLAIN_HTTP": _boolean("SOCIFY_ALLOW_PLAIN_HTTP"),
         "PERMANENT_SESSION_LIFETIME": bounded_setting("SOCIFY_SESSION_SECONDS", 28800, 300, 604800),
+        # The cookie is written only by a response that changed the session. Written on every response, a slow
+        # request answered after a faster one that changed the session (the investigation selection, say) would
+        # hand the browser the older session and undo that change. Nothing is lost by not refreshing it: the
+        # absolute lifetime and the idle timeout are kept in auth_sessions (socify.security), and the cookie
+        # written at sign-in already lives as long as the session it carries.
+        "SESSION_REFRESH_EACH_REQUEST": False,
         "SESSION_IDLE_SECONDS": session_idle,
         "CREDENTIAL_KEY": credential_key or effective_secret,
         "CREDENTIAL_KEY_PREVIOUS": previous_credential_key,
@@ -114,9 +156,15 @@ def build_config() -> dict[str, object]:
         "RATE_LIMIT_SOURCE_KEY_ATTEMPTS": bounded_setting("SOCIFY_SOURCE_KEY_ATTEMPTS", 20, 1, 10000, zero_turns_off=True),
         "RATE_LIMIT_LOGIN_WINDOW_SECONDS": bounded_setting("SOCIFY_LOGIN_WINDOW_SECONDS", 900, 60, 86400),
         "RATE_LIMIT_REAUTH_ATTEMPTS": bounded_setting("SOCIFY_REAUTH_ATTEMPTS", 5, 1, 100, zero_turns_off=True),
+        # Wrong MFA codes in a row, with no time window, after which the code step refuses until an administrator resets it.
+        "MFA_LOCK_ATTEMPTS": bounded_setting("SOCIFY_MFA_LOCK_ATTEMPTS", 10, 3, 1000, zero_turns_off=True),
+        # Managers and administrators without MFA reach only the MFA set-up until they enrol (socify.account_policy).
+        # Off by default: turning it on sends every such account through enrolment at its next request, so the operator
+        # chooses it knowingly; production logs a warning while it is off (socify.log_startup_notices).
+        "REQUIRE_MFA_FOR_MANAGERS": _boolean("SOCIFY_REQUIRE_MFA_FOR_MANAGERS", False),
         "EGRESS_ENABLED": _boolean("SOCIFY_EGRESS_ENABLED", False),
         "INTAKE_GROUP_SECONDS": bounded_setting("SOCIFY_INTAKE_GROUP_SECONDS", 3600, 0, 86400),
-        "OUTBOX_DATABASE": os.environ.get("SOCIFY_OUTBOX_DATABASE", str(Path(database).with_name("outbox.db"))),
+        "OUTBOX_DATABASE": outbox_database_path(database),
         "REAUTH_REVOKE_SESSION": _boolean("SOCIFY_REAUTH_REVOKE_SESSION", True),
         **ai_settings(),
         "CONTAINMENT_CONNECTORS": containment_catalog(),
@@ -151,14 +199,16 @@ def enrichment_keys() -> dict[str, str]:
 
 
 def containment_catalog() -> dict[str, dict[str, Any]]:
-    """Connectors the operator declared (names, kinds and the actions each can run); never their credentials.
+    """Connectors the operator declared (names, kinds, the actions each can run and the teams each is bound to, None for
+    none); never their credentials.
 
     A Wazuh connector's actions follow from its commands, which only the egress service reads. Where this process does
     not see them (the app container), the declaration must list the actions (``name:wazuh:action+action``); a Wazuh
     connector offering nothing would otherwise appear switched on and do nothing, so startup stops with the fix instead."""
-    from .containment.connectors import catalog, supported
+    from .containment.connectors import bindings, catalog, supported
 
-    result = {name: {"kind": kind, "actions": supported(kind, name=name)} for name, kind in catalog().items()}
+    teams = bindings()
+    result = {name: {"kind": kind, "actions": supported(kind, name=name), "teams": teams[name]} for name, kind in catalog().items()}
     for name, entry in result.items():
         if entry["kind"] == "wazuh" and not entry["actions"]:
             raise RuntimeError(
@@ -205,6 +255,8 @@ class BackupSettings:
     interval_hours: float
     keep: int
     key: str | None
+    # The outbox database (outbox_database_path), copied in the same run when the file exists; None copies no outbox.
+    outbox: str | None = None
 
 
 def backup_settings() -> BackupSettings:
@@ -212,22 +264,20 @@ def backup_settings() -> BackupSettings:
 
     The backup key is separate from the credential key: losing one never exposes or locks the other.
     """
-    try:
-        interval = float(os.environ.get("SOCIFY_BACKUP_INTERVAL_HOURS", "24"))
-    except ValueError:
-        interval = -1.0
-    if not 1 <= interval <= 720:
-        raise RuntimeError("SOCIFY_BACKUP_INTERVAL_HOURS must be between 1 and 720")
+    # Read like every other number: ASCII whole hours, and an empty value means the default.
+    interval = float(bounded_setting("SOCIFY_BACKUP_INTERVAL_HOURS", 24, 1, 720))
     keep = bounded_setting("SOCIFY_BACKUP_KEEP", 14, 1, 1000)
-    key = os.environ.get("SOCIFY_BACKUP_KEY", "").strip() or None
+    key = (secret_setting("SOCIFY_BACKUP_KEY") or "").strip() or None
     if key is not None and len(key) < 32:
         raise RuntimeError("SOCIFY_BACKUP_KEY must be at least 32 characters; leave it unset to keep backups unencrypted")
+    database = os.environ.get("SOCIFY_DATABASE", str(Path.cwd() / "socify.db"))
     return BackupSettings(
-        database=os.environ.get("SOCIFY_DATABASE", str(Path.cwd() / "socify.db")),
+        database=database,
         directory=os.environ.get("SOCIFY_BACKUP_DIR", "/backups"),
         interval_hours=interval,
         keep=keep,
         key=key,
+        outbox=outbox_database_path(database),
     )
 
 
@@ -239,8 +289,6 @@ class EgressSettings:
     webhook_secrets: dict[str, str]
     max_attempts: int
     smtp: dict[str, object]
-    relay_token: str | None
-    relay_port: int
     connectors: dict[str, Any] = field(default_factory=dict)
     enrichment_keys: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -271,9 +319,6 @@ def egress_settings() -> EgressSettings:
         "sender": os.environ.get("SOCIFY_SMTP_FROM", "").strip(),
         "tls": tls,
     }
-    relay_token = os.environ.get("SOCIFY_EGRESS_TOKEN", "").strip() or None
-    if relay_token is not None and len(relay_token) < 32:
-        raise RuntimeError("SOCIFY_EGRESS_TOKEN must be at least 32 characters; leave it unset to keep the relay off")
     return EgressSettings(
         outbox=os.environ.get("SOCIFY_OUTBOX_DATABASE", "/outbox/outbox.db"),
         allowlist=allowlist,
@@ -281,8 +326,6 @@ def egress_settings() -> EgressSettings:
         webhook_secrets=secrets_by_name,
         max_attempts=max_attempts,
         smtp=smtp,
-        relay_token=relay_token,
-        relay_port=bounded_setting("SOCIFY_EGRESS_RELAY_PORT", 8081, 1, 65535),
         connectors=connector_configs(),
         enrichment_keys=enrichment_keys(),
     )

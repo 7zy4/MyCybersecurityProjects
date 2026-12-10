@@ -17,6 +17,8 @@ def test_real_demo_scope_review_roles_and_visual_matrix(tmp_path):
     directory = tmp_path / "demo"
     manifest = provision(directory)
     accounts = json.loads((directory / "accounts.json").read_text())
+    # The journey starts as the manager: the team administrator comes first in the file.
+    manager = next(account for account in accounts if account["email"] == "manager@socify.test")
     keys = dict(line.split("=", 1) for line in (directory / "runtime.env").read_text().splitlines())
     app = create_app(
         {
@@ -48,8 +50,8 @@ def test_real_demo_scope_review_roles_and_visual_matrix(tmp_path):
                 assert page.get_by_text("Unable to load workspace", exact=True).count() == 0
 
             page.goto(root + "/login")
-            page.locator("input[name=email]").fill(accounts[0]["email"])
-            page.locator("input[name=password]").fill(accounts[0]["password"])
+            page.locator("input[name=email]").fill(manager["email"])
+            page.locator("input[name=password]").fill(manager["password"])
             page.locator("button[type=submit]").click()
             page.wait_for_url("**/cases")
             loaded()
@@ -104,6 +106,7 @@ def test_real_demo_scope_review_roles_and_visual_matrix(tmp_path):
             loaded()
             assert "Invoice" in page.locator("#workspace").inner_text()
             page.locator("[data-investigation-context] select").select_option(str(related))
+            page.locator("[data-open-active-case]").click()
             page.wait_for_url(f"**/cases/{related}")
             loaded()
             page.goto(root + f"/cases/{pending}")

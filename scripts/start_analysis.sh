@@ -14,14 +14,21 @@ analysis_image=${SOCIFY_ANALYSIS_IMAGE:-socify-analysis}
 # Refresh a rebuilt backend only when its existing IPC directory matches.
 export SOCIFY_ANALYSIS_REFRESH_IMAGE=${SOCIFY_ANALYSIS_REFRESH_IMAGE:-1}
 analysis_expected="$(docker image inspect --format '{{.Id}}' "$analysis_image")"
+# The report budgets the server and the case worker were started with: the service must enforce the same ones, as
+# docker-compose.yml sets them alike on socify, autopsy-worker and analysis. Unset, the service keeps its defaults.
+analysis_budgets="$(for name in SOCIFY_ANALYSIS_TIMEOUT_SECONDS SOCIFY_ANALYSIS_CPU_SECONDS; do
+  if [[ -n "${!name:-}" ]]; then printf '%s=%s\n' "$name" "${!name}"; fi
+done | sort)"
 if docker container inspect "$analysis_container" >/dev/null 2>&1; then
   analysis_actual="$(docker container inspect --format '{{.Image}}' "$analysis_container")"
   analysis_mount="$(docker container inspect --format '{{range .Mounts}}{{if eq .Destination "/analysis-ipc"}}{{.Source}}{{end}}{{end}}' "$analysis_container")"
+  analysis_running_budgets="$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$analysis_container" \
+    | { grep -E '^SOCIFY_ANALYSIS_(TIMEOUT|CPU)_SECONDS=' || true; } | sort)"
   if [[ "$analysis_mount" != "$analysis_directory" ]]; then
     printf '%s\n' 'Existing development backend differs; inspect it before replacement.' >&2
     exit 1
   fi
-  if [[ "$analysis_actual" != "$analysis_expected" ]]; then
+  if [[ "$analysis_actual" != "$analysis_expected" || "$analysis_running_budgets" != "$analysis_budgets" ]]; then
     if [[ "${SOCIFY_ANALYSIS_REFRESH_IMAGE:-0}" != 1 ]]; then
       printf '%s\n' 'Existing development backend differs; inspect it before replacement.' >&2
       exit 1
@@ -30,9 +37,15 @@ if docker container inspect "$analysis_container" >/dev/null 2>&1; then
     docker stop --time 30 "$analysis_container" >/dev/null
     docker rm "$analysis_container" >/dev/null
   elif [[ "$(docker container inspect --format '{{.State.Running}}' "$analysis_container")" == true ]]; then
-    test -S "$analysis_directory/analysis.sock"
-    printf '%s\n' "$analysis_directory/analysis.sock"
-    exit 0
+    if [[ -S "$analysis_directory/analysis.sock" ]]; then
+      printf '%s\n' "$analysis_directory/analysis.sock"
+      exit 0
+    fi
+    # Running, but its socket is gone (the IPC directory was removed or emptied): nothing can reach it, so it is
+    # replaced as a stale one is, in the same directory.
+    printf '%s\n' "Replacing development analysis container: $analysis_container (its socket $analysis_directory/analysis.sock is missing)." >&2
+    docker stop --time 30 "$analysis_container" >/dev/null
+    docker rm "$analysis_container" >/dev/null
   else
     docker rm "$analysis_container" >/dev/null
   fi
@@ -56,7 +69,9 @@ if [[ -e "$analysis_directory/analysis.sock" && ! -S "$analysis_directory/analys
   exit 1
 fi
 rm -f "$analysis_directory/analysis.sock"
-docker run --detach --init --name "$analysis_container" --no-healthcheck --network none --read-only --cap-drop ALL --security-opt no-new-privileges --group-add "$(id -g)" --memory 2g --pids-limit 32 --tmpfs /tmp:size=128m,noexec,nosuid,nodev --mount "type=bind,source=${analysis_directory},target=/analysis-ipc" "$analysis_image" >/dev/null
+docker run --detach --init --name "$analysis_container" --no-healthcheck --network none --read-only --cap-drop ALL --security-opt no-new-privileges --group-add "$(id -g)" --memory 2g --pids-limit 32 --tmpfs /tmp:size=128m,noexec,nosuid,nodev --mount "type=bind,source=${analysis_directory},target=/analysis-ipc" \
+  ${SOCIFY_ANALYSIS_TIMEOUT_SECONDS:+--env "SOCIFY_ANALYSIS_TIMEOUT_SECONDS=$SOCIFY_ANALYSIS_TIMEOUT_SECONDS"} \
+  ${SOCIFY_ANALYSIS_CPU_SECONDS:+--env "SOCIFY_ANALYSIS_CPU_SECONDS=$SOCIFY_ANALYSIS_CPU_SECONDS"} "$analysis_image" >/dev/null
 for attempt in $(seq 1 30); do
   if test -S "$analysis_directory/analysis.sock" && test -f "$analysis_directory/analysis.lock"; then
     chmod 550 "$analysis_directory"

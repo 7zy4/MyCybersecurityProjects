@@ -185,6 +185,118 @@ def test_deadlines_run_from_the_clock_start_and_gates_stop_them(client, login_as
     assert custody == ["regulatory_gate_recorded"] * 4
 
 
+def test_an_unset_clock_stays_empty_and_the_deadlines_run_from_the_creation_time_marked_as_assumed(client, login_as, autopsy_case, database):
+    login_as("soc_manager")
+    _settings(client)
+    database.execute("UPDATE incident_cases SET severity = 'high', created_at = ? WHERE id = ?", (_iso(utc_now() - timedelta(minutes=50)), autopsy_case))
+    database.commit()
+    created = database.execute("SELECT created_at FROM incident_cases WHERE id = ?", (autopsy_case,)).fetchone()[0]
+    login_as("analyst")
+    view = client.get(f"/api/cases/{autopsy_case}/compliance").json
+    assert view["clock_started_at"] is None and view["clock_basis"] == "case_created" and view["clock_effective_at"] == created
+    items = {(item["regulator"], item["step"]): item for item in view["deadlines"]}
+    assert items[("sama", "initial")]["status"] == "overdue" and items[("sama", "initial")]["due_at"] == _iso(
+        compliance.parse_timestamp(created) + timedelta(minutes=30)
+    )
+    # Another change stores the record, and the clock start stays empty.
+    saved = client.put(f"/api/cases/{autopsy_case}/compliance", json={"version": view["version"], "figures": {"currency": "SAR"}}).json
+    assert saved["clock_started_at"] is None and saved["clock_basis"] == "case_created"
+    assert database.execute("SELECT clock_started_at FROM case_compliance WHERE case_id = ?", (autopsy_case,)).fetchone()[0] is None
+    # A record stored before the start was kept empty holds the creation time it was filled with: read as not recorded.
+    database.execute("UPDATE case_compliance SET clock_started_at = ? WHERE case_id = ?", (created, autopsy_case))
+    database.commit()
+    assert client.get(f"/api/cases/{autopsy_case}/compliance").json["clock_basis"] == "case_created"
+    started = utc_now() - timedelta(minutes=70)
+    moved = client.put(
+        f"/api/cases/{autopsy_case}/compliance", json={"version": saved["version"], "clock_started_at": _iso(started), "reason": "Detected by the SIEM"}
+    ).json
+    assert moved["clock_started_at"] == _iso(started) and moved["clock_effective_at"] == _iso(started) and moved["clock_basis"] == "recorded"
+    # The report snapshot keeps the raw value and its basis.
+    with client.application.test_request_context():
+        case = database.execute("SELECT * FROM incident_cases WHERE id = ?", (autopsy_case,)).fetchone()
+        snapshot = compliance.report_view(case)
+    assert snapshot["clock_started_at"] == _iso(started) and snapshot["clock_basis"] == "recorded"
+
+
+def test_a_regulatory_step_dated_before_the_clock_start_is_refused(client, login_as, autopsy_case, database):
+    login_as("soc_manager")
+    _settings(client)
+    started = utc_now() - timedelta(hours=2)
+    database.execute("UPDATE incident_cases SET severity = 'high', created_at = ? WHERE id = ?", (_iso(started), autopsy_case))
+    database.commit()
+    login_as("analyst")
+    gates = f"/api/cases/{autopsy_case}/compliance/gates"
+    # Years before the incident, and just past the tolerance: refused, and nothing is recorded.
+    for moment in (started - timedelta(days=3 * 365), started - compliance.STEP_BEFORE_CLOCK_TOLERANCE - timedelta(minutes=1)):
+        refused = client.post(gates, json={"gate": "nca_initial_notification", "occurred_at": _iso(moment)})
+        assert refused.status_code == 422 and refused.json["error"]["code"] == "INVALID_REGULATORY_GATE"
+        assert "قبل بدء العد" in refused.json["error"]["message"]
+    assert database.execute("SELECT COUNT(*) FROM regulatory_gates WHERE case_id = ?", (autopsy_case,)).fetchone()[0] == 0
+    # Within the tolerance, at the start and after it: accepted.
+    for gate, moment in (
+        ("nca_initial_notification", started - compliance.STEP_BEFORE_CLOCK_TOLERANCE + timedelta(seconds=30)),
+        ("sama_it_risk_notified", started),
+        ("nca_detailed_report", started + timedelta(minutes=10)),
+    ):
+        assert client.post(gates, json={"gate": gate, "occurred_at": _iso(moment)}).status_code == 201, gate
+    # A recorded clock start moves the limit with it.
+    view = client.get(f"/api/cases/{autopsy_case}/compliance").json
+    earlier = started - timedelta(days=1)
+    client.put(
+        f"/api/cases/{autopsy_case}/compliance", json={"version": view["version"], "clock_started_at": _iso(earlier), "reason": "Detection was a day earlier"}
+    )
+    assert client.post(gates, json={"gate": "sama_formal_report", "occurred_at": _iso(earlier + timedelta(hours=1))}).status_code == 201
+
+
+def test_a_clock_start_after_a_recorded_step_is_refused(client, login_as, autopsy_case, database):
+    login_as("soc_manager")
+    _settings(client)
+    created = utc_now() - timedelta(hours=3)
+    database.execute("UPDATE incident_cases SET severity = 'high', created_at = ? WHERE id = ?", (_iso(created), autopsy_case))
+    database.commit()
+    login_as("analyst")
+    step = created + timedelta(minutes=20)
+    assert client.post(f"/api/cases/{autopsy_case}/compliance/gates", json={"gate": "nca_initial_notification", "occurred_at": _iso(step)}).status_code == 201
+    view = client.get(f"/api/cases/{autopsy_case}/compliance").json
+
+    def move(moment):
+        return client.put(
+            f"/api/cases/{autopsy_case}/compliance", json={"version": view["version"], "clock_started_at": _iso(moment), "reason": "Detected by the SIEM"}
+        )
+
+    # Past the recorded step by more than the tolerance: refused, and the record does not change.
+    refused = move(step + compliance.STEP_BEFORE_CLOCK_TOLERANCE + timedelta(minutes=1))
+    assert refused.status_code == 422 and refused.json["error"]["code"] == "INVALID_CASE_COMPLIANCE"
+    assert "بعد خطوة تنظيمية مسجلة" in refused.json["error"]["message"]
+    assert client.get(f"/api/cases/{autopsy_case}/compliance").json["version"] == view["version"]
+    # Within the tolerance of the step: accepted.
+    accepted = move(step + compliance.STEP_BEFORE_CLOCK_TOLERANCE - timedelta(seconds=30))
+    assert accepted.status_code == 200 and accepted.json["clock_basis"] == "recorded"
+
+
+def test_an_edit_that_does_not_set_the_clock_keeps_the_stored_value(client, login_as, autopsy_case, database):
+    login_as("soc_manager")
+    _settings(client)
+    database.execute("UPDATE incident_cases SET severity = 'high' WHERE id = ?", (autopsy_case,))
+    database.commit()
+    created = database.execute("SELECT created_at FROM incident_cases WHERE id = ?", (autopsy_case,)).fetchone()[0]
+    login_as("analyst")
+    view = client.get(f"/api/cases/{autopsy_case}/compliance").json
+    saved = client.put(f"/api/cases/{autopsy_case}/compliance", json={"version": view["version"], "regulators": ["nca"]}).json
+    # A record written before the start was kept empty holds the creation time.
+    database.execute("UPDATE case_compliance SET clock_started_at = ? WHERE case_id = ?", (created, autopsy_case))
+    database.commit()
+    answer = client.put(f"/api/cases/{autopsy_case}/compliance", json={"version": saved["version"], "regulators": ["nca", "sama"]})
+    assert answer.status_code == 200 and answer.json["regulators"] == ["nca", "sama"]
+    # The view still reads it as assumed; the stored value and what the custody entry records are left as they were.
+    assert answer.json["clock_started_at"] is None and answer.json["clock_basis"] == "case_created"
+    assert database.execute("SELECT clock_started_at FROM case_compliance WHERE case_id = ?", (autopsy_case,)).fetchone()[0] == created
+    entry = database.execute(
+        "SELECT details FROM autopsy_custody WHERE case_id = ? AND action = 'compliance_updated' ORDER BY id DESC LIMIT 1", (autopsy_case,)
+    )
+    assert json.loads(entry.fetchone()[0])["clock_started_at"] == created
+
+
 def test_a_low_incident_does_not_start_the_sama_notification_clock_and_unapplied_regulators_refuse_gates(client, login_as, autopsy_case, database):
     login_as("soc_manager")
     _settings(client, regulators=("sama",))
@@ -223,9 +335,11 @@ def test_a_manager_imports_a_framework_from_its_official_text(client, login_as):
 
 
 @pytest.mark.parametrize("language", ["ar", "en"])
-def test_regulatory_report_templates_render_from_the_case_and_its_compliance(client, login_as, autopsy_case, database, language):
+def test_regulatory_report_templates_render_from_the_case_and_its_compliance(app, client, login_as, autopsy_case, database, language):
     from socify.autopsy_report_render import render_docx, render_html
 
+    # Six reports are asked for while no worker prepares any of them.
+    app.config.update(REPORT_JOBS_PER_PERSON=10)
     login_as("soc_manager")
     _settings(client)
     database.execute("UPDATE incident_cases SET severity = 'high', title_en = 'Invoice phishing' WHERE id = ?", (autopsy_case,))
@@ -269,11 +383,29 @@ def test_regulatory_report_templates_render_from_the_case_and_its_compliance(cli
         assert headings[0 if language == "ar" else 1] in html and created.json["sha256"] in html
         assert f'lang="{language}" dir="{"rtl" if language == "ar" else "ltr"}"' in html
         assert render_docx(snapshot)[:2] == b"PK"
+        # No clock start was recorded: every deadline table says the deadlines run from the case creation time.
+        assert snapshot["compliance"]["clock_basis"] == "case_created"
+        assert ASSUMED_CLOCK_NOTE[language] in html
         if template == "nca_notification":
             assert "invoice-update.example" in html and "HSN-2026-00412" in html and "2-13-3-3" in html
         if template == "sama_formal":
             assert "12,000.50 SAR" in html and "85,000.00 SAR" in html and "FIN-WS-07" in html
             assert ("مُنحت" if language == "ar" else "Granted") in html
+    # Once a clock start is recorded the deadlines run from it, and the note is gone.
+    view = client.get(f"{base}/compliance").json
+    started = _iso(utc_now() - timedelta(minutes=10))
+    moved = client.put(f"{base}/compliance", json={"version": view["version"], "clock_started_at": started, "reason": "Detected by the SIEM"})
+    assert moved.status_code == 200, moved.json
+    for template in expected:
+        created = client.post(f"{base}/reports", json={"version": client.get(base).json["version"], "template": template, "language": language})
+        snapshot = client.get(f"{base}/reports/{created.json['id']}").json["payload"]
+        assert snapshot["compliance"]["clock_basis"] == "recorded" and ASSUMED_CLOCK_NOTE[language] not in render_html(snapshot)
+
+
+ASSUMED_CLOCK_NOTE = {
+    "ar": "تُحسب المهل من وقت إنشاء القضية لأنه لم يُسجل وقت بدء العد.",
+    "en": "Deadlines are counted from the case creation time because no clock start was recorded.",
+}
 
 
 VALID_CATALOG = {
@@ -381,3 +513,109 @@ def test_any_json_value_in_any_catalogue_field_is_refused_or_accepted_never_a_cr
             compliance.validate_catalog(document)
 
     check()
+
+
+def test_the_deadline_view_reads_the_oldest_cases_that_can_have_deadlines_and_says_when_it_stops(client, login_as, monkeypatch):
+    login_as("soc_manager")
+    _settings(client)
+
+    def case(title, severity):
+        made = client.post("/api/cases", json={"title": title, "severity": severity})
+        assert made.status_code == 201, made.json
+        return made.json["id"]
+
+    quiet = case("Low severity, no regulator", "low")
+    oldest, middle, newest = (case(f"Severe case {index}", "high") for index in range(3))
+    monkeypatch.setattr(compliance, "DEADLINE_CASES", 2)
+    answer = client.get("/api/compliance/deadlines").json
+    assert {item["case_id"] for item in answer["items"]} == {oldest, middle} and answer["truncated"] is True
+    assert quiet not in {item["case_id"] for item in answer["items"]} and newest not in {item["case_id"] for item in answer["items"]}
+    monkeypatch.setattr(compliance, "DEADLINE_CASES", 300)
+    assert client.get("/api/compliance/deadlines").json["truncated"] is False
+
+
+def test_a_regulator_named_twice_is_stored_once(client, login_as, autopsy_case):
+    login_as("soc_manager")
+    _settings(client)
+    view = client.get(f"/api/cases/{autopsy_case}/compliance").json
+    saved = client.put(f"/api/cases/{autopsy_case}/compliance", json={"version": view["version"], "regulators": ["nca", "nca", "sama"]})
+    assert saved.status_code == 200, saved.json
+    assert saved.json["regulators"] == ["nca", "sama"]
+    steps = [(item["regulator"], item["step"]) for item in saved.json["deadlines"]]
+    assert len(steps) == len(set(steps))
+
+
+def _import_catalog(client, document):
+    return client.post(
+        "/api/compliance/catalogs", data={"file": (io.BytesIO(json.dumps(document).encode()), "catalog.json")}, content_type="multipart/form-data"
+    )
+
+
+def test_a_new_catalogue_edition_that_drops_a_kept_control_keeps_it_on_the_case_marked(app, client, login_as, autopsy_case, database):
+    from socify.autopsy_report_render import render_html
+
+    login_as("soc_manager")
+    assert _import_catalog(client, VALID_CATALOG).status_code == 201
+    base = f"/api/cases/{autopsy_case}"
+    view = client.get(f"{base}/compliance").json
+    kept = client.put(
+        f"{base}/compliance",
+        json={"version": view["version"], "controls": [{"catalog": "team-std", "id": "1-1", "source": "manual", "reason": "Mail gateway"}]},
+    )
+    assert kept.status_code == 200, kept.json
+    edition = {**VALID_CATALOG, "controls": VALID_CATALOG["controls"][:1]}
+    imported = _import_catalog(client, edition)
+    assert imported.status_code == 201, imported.json
+    assert (imported.json["cases_affected"], imported.json["controls_removed"]) == (1, 1)
+    details = json.loads(
+        database.execute("SELECT details FROM security_audit_logs WHERE resource_type = 'compliance_catalog' ORDER BY id DESC LIMIT 1").fetchone()[0]
+    )
+    assert (details["cases_affected"], details["controls_removed"]) == (1, 1)
+    # Shown with what the case recorded, marked, and carried by the server on a save that does not name it.
+    view = client.get(f"{base}/compliance").json
+    (orphan,) = [item for item in view["controls"] if item["id"] == "1-1"]
+    assert orphan["in_catalog"] is False and orphan["code"] == "STD-1:2026" and orphan["reason"] == "Mail gateway" and orphan["text"] is None
+    assert all(item["in_catalog"] for item in view["controls"] if item["id"] != "1-1")
+    saved = client.put(f"{base}/compliance", json={"version": view["version"], "controls": []})
+    assert saved.status_code == 200, saved.json
+    assert [(item["id"], item["in_catalog"]) for item in saved.json["controls"]] == [("1-1", False)]
+    # A regulatory report lists it with the same mark.
+    created = client.post(f"{base}/reports", json={"version": client.get(base).json["version"], "template": "nca_notification", "language": "en"})
+    assert created.status_code == 202, created.json
+    html = render_html(client.get(f"{base}/reports/{created.json['id']}").json["payload"])
+    assert "STD-1:2026 1-1" in html and "No longer in the catalog" in html
+    # No other case can take it on, and only such a control can be removed by name.
+    other = client.post("/api/cases", json={"title": "Second review", "reason": "alert_review", "objective": "Check the second mailbox"})
+    assert other.status_code == 201, other.json
+    refused = client.put(f"/api/cases/{other.json['id']}/compliance", json={"version": 0, "controls": [{"catalog": "team-std", "id": "1-1"}]})
+    assert refused.status_code == 422 and refused.json["error"]["code"] == "INVALID_CASE_COMPLIANCE"
+    version = saved.json["version"]
+    known = client.put(f"{base}/compliance", json={"version": version, "removed_controls": [{"catalog": "team-std", "id": "1"}]})
+    assert known.status_code == 422 and known.json["error"]["code"] == "INVALID_CASE_COMPLIANCE"
+    removed = client.put(f"{base}/compliance", json={"version": version, "removed_controls": [{"catalog": "team-std", "id": "1-1"}]})
+    assert removed.status_code == 200, removed.json
+    assert removed.json["controls"] == []
+
+
+@pytest.mark.parametrize("status", ["closed", "cancelled", "false_positive"])
+def test_a_closed_case_takes_only_its_closure_reports(client, login_as, autopsy_case, database, status):
+    login_as("soc_manager")
+    _settings(client)
+    database.execute("UPDATE incident_cases SET severity = 'high', status = ? WHERE id = ?", (status, autopsy_case))
+    database.commit()
+    login_as("analyst")
+    base = f"/api/cases/{autopsy_case}/compliance"
+    view = client.get(base).json
+    assert view["can_update"] is False and view["can_record_closure"] is (status == "closed")
+    step = client.post(base + "/gates", json={"gate": "nca_initial_notification"})
+    assert step.status_code == 409 and step.json["error"]["code"] == "CASE_CLOSED"
+    closure = client.post(base + "/gates", json={"gate": "nca_closure_report"})
+    if status == "closed":
+        assert closure.status_code == 201, closure.json
+        assert closure.json["gates"]["nca_closure_report"]["recorded_by_name"]
+        assert (
+            database.execute("SELECT COUNT(*) FROM autopsy_custody WHERE case_id = ? AND action = 'regulatory_gate_recorded'", (autopsy_case,)).fetchone()[0]
+            == 1
+        )
+    else:
+        assert closure.status_code == 409 and closure.json["error"]["code"] == "CASE_CLOSED"

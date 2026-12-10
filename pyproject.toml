@@ -2,7 +2,11 @@
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra --strict-markers -m 'not e2e'"
-markers = ["e2e: browser end-to-end tests", "performance: deterministic local benchmark tests"]
+markers = [
+    "e2e: browser end-to-end tests",
+    "performance: deterministic local benchmark tests",
+    "documentation: reads the published documents; the documentation workflow also runs these on pushes that change only documents",
+]
 
 [tool.coverage.run]
 branch = true

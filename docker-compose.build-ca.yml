@@ -1,0 +1,39 @@
+# Builds behind a proxy that re-signs TLS (docs/operations.md, "شهادة بناء مؤسسية"). Every image of
+# docker-compose.yml takes the site's CA bundle as the build secret build_ca, which each download step of the Dockerfile
+# trusts. Give the public certificate bundle only, never a private key or proxy credentials; a secret is mounted for
+# the build steps alone and is kept in no image layer.
+#   SOCIFY_BUILD_CA=/path/to/trusted-ca-bundle.pem docker compose -f docker-compose.yml -f docker-compose.build-ca.yml build
+# Then start the stack as usual (docker compose up -d, with your other overlays and profiles): the images are built.
+# scripts/analysis_image.py (the demo and the Codespace launcher) reads the same SOCIFY_BUILD_CA.
+services:
+  ingress:
+    build:
+      secrets: [build_ca]
+  migrate:
+    build:
+      secrets: [build_ca]
+  socify:
+    build:
+      secrets: [build_ca]
+  autopsy-worker:
+    build:
+      secrets: [build_ca]
+  ai-worker:
+    build:
+      secrets: [build_ca]
+  analysis:
+    build:
+      secrets: [build_ca]
+  import-worker:
+    build:
+      secrets: [build_ca]
+  backup:
+    build:
+      secrets: [build_ca]
+  egress:
+    build:
+      secrets: [build_ca]
+
+secrets:
+  build_ca:
+    file: ${SOCIFY_BUILD_CA:?set SOCIFY_BUILD_CA to the path of the CA bundle}

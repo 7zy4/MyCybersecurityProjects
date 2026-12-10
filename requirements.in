@@ -7,6 +7,8 @@ defusedxml==0.7.1
 python-evtx==0.8.1
 gunicorn==27.0.1
 weasyprint==70.0
+# Pillow is imported directly to decode team logos (socify/report_brand.py), not only through WeasyPrint.
+pillow==13.0.0
 python-docx==1.2.0
 dpkt==1.9.8
 PyYAML==6.0.3

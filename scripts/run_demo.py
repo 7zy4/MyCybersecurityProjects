@@ -29,6 +29,9 @@ def run(directory, host, port):
             "DATABASE": str(directory / "socify.db"),
             "ENV_NAME": "development",
             "DEMO_MODE": True,
+            # The synthetic demo's accounts sign in with the passwords saved in accounts.json; the server-wide MFA requirement is
+            # for real deployments and stays off in this development-only demo whatever the environment says.
+            "REQUIRE_MFA_FOR_MANAGERS": False,
             "REQUIRE_CASE_APPROVAL": True,
             "REQUIRE_INVESTIGATION_SELECTION": True,
             "SECRET_KEY": keys["SOCIFY_SECRET_KEY"],

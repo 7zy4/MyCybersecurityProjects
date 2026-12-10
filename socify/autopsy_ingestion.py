@@ -1,5 +1,6 @@
 import csv
 import io
+import ipaddress
 import json
 import re
 from collections.abc import Iterator
@@ -8,9 +9,10 @@ from typing import Any
 from flask import Blueprint, Response, current_app, g, jsonify, request, stream_with_context
 from werkzeug.utils import secure_filename
 
+from .api_contract import answers, array, boolean, form, identifier, integer, query, request_body, text
 from .api_tokens import accepts_token
-from .autopsy_domain import custody, normalize_indicator, touch_case
-from .autopsy_pipeline import activate_import, event_visible, job_visible, visibility_sql
+from .autopsy_domain import custody, touch_case
+from .autopsy_pipeline import activate_import, event_visible, job_visible, job_visible_sql, visibility_sql
 from .case_counts import cached_case_count, consistent_read, read_snapshot
 from .case_policy import ANY_METHOD, case_policy
 from .cases import _attach_event, _case_row
@@ -18,13 +20,23 @@ from .chronology_time import sql_utc_key, utc_key
 from .db import connect_readonly, get_db, transaction
 from .events import _event_view
 from .file_names import attachment_disposition
-from .ingestion import _job_content, _job_view, cancel_import, create_import, preview_import, resume_import
+from .ingestion import IMPORT_FIELDS, IMPORT_FORM_FIELDS, _job_content, _job_view, cancel_import, create_import, preview_import, resume_import
 from .security import actor_id, current_user, error_response, has_permission, require_permission
 from .timeutils import iso_now
 from .validation import ValidationError, public_error_message
 
 autopsy_ingestion_api = Blueprint("autopsy_ingestion", __name__)
 SEARCH_COUNT_LIMIT = 10000
+# Import batches a page of a case's import list holds at most (the default page size too).
+IMPORT_PAGE = 100
+# The filters log_query reads, published by every view that reads the case's logs through it.
+LOG_FILTERS = {
+    "q": text(200, description="Words to find in the logs, or one IP address matched exactly"),
+    "severity": text(choices=("critical", "high", "medium", "low")),
+    "start": text(description="Logs at or after this time (ISO 8601)"),
+    "end": text(description="Logs at or before this time (ISO 8601)"),
+    "job_id": identifier(description="One import batch of the case; the case's active logs when absent"),
+}
 FTS_PREDICATE = "autopsy_log_search MATCH ?"
 IP_PREDICATE = "EXISTS (SELECT 1 FROM security_events ip_event WHERE ip_event.id=ce.event_id AND (socify_log_ip(ip_event.source_ip)=? OR socify_log_ip(ip_event.destination_ip)=?))"
 
@@ -50,7 +62,9 @@ def _job_for_case(case_id: int, job_id: int):
 
 @autopsy_ingestion_api.post("/api/cases/<int:case_id>/imports/preview")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 404, 422)
 @require_permission("evidence.add")
+@request_body(IMPORT_FIELDS, form(IMPORT_FORM_FIELDS, required=("file",)), required=("content",))
 def case_import_preview(case_id: int):
     if not _case_row(case_id):
         return error_response("CASE_NOT_FOUND", "القضية غير متاحة", 404)
@@ -58,9 +72,12 @@ def case_import_preview(case_id: int):
 
 
 @autopsy_ingestion_api.post("/api/cases/<int:case_id>/imports")
+@answers(200, 201, 202, 404, 413, 422, 429)
+@query({"defer": text(description="1 hands the import to the import worker instead of running it in this request")})
 @accepts_token("cases:write")
 @case_policy(batch_member=ANY_METHOD)
 @require_permission("evidence.add")
+@request_body(IMPORT_FIELDS, form(IMPORT_FORM_FIELDS, required=("file",)), required=("content",))
 def case_import_create(case_id: int):
     if not _case_row(case_id):
         return error_response("CASE_NOT_FOUND", "القضية غير متاحة", 404)
@@ -68,18 +85,39 @@ def case_import_create(case_id: int):
 
 
 @autopsy_ingestion_api.get("/api/cases/<int:case_id>/imports")
+@answers(200, 404, 422)
+@query({"page": integer(1, 1000000, default=1), "page_size": integer(1, IMPORT_PAGE, default=IMPORT_PAGE)})
 @accepts_token("cases:read")
 @case_policy(batch_member=ANY_METHOD)
 @require_permission("cases.read")
 def case_import_list(case_id: int):
     if not _case_row(case_id):
         return error_response("CASE_NOT_FOUND", "القضية غير متاحة", 404)
-    rows = get_db().execute("SELECT * FROM ingestion_jobs WHERE case_id = ? ORDER BY id DESC LIMIT 100", (case_id,)).fetchall()
-    return jsonify({"items": [import_view(row) for row in rows if job_visible(row["id"])]})
+    try:
+        page = int(request.args.get("page", 1))
+        page_size = int(request.args.get("page_size", IMPORT_PAGE))
+        if not 1 <= page <= 1000000 or not 1 <= page_size <= IMPORT_PAGE:
+            raise ValueError
+    except ValueError:
+        return error_response("INVALID_PAGINATION", "قيم الترقيم غير صالحة", 422)
+    # The batches the reader may open, counted and paged in the query: a list cut before it was filtered would hide
+    # visible batches beyond the cut, and one cut silently would hide every import older than the newest page.
+    visible, visible_args = job_visible_sql("j")
+    where = f"j.case_id = ? AND {visible}"
+    total = int(get_db().execute(f"SELECT COUNT(*) FROM ingestion_jobs j WHERE {where}", (case_id, *visible_args)).fetchone()[0])
+    rows = (
+        get_db()
+        .execute(
+            f"SELECT j.* FROM ingestion_jobs j WHERE {where} ORDER BY j.id DESC LIMIT ? OFFSET ?", (case_id, *visible_args, page_size, (page - 1) * page_size)
+        )
+        .fetchall()
+    )
+    return jsonify({"items": [import_view(row) for row in rows], "total": total, "page": page, "page_size": page_size, "has_more": page * page_size < total})
 
 
 @autopsy_ingestion_api.get("/api/cases/<int:case_id>/imports/<int:job_id>")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 404)
 @require_permission("cases.read")
 def case_import_detail(case_id: int, job_id: int):
     job = _job_for_case(case_id, job_id)
@@ -100,6 +138,7 @@ def case_import_detail(case_id: int, job_id: int):
 
 @autopsy_ingestion_api.post("/api/cases/<int:case_id>/imports/<int:job_id>/resume")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 202, 404, 409)
 @require_permission("evidence.add")
 def case_import_resume(case_id: int, job_id: int):
     if not _job_for_case(case_id, job_id):
@@ -109,6 +148,7 @@ def case_import_resume(case_id: int, job_id: int):
 
 @autopsy_ingestion_api.post("/api/cases/<int:case_id>/imports/<int:job_id>/cancel")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 404, 409)
 @require_permission("evidence.add")
 def case_import_cancel(case_id: int, job_id: int):
     if not _job_for_case(case_id, job_id):
@@ -118,12 +158,16 @@ def case_import_cancel(case_id: int, job_id: int):
 
 @autopsy_ingestion_api.post("/api/cases/<int:case_id>/imports/<int:job_id>/activate")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 404, 409, 422)
 @require_permission("cases.assign")
+@request_body(
+    {"version": integer(1, description="The case version the choice was made on"), "reason": text(1000, min_length=3)},
+    required=("version", "reason"),
+)
 def case_import_activate(case_id: int, job_id: int):
     data = request.get_json(silent=True)
     if (
         not isinstance(data, dict)
-        or set(data) != {"version", "reason"}
         or type(data.get("version")) is not int
         or not isinstance(data.get("reason"), str)
         or not 3 <= len(data["reason"].strip()) <= 1000
@@ -146,12 +190,20 @@ def case_import_activate(case_id: int, job_id: int):
 
 @autopsy_ingestion_api.put("/api/cases/<int:case_id>/imports/<int:job_id>/access")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 404, 422)
 @require_permission("cases.assign")
+@request_body(
+    {
+        "restricted": boolean(description="Only the members listed (and managers) see the batch"),
+        "members": array(identifier(), max_items=100, description="Active team members given the batch"),
+        "reason": text(1000, min_length=3),
+    },
+    required=("restricted", "members", "reason"),
+)
 def case_import_access(case_id: int, job_id: int):
     data = request.get_json(silent=True)
     if (
         not isinstance(data, dict)
-        or set(data) != {"restricted", "members", "reason"}
         or type(data.get("restricted")) is not bool
         or not isinstance(data.get("members"), list)
         or len(data["members"]) > 100
@@ -189,6 +241,7 @@ def case_import_access(case_id: int, job_id: int):
 
 @autopsy_ingestion_api.get("/api/cases/<int:case_id>/imports/<int:job_id>/original")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 404, 409)
 @require_permission("evidence.download")
 def original_import(case_id: int, job_id: int):
     job = _job_for_case(case_id, job_id)
@@ -211,8 +264,9 @@ def _canonical_log_ip(value):
     """Compare endpoint identities without rewriting the retained evidence."""
     if not isinstance(value, str):
         return None
+    # Read with its zone, if any (fe80::1%eth0): a log names the interface it saw, and two logs of the same endpoint match.
     try:
-        return normalize_indicator("ip", value.strip())
+        return str(ipaddress.ip_address(value.strip()))
     except ValueError:
         return None
 
@@ -296,6 +350,8 @@ def metadata_scope(where, args):
 
 @autopsy_ingestion_api.get("/api/cases/<int:case_id>/logs")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 404, 422)
+@query({**LOG_FILTERS, "page": integer(1, 1000000, default=1), "limit": integer(1, 100, default=50)})
 @require_permission("cases.read")
 @consistent_read
 def case_logs(case_id: int):
@@ -312,7 +368,10 @@ def case_logs(case_id: int):
     rows = (
         get_db()
         .execute(
-            f"WITH page AS MATERIALIZED (SELECT ce.event_id,ce.event_time FROM {source} WHERE {where} ORDER BY ce.event_time,ce.event_id LIMIT ? OFFSET ?) SELECT e.* FROM page JOIN security_events e ON e.id=page.event_id ORDER BY page.event_time,page.event_id",
+            # Ordered by the instant each time names: stored times leave a zero fraction out, so as text a whole second
+            # would sort after every fraction of that second.
+            f"WITH page AS MATERIALIZED (SELECT ce.event_id,{sql_utc_key('ce.event_time')} AS ordered_time FROM {source} WHERE {where} "
+            f"ORDER BY {sql_utc_key('ce.event_time')},ce.event_id LIMIT ? OFFSET ?) SELECT e.* FROM page JOIN security_events e ON e.id=page.event_id ORDER BY page.ordered_time,page.event_id",
             (*args, limit + 1, (page - 1) * limit),
         )
         .fetchall()
@@ -331,6 +390,8 @@ def case_logs(case_id: int):
 
 @autopsy_ingestion_api.get("/api/cases/<int:case_id>/logs/<int:event_id>")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 404)
+@query({"job_id": identifier(description="The import batch whose provenance to show for the record")})
 @require_permission("cases.read")
 @consistent_read
 def case_log_detail(case_id: int, event_id: int):
@@ -348,6 +409,7 @@ def case_log_detail(case_id: int, event_id: int):
 
 @autopsy_ingestion_api.post("/api/cases/<int:case_id>/logs/<int:event_id>/exhibit")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 201, 404, 409)
 @require_permission("evidence.add")
 def select_log_exhibit(case_id: int, event_id: int):
     with transaction():
@@ -400,6 +462,14 @@ def _csv_cell(value: object) -> str:
 
 @autopsy_ingestion_api.get("/api/cases/<int:case_id>/logs/export")
 @case_policy(batch_member=ANY_METHOD)
+@answers(200, 403, 404, 413, 422)
+@query(
+    {
+        **LOG_FILTERS,
+        "format": text(choices=("json", "jsonl", "csv"), default="jsonl"),
+        "redacted": text(choices=("0", "1"), default="1", description="0 exports values unredacted"),
+    }
+)
 @require_permission("cases.export")
 def export_case_logs(case_id: int):
     case = _case_row(case_id)
@@ -417,7 +487,7 @@ def export_case_logs(case_id: int):
     identifiers = [
         row[0]
         for row in get_db()
-        .execute(f"SELECT ce.event_id FROM {metadata_source(where)} WHERE {where} ORDER BY ce.event_time,ce.event_id LIMIT 100001", args)
+        .execute(f"SELECT ce.event_id FROM {metadata_source(where)} WHERE {where} ORDER BY {sql_utc_key('ce.event_time')},ce.event_id LIMIT 100001", args)
         .fetchall()
     ]
     count = len(identifiers)
@@ -434,7 +504,8 @@ def export_case_logs(case_id: int):
                 batch = identifiers[start : start + 500]
                 placeholders = ",".join("?" for _ in batch)
                 yield from connection.execute(
-                    f"SELECT e.* FROM case_events ce JOIN security_events e ON e.id = ce.event_id WHERE ce.case_id = ? AND e.id IN ({placeholders}) ORDER BY e.event_time, e.id",
+                    f"SELECT e.* FROM case_events ce JOIN security_events e ON e.id = ce.event_id WHERE ce.case_id = ? AND e.id IN ({placeholders}) "
+                    f"ORDER BY {sql_utc_key('ce.event_time')}, ce.event_id",
                     (case_id, *batch),
                 )
         finally:

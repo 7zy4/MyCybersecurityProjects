@@ -7,16 +7,20 @@ import stat
 import struct
 import uuid
 import zipfile
+import zlib
 from pathlib import PurePosixPath
 from typing import Any
 
 from cryptography.fernet import InvalidToken
 from flask import Blueprint, Response, jsonify, request
 
+from .api_contract import answers, form, integer, query, request_body, text, upload
 from .autopsy_api import manager
 from .autopsy_domain import canonical, custody, text_value
-from .cases import _case_row, _reference
+from .autopsy_samples import MAX_SAMPLE_BYTES
+from .cases import _case_row, _creation_retry, _reference
 from .db import get_db, inserted_id, transaction
+from .events import event_lists
 from .file_names import attachment_disposition
 from .ingestion import _job_content
 from .request_limits import StructureLimitError, validate_json_structure
@@ -32,8 +36,9 @@ from .security import (
     require_permission,
     workspace_id,
 )
-from .timeutils import iso_now, iso_timestamp
+from .timeutils import iso_now, iso_timestamp, utc_now
 from .validation import ValidationError, public_error_message
+from .zip_crypto import SAMPLE_ARCHIVE_PASSWORD, encrypted_zip
 
 autopsy_capsules_api = Blueprint("autopsy_capsules", __name__)
 MAX_EXPANDED = 64 * 1024 * 1024
@@ -41,6 +46,9 @@ MAX_ARCHIVE = MAX_EXPANDED + 512 * 1024
 MAX_MEMBER = 32 * 1024 * 1024
 MAX_FILES = 4096
 MAX_ROWS = 50000
+# What reading a damaged archive can raise, besides SOCify's own refusals: a member whose compressed stream is damaged
+# raises zlib.error (an Exception only) or EOFError, which every handler must list or the import ends as a server error.
+ZIP_READ_ERRORS = (zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, TypeError, NotImplementedError, RuntimeError, OSError, EOFError, zlib.error)
 PATH = re.compile(
     r"(?:data\.json|originals/[1-9][0-9]*\.bin|evidence/[1-9][0-9]*\.txt|samples/[1-9][0-9]*\.bin|reports/[1-9][0-9]*/(?:json|html|pdf|md|docx)|legacy_reports/[1-9][0-9]*\.txt)"
 )
@@ -71,6 +79,7 @@ CREATE TABLE IF NOT EXISTS autopsy_capsule_archives (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_autopsy_capsule_case ON autopsy_capsule_archives(case_id, id);
+CREATE INDEX IF NOT EXISTS idx_autopsy_capsule_sha256 ON autopsy_capsule_archives(sha256);
 CREATE TRIGGER IF NOT EXISTS autopsy_capsule_immutable_update BEFORE UPDATE ON autopsy_capsule_archives
 BEGIN SELECT RAISE(ABORT, 'imported capsule archives are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS autopsy_capsule_immutable_delete BEFORE DELETE ON autopsy_capsule_archives
@@ -145,15 +154,20 @@ def export_snapshot(case_id, profile):
     snapshot["alert_events"] = rows(
         "SELECT ae.* FROM alert_events ae JOIN case_alerts ca ON ca.alert_id = ae.alert_id WHERE ca.case_id = ? ORDER BY ae.alert_id, ae.event_id", (case_id,)
     )
-    snapshot["actors"] = rows(
-        "SELECT DISTINCT u.id, socify_user_name(u.name,u.name_ar,u.name_en) AS name, u.role FROM users u WHERE u.workspace_id = ? ORDER BY u.id",
-        (workspace_id(),),
-    )
     snapshot["imports"] = rows("SELECT * FROM ingestion_jobs WHERE case_id = ? ORDER BY id", (case_id,))
     for job in snapshot["imports"]:
         if job.get("evidence_ciphertext"):
             add_file(files, f"originals/{job['id']}.bin", _job_content(job))
         job.pop("evidence_ciphertext", None)
+    # An event the case borrowed from another import (a colleague's case, a team import attached here) keeps its
+    # import only when the capsule carries that import with its original; otherwise the link is left out, as restore
+    # can only point an event at an import it restores. The event's own provenance still names where it came from.
+    carried = {job["id"] for job in snapshot["imports"] if f"originals/{job['id']}.bin" in files}
+    for event in snapshot["events"]:
+        if event.get("import_job_id") not in carried:
+            event["import_job_id"] = None
+    snapshot["tables"]["autopsy_event_occurrences"] = [row for row in snapshot["tables"]["autopsy_event_occurrences"] if row.get("job_id") in carried]
+    snapshot["actors"] = _case_actors(snapshot)
     snapshot["import_errors"] = rows(
         "SELECT e.* FROM ingestion_errors e JOIN ingestion_jobs j ON j.id = e.job_id WHERE j.case_id = ? ORDER BY e.id", (case_id,)
     )
@@ -210,7 +224,65 @@ def export_snapshot(case_id, profile):
             archive.writestr(path, content)
     if output.tell() > MAX_ARCHIVE:
         raise ValidationError("تتجاوز الحزمة الحد المسموح")
-    return output.getvalue()
+    content = output.getvalue()
+    # The checks a restore applies, run on the archive just written: the archive's own checks, then every row as the
+    # restore would read it (case, imports, events, evidence, samples). An export that could never be restored fails
+    # now, not on the day the archive is needed.
+    _, written, members = inspect_capsule(content)
+    check_restorable(written, members, digest(content))
+    return content
+
+
+# Columns that name a person in the rows a capsule carries.
+USER_COLUMNS = frozenset(
+    {
+        "actor_id",
+        "added_by",
+        "approved_by",
+        "assigned_by",
+        "assignee",
+        "attached_by",
+        "changed_by",
+        "completed_by",
+        "created_by",
+        "creator",
+        "executor_id",
+        "owner_id",
+        "requested_by",
+        "reviewed_by",
+        "to_user",
+        "updated_by",
+        "user_id",
+    }
+)
+
+
+def _case_actors(snapshot):
+    """The people the capsule's rows name (members, authors, assignees, custody and history actors), with their names
+    and roles, so a recipient can read who did what; not the exporting team's whole staff list."""
+    found = set()
+
+    def collect(row):
+        for key, value in row.items():
+            if key in USER_COLUMNS and type(value) is int:
+                found.add(value)
+
+    collect(snapshot["case"])
+    sections = [snapshot[key] for key in ("revisions", "events", "event_links", "alerts", "alert_links", "imports")]
+    for row in [row for section in [*sections, *snapshot["tables"].values()] for row in section]:
+        collect(row)
+        payload = row.get("payload")
+        if isinstance(payload, str) and payload.startswith("{"):
+            try:
+                decoded = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(decoded, dict):
+                collect(decoded)
+    return rows(
+        "SELECT u.id, socify_user_name(u.name,u.name_ar,u.name_en) AS name, u.role FROM users u WHERE u.workspace_id = ? AND u.id IN (SELECT value FROM json_each(?)) ORDER BY u.id",
+        (workspace_id(), json.dumps(sorted(found))),
+    )
 
 
 def object_pairs(pairs):
@@ -326,7 +398,7 @@ def _read_capsule_archive(content):
                 files[item["path"]] = payload
             if set(files) != set(names) - {"manifest.json"} or "data.json" not in files:
                 raise ValidationError("ملفات غير مفهرسة أو بيانات القضية مفقودة")
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, TypeError, NotImplementedError, RuntimeError, OSError) as exc:
+    except ZIP_READ_ERRORS as exc:
         raise ValidationError("حزمة ZIP غير صالحة أو تالفة") from exc
     return files, manifest
 
@@ -407,7 +479,15 @@ def _check_capsule_references(data, files, manifest):
     event_ids = {row["id"] for row in data["events"]}
     if any(row.get("event_id") not in event_ids for row in data["event_links"]):
         raise ValidationError("علاقة سجل الحزمة غير صالحة")
-    import_ids = {row["id"] for row in data["imports"]}
+    # Restore recreates only the imports whose originals the capsule carries; an event may point at no other.
+    restored_imports = {row["id"] for row in data["imports"] if f"originals/{row['id']}.bin" in files}
+    if any(row.get("import_job_id") is not None and row["import_job_id"] not in restored_imports for row in data["events"]):
+        raise ValidationError("مرجع مصدر السجل غير موجود")
+    if any(
+        row.get("evidence_type") == "event" and str(row.get("reference_id")) not in {str(item) for item in event_ids} for row in data["tables"]["case_evidence"]
+    ):
+        raise ValidationError("مرجع سجل الدليل مفقود")
+    import_ids = restored_imports
     occurrence_keys = set()
     for row in data["tables"].get("autopsy_event_occurrences", []):
         if (
@@ -481,6 +561,10 @@ EVENT_TEXT = {
 EVENT_SEVERITIES = {"critical", "high", "medium", "low"}
 EVENT_STATUSES = {"open", "investigating", "resolved", "false_positive"}
 MAX_RAW_EVENT = 1024 * 1024
+# The control characters event text may not keep on restore. Ingestion stores event text as it came, trimmed and bounded
+# (socify.events), so a Windows message keeps its carriage returns; those, newlines and tabs stay, and anything else of
+# this kind is replaced and counted instead of refusing the whole capsule.
+EVENT_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
 IMPORT_COUNTERS = ("estimated_total", "checkpoint", "retry_count", "accepted", "rejected", "skipped", "total")
 CONTROL_OR_DIRECTION = re.compile("[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
@@ -516,12 +600,48 @@ def _json_text(value: object, kind: type, default: str) -> str:
     return value if isinstance(decoded, kind) else default
 
 
-def _restored_event(source: dict[str, Any]) -> dict[str, Any]:
-    """The archived event's columns, each checked as new input would be."""
+def _event_text(value: object, limit: int, required: bool) -> tuple[str | None, int]:
+    """One archived event text column as ingestion would store it (trimmed, within its length, valid text), and how many
+    stray control characters were replaced in it (``EVENT_CONTROL``). The capsule's other text (the case, evidence and
+    import names) keeps the strict check of ``text_value``."""
+    if value is None and not required:
+        return None, 0
+    if not isinstance(value, str):
+        raise ValidationError("يلزم نص صالح")
+    result = value.strip()
+    if len(result) > limit or required and not result:
+        raise ValidationError("طول النص غير صالح")
+    try:
+        result.encode("utf-8")
+    except UnicodeError as exc:
+        raise ValidationError("ترميز النص غير صالح") from exc
+    return EVENT_CONTROL.subn("\ufffd", result)
+
+
+def _event_json(value: object, kind: type, default: str) -> str:
+    """An archived event's JSON column, held to what ingestion stores: a bounded object of normalised fields, or tag and
+    technique lists as ``socify.events.event_lists`` allows them. Anything else in a well-formed list or object refuses
+    the capsule: a dictionary among the technique identifiers would stop the case's graph, which binds each one."""
+    text = _json_text(value, kind, default)
+    if len(text) > MAX_RAW_EVENT:
+        raise ValidationError("حقول السجل المطبع غير صالحة")
+    return text
+
+
+def _restored_event(source: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """The archived event's columns, each checked as new input would be, and how many control characters its text had
+    replaced (``_event_text``)."""
     values: dict[str, Any] = {}
+    replaced = 0
     for column, (limit, required) in EVENT_TEXT.items():
-        value = source.get(column)
-        values[column] = text_value(value, limit, required) if value is not None or required else None
+        values[column], count = _event_text(source.get(column), limit, required)
+        replaced += count
+    tags = _event_json(source.get("tags"), list, "[]")
+    mitre_ids = _event_json(source.get("mitre_ids"), list, "[]")
+    try:
+        event_lists(json.loads(tags), json.loads(mitre_ids))
+    except ValidationError as exc:
+        raise ValidationError("حقول السجل المطبع غير صالحة") from exc
     if source.get("severity") not in EVENT_SEVERITIES:
         raise ValidationError("خطورة السجل غير صالحة")
     raw = source.get("raw_data")
@@ -544,40 +664,77 @@ def _restored_event(source: dict[str, Any]) -> dict[str, Any]:
         http_status=status if type(status) is int and 100 <= status <= 599 else None,
         raw_data=raw,
         raw_hash=hashlib.sha256(raw.encode()).hexdigest() if raw is not None else None,
-        normalized_fields=_json_text(source.get("normalized_fields"), dict, "{}"),
-        tags=_json_text(source.get("tags"), list, "[]"),
-        mitre_ids=_json_text(source.get("mitre_ids"), list, "[]"),
+        normalized_fields=_event_json(source.get("normalized_fields"), dict, "{}"),
+        tags=tags,
+        mitre_ids=mitre_ids,
     )
-    return values
+    return values, replaced
 
 
-def insert_values(table, values):
-    columns = {row["name"] for row in get_db().execute(f"PRAGMA table_info({table})")}
+def table_columns(table, cache):
+    """A table's column names, read once per restore (``cache``), not once per row."""
+    if table not in cache:
+        cache[table] = frozenset(row["name"] for row in get_db().execute(f"PRAGMA table_info({table})"))
+    return cache[table]
+
+
+def insert_values(table, values, cache=None):
+    columns = table_columns(table, {} if cache is None else cache)
     selected = {key: value for key, value in values.items() if key in columns}
     if any(not isinstance(value, (str, int, float, bytes, type(None))) for value in selected.values()):
         raise ValidationError("قيمة جدول غير صالحة")
     return inserted_id(get_db().execute(f"INSERT INTO {table} ({','.join(selected)}) VALUES ({','.join('?' for _ in selected)})", tuple(selected.values())))
 
 
-def restore_capsule(content, manifest, data, files):
+def _restored_case(case):
+    """The archived case's own columns, checked as new input (the strict text check)."""
+    return {
+        "title": text_value(case["title"], 255, True),
+        "description": text_value(case.get("description", ""), 10000),
+        "severity": case.get("severity") if case.get("severity") in {"critical", "high", "medium", "low"} else "medium",
+        "priority": case.get("priority") if case.get("priority") in {"urgent", "high", "medium", "low"} else "medium",
+    }
+
+
+def check_restorable(data, files, archive_digest):
+    """Every row check the restore makes, without writing anything: the case, each carried import, event, evidence record
+    and sample. The export runs it on the archive it has just built (export_snapshot). Returns how many control
+    characters the events' text would have replaced."""
+    _restored_case(data["case"])
+    for source in data["imports"]:
+        path = f"originals/{int(source['id'])}.bin"
+        if path in files:
+            _restored_import(source, files[path], archive_digest)
+    replaced = sum(_restored_event(source)[1] for source in data["events"])
+    for source in data["tables"]["case_evidence"]:
+        _restored_evidence(source, files)
+    evidence = {str(row["id"]): row for row in data["tables"]["case_evidence"]}
+    for source in data["samples"]:
+        _restored_sample(source, files, evidence)
+    return replaced
+
+
+def restore_capsule(content, manifest, data, files, archive_digest=None):
+    """Restore an inspected capsule (``inspect_capsule``) as a new case of the signed-in team, inside the caller's write
+    transaction. The archive's digest is computed once (``archive_digest``, which the import already has): every row
+    names it, and hashing the whole archive again per row would hold the database's only write lock for minutes."""
     now, principal = iso_now(), actor_id()
-    case = data["case"]
+    archive_digest = archive_digest or digest(content)
+    columns: dict[str, frozenset[str]] = {}
     case_id = insert_values(
         "incident_cases",
         {
             "reference": _reference(get_db(), workspace_id()),
             "workspace_id": workspace_id(),
-            "title": text_value(case["title"], 255, True),
-            "description": text_value(case.get("description", ""), 10000),
+            **_restored_case(data["case"]),
             "case_type": "investigation",
-            "severity": case.get("severity") if case.get("severity") in {"critical", "high", "medium", "low"} else "medium",
-            "priority": case.get("priority") if case.get("priority") in {"urgent", "high", "medium", "low"} else "medium",
             "status": "open",
             "assignee": principal,
             "creator": principal,
             "created_at": now,
             "updated_at": now,
         },
+        columns,
     )
     source_context = data["context"]
     get_db().execute("INSERT INTO case_approvals(case_id,state,requested_by,source) VALUES (?,'pending',?,'capsule_restore')", (case_id, principal))
@@ -592,101 +749,128 @@ def restore_capsule(content, manifest, data, files):
             else "confidential",
             "created_at": now,
         },
+        columns,
     )
-    insert_values("autopsy_case_members", {"case_id": case_id, "user_id": principal, "responsibility": "owner", "assigned_by": principal, "assigned_at": now})
+    insert_values(
+        "autopsy_case_members", {"case_id": case_id, "user_id": principal, "responsibility": "owner", "assigned_by": principal, "assigned_at": now}, columns
+    )
     maps: dict[str, dict[str, int]] = {"events": {}, "imports": {}, "evidence": {}, "samples": {}}
-    _restore_imports(case_id, content, data, files, maps, now, principal)
-    _restore_events(case_id, content, data, maps, now, principal)
-    _restore_occurrences(case_id, data, maps)
+    restore = {"case_id": case_id, "archive_digest": archive_digest, "maps": maps, "now": now, "principal": principal, "columns": columns}
+    _restore_imports(restore, data, files)
+    replaced = _restore_events(restore, data)
+    _restore_occurrences(restore, data)
     from .event_identity import restore_declared_identities
 
     restore_declared_identities(get_db(), case_id)
-    _restore_evidence(case_id, content, data, files, maps, now, principal)
-    _restore_samples(case_id, data, files, maps, now, principal)
+    _restore_evidence(restore, data, files)
+    _restore_samples(restore, data, files)
     identifier = inserted_id(
         get_db().execute(
             "INSERT INTO autopsy_capsule_archives(case_id, profile, source_reference, sha256, ciphertext, id_map, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (case_id, manifest["profile"], manifest["source_reference"], digest(content), cipher().encrypt(content), canonical(maps), principal, now),
+            (case_id, manifest["profile"], manifest["source_reference"], archive_digest, cipher().encrypt(content), canonical(maps), principal, now),
         )
     )
-    custody(
-        case_id,
-        "capsule_imported",
-        {
-            "capsule_id": identifier,
-            "sha256": digest(content),
-            "source_reference": manifest["source_reference"],
-            "profile": manifest["profile"],
-            "foreign_workflow": "immutable unverified archive; not approved or executed",
-        },
+    details: dict[str, Any] = {
+        "capsule_id": identifier,
+        "sha256": archive_digest,
+        "source_reference": manifest["source_reference"],
+        "profile": manifest["profile"],
+        "foreign_workflow": "immutable unverified archive; not approved or executed",
+    }
+    if replaced:
+        # Stray control characters in event text were replaced, not refused (_event_text): the record says how many.
+        details["characters_replaced"] = replaced
+    custody(case_id, "capsule_imported", details)
+    return {
+        "case_id": case_id,
+        "capsule_id": identifier,
+        "sha256": archive_digest,
+        "id_map": maps,
+        "state": "open",
+        "foreign_approvals_trusted": False,
+        "characters_replaced": replaced,
+    }
+
+
+def _restored_import(source, payload, archive_digest):
+    """An archived import batch's columns, each checked as new input, for the original ``payload`` the capsule carries;
+    nothing else the archive says about it is copied. The restore adds its own columns (case, team, people, the
+    encrypted original)."""
+    payload_digest = digest(payload)
+    if payload_digest != source.get("content_hash"):
+        raise ValidationError("بصمة أصل الاستيراد غير مطابقة")
+    values: dict[str, Any] = {
+        "content_hash": payload_digest,
+        "format": text_value(source.get("format"), 40, True),
+        "source_name": text_value(source.get("source_name") or "file-import", 200, True),
+        "parser_version": text_value(source.get("parser_version"), 64, True),
+        "created_at": _restored_stamp(source.get("created_at"), True),
+        "updated_at": _restored_stamp(source.get("updated_at")),
+        "started_at": _restored_stamp(source.get("started_at")),
+        "completed_at": _restored_stamp(source.get("completed_at")),
+    }
+    previous_options = decode_json(source.get("autopsy_options") or "{}")
+    if not isinstance(previous_options, dict):
+        raise ValidationError("إعدادات أصل الاستيراد غير صالحة")
+    restored_options = {
+        key: previous_options[key] for key in ("mapping", "source_timezone", "source_year", "source_label", "encoding", "delimiter") if key in previous_options
+    }
+    disconnected = source.get("source_id") is not None or (
+        "capsule_source_job" in previous_options and previous_options.get("capsule_source_kind") != "declared"
     )
-    return {"case_id": case_id, "capsule_id": identifier, "sha256": digest(content), "id_map": maps, "state": "open", "foreign_approvals_trusted": False}
+    restored_options.update(
+        capsule_source_job=int(source["id"]), source_sha256=archive_digest, capsule_source_kind="disconnected" if disconnected else "declared"
+    )
+    values.update({counter: _count(source.get(counter)) for counter in IMPORT_COUNTERS})
+    finished = source.get("status") in {"completed", "completed_with_errors"}
+    values.update(
+        # The size and name describe the original carried in the capsule, not what the archive claims about it.
+        filename=_restored_filename(source.get("filename")),
+        original_filename=_restored_filename(source["original_filename"]) if source.get("original_filename") else None,
+        active_version=0 if source.get("active_version") == 0 else 1,
+        raw_size=len(payload),
+        progress=1.0 if finished else 0.0,
+        last_error=None,
+        status="completed" if finished else "cancelled",
+        autopsy_options=canonical(restored_options),
+    )
+    return values
 
 
-def _restore_imports(case_id, content, data, files, maps, now, principal):
+def _restore_imports(restore, data, files):
     """Restore the import batches whose originals the capsule carries, checking each digest and encrypting it under the current key."""
+    case_id, principal, maps = restore["case_id"], restore["principal"], restore["maps"]
     for source in data["imports"]:
         identifier = int(source["id"])
         path = f"originals/{identifier}.bin"
         if path not in files:
             continue
         payload = files[path]
-        payload_digest = digest(payload)
-        if payload_digest != source.get("content_hash"):
-            raise ValidationError("بصمة أصل الاستيراد غير مطابقة")
-        # Only the columns an import needs, each checked as new input; nothing else the archive carries is copied.
-        values: dict[str, Any] = {
-            "content_hash": payload_digest,
-            "format": text_value(source.get("format"), 40, True),
-            "source_name": text_value(source.get("source_name") or "file-import", 200, True),
-            "parser_version": text_value(source.get("parser_version"), 64, True),
-            "created_at": _restored_stamp(source.get("created_at"), True),
-            "updated_at": _restored_stamp(source.get("updated_at")),
-            "started_at": _restored_stamp(source.get("started_at")),
-            "completed_at": _restored_stamp(source.get("completed_at")),
-        }
-        previous_options = decode_json(source.get("autopsy_options") or "{}")
-        if not isinstance(previous_options, dict):
-            raise ValidationError("إعدادات أصل الاستيراد غير صالحة")
-        restored_options = {
-            key: previous_options[key]
-            for key in ("mapping", "source_timezone", "source_year", "source_label", "encoding", "delimiter")
-            if key in previous_options
-        }
-        disconnected = source.get("source_id") is not None or (
-            "capsule_source_job" in previous_options and previous_options.get("capsule_source_kind") != "declared"
-        )
-        restored_options.update(
-            capsule_source_job=identifier, source_sha256=digest(content), capsule_source_kind="disconnected" if disconnected else "declared"
-        )
-        values.update({counter: _count(source.get(counter)) for counter in IMPORT_COUNTERS})
+        values = _restored_import(source, payload, restore["archive_digest"])
         values.update(
             case_id=case_id,
             workspace_id=workspace_id(),
             job_id="CAP-" + uuid.uuid4().hex,
             created_by=principal,
             executor_id=principal,
-            # The size and name describe the original carried in the capsule, not what the archive claims about it.
-            filename=_restored_filename(source.get("filename")),
-            original_filename=_restored_filename(source["original_filename"]) if source.get("original_filename") else None,
-            active_version=0 if source.get("active_version") == 0 else 1,
-            raw_size=len(payload),
-            progress=1.0 if source.get("status") in {"completed", "completed_with_errors"} else 0.0,
-            last_error=None,
             evidence_ciphertext=encrypt_bytes(payload),
-            status="completed" if source.get("status") in {"completed", "completed_with_errors"} else "cancelled",
-            autopsy_options=canonical(restored_options),
         )
-        new_id = insert_values("ingestion_jobs", values)
+        new_id = insert_values("ingestion_jobs", values, restore["columns"])
         maps["imports"][str(identifier)] = new_id
-        insert_values("autopsy_case_imports", {"case_id": case_id, "job_id": new_id, "attached_by": principal, "attached_at": now})
+        insert_values(
+            "autopsy_case_imports", {"case_id": case_id, "job_id": new_id, "attached_by": principal, "attached_at": restore["now"]}, restore["columns"]
+        )
 
 
-def _restore_events(case_id, content, data, maps, now, principal):
-    """Restore the case's events under new identifiers, keeping their provenance and import links."""
+def _restore_events(restore, data):
+    """Restore the case's events under new identifiers, keeping their provenance and import links. Returns how many
+    control characters their text had replaced (``_event_text``)."""
+    case_id, principal, maps = restore["case_id"], restore["principal"], restore["maps"]
+    replaced = 0
     for source in data["events"]:
         identifier = int(source["id"])
-        values = _restored_event(source)
+        values, count = _restored_event(source)
+        replaced += count
         values.update(
             event_id="CAP-EVT-" + uuid.uuid4().hex,
             external_id=str(source.get("event_id", identifier)),
@@ -694,20 +878,22 @@ def _restore_events(case_id, content, data, maps, now, principal):
             workspace_id=workspace_id(),
             owner_case_id=case_id,
             created_by=principal,
-            provenance=canonical({"capsule_sha256": digest(content), "source_event_id": identifier, "source_provenance": source.get("provenance")}),
+            provenance=canonical({"capsule_sha256": restore["archive_digest"], "source_event_id": identifier, "source_provenance": source.get("provenance")}),
         )
         if source.get("import_job_id") is not None:
             mapped = maps["imports"].get(str(source["import_job_id"]))
             if mapped is None:
                 raise ValidationError("مرجع مصدر السجل غير موجود")
             values["import_job_id"] = mapped
-        new_id = insert_values("security_events", values)
+        new_id = insert_values("security_events", values, restore["columns"])
         maps["events"][str(identifier)] = new_id
-        insert_values("case_events", {"case_id": case_id, "event_id": new_id, "attached_by": principal, "attached_at": now})
+        insert_values("case_events", {"case_id": case_id, "event_id": new_id, "attached_by": principal, "attached_at": restore["now"]}, restore["columns"])
+    return replaced
 
 
-def _restore_occurrences(case_id, data, maps):
+def _restore_occurrences(restore, data):
     """Restore each event's import occurrences against the restored events and imports."""
+    maps = restore["maps"]
     for source in data["tables"].get("autopsy_event_occurrences", []):
         job_id = maps["imports"].get(str(source["job_id"]))
         event_id = maps["events"].get(str(source["event_id"]))
@@ -716,18 +902,36 @@ def _restore_occurrences(case_id, data, maps):
         insert_values(
             "autopsy_event_occurrences",
             {
-                "case_id": case_id,
+                "case_id": restore["case_id"],
                 "job_id": job_id,
                 "event_id": event_id,
                 "row_key": source["row_key"],
                 "provenance": source["provenance"],
                 "disposition": source["disposition"],
             },
+            restore["columns"],
         )
 
 
-def _restore_evidence(case_id, content, data, files, maps, now, principal):
+def _restored_evidence(source, files):
+    """An archived evidence record's own columns, checked as new input, and the retained text the capsule carries for it
+    (or None), checked against the record's digest."""
+    values = {
+        "evidence_type": text_value(source["evidence_type"], 100, True),
+        "title": text_value(source["title"], 255, True),
+        "sha256": text_value(source["sha256"], 64, True),
+    }
+    content = files.get(f"evidence/{int(source['id'])}.txt")
+    if content is None:
+        return values, None
+    if digest(content) != source["sha256"]:
+        raise ValidationError("بصمة محتوى الدليل غير مطابقة")
+    return values, content.decode()
+
+
+def _restore_evidence(restore, data, files):
     """Restore case evidence records and their retained content, pointing references at the restored rows."""
+    maps, archive_digest = restore["maps"], restore["archive_digest"]
     for source in data["tables"]["case_evidence"]:
         identifier = int(source["id"])
         reference = str(source["reference_id"])
@@ -735,56 +939,87 @@ def _restore_evidence(case_id, content, data, files, maps, now, principal):
             if reference not in maps["events"]:
                 raise ValidationError("مرجع سجل الدليل مفقود")
             reference = str(maps["events"][reference])
-        elif source["evidence_type"] == "import":
-            if reference not in maps["imports"]:
-                raise ValidationError("مرجع أصل الدليل مفقود")
+        elif source["evidence_type"] == "import" and reference in maps["imports"]:
             reference = str(maps["imports"][reference])
-        values = {
-            "case_id": case_id,
-            "evidence_type": text_value(source["evidence_type"], 100, True),
-            "reference_id": reference,
-            "title": text_value(source["title"], 255, True),
-            "sha256": text_value(source["sha256"], 64, True),
-            "provenance": canonical({"capsule_sha256": digest(content), "source_evidence_id": identifier, "source_provenance": source.get("provenance")}),
-            "added_by": principal,
-            "added_at": now,
-        }
-        new_id = insert_values("case_evidence", values)
+        elif source["evidence_type"] in {"import", "alert"}:
+            # A row id of the source installation whose row is not restored here (alerts never are): kept under the
+            # archive's digest, so it can never name an unrelated local alert or import that has the same number.
+            reference = f"capsule:{archive_digest}:{reference}"
+        values, content = _restored_evidence(source, files)
+        values.update(
+            case_id=restore["case_id"],
+            reference_id=reference,
+            provenance=canonical(
+                {
+                    "capsule_sha256": archive_digest,
+                    "source_evidence_id": identifier,
+                    "source_evidence_type": source["evidence_type"],
+                    "source_reference_id": str(source["reference_id"]),
+                    "source_provenance": source.get("provenance"),
+                }
+            ),
+            added_by=restore["principal"],
+            added_at=restore["now"],
+        )
+        new_id = insert_values("case_evidence", values, restore["columns"])
         maps["evidence"][str(identifier)] = new_id
-        path = f"evidence/{identifier}.txt"
-        if path in files:
-            if digest(files[path]) != source["sha256"]:
-                raise ValidationError("بصمة محتوى الدليل غير مطابقة")
-            get_db().execute("INSERT INTO case_evidence_content(evidence_id, ciphertext) VALUES (?, ?)", (new_id, encrypt_secret(files[path].decode())))
+        if content is not None:
+            get_db().execute("INSERT INTO case_evidence_content(evidence_id, ciphertext) VALUES (?, ?)", (new_id, encrypt_secret(content)))
 
 
-def _restore_samples(case_id, data, files, maps, now, principal):
+def _restored_sample(source, files, evidence):
+    """The sample the capsule carries for an archived sample row, or None when it carries none (a team capsule). It is
+    held to what an upload accepts (``MAX_SAMPLE_BYTES``), and the evidence record it names (``evidence``, the archive's
+    evidence rows by id) must be a quarantined sample with the same digest: a restored sample cannot hang off some other
+    record of the case."""
+    content = files.get(f"samples/{int(source['id'])}.bin")
+    if content is None:
+        return None
+    if len(content) > MAX_SAMPLE_BYTES:
+        raise ValidationError("حجم العينة يتجاوز ما يقبله رفع العينات")
+    record = evidence.get(str(source.get("evidence_id")))
+    if (
+        record is None
+        or record.get("evidence_type") != "quarantined_sample"
+        or digest(content) != source.get("sha256")
+        or record.get("sha256") != source["sha256"]
+    ):
+        raise ValidationError("دليل العينة أو بصمتها غير مطابق")
+    return content
+
+
+def _restore_samples(restore, data, files):
     """Restore the samples the capsule carries, checking each digest and linked evidence and encrypting it under the current key."""
+    evidence = {str(row["id"]): row for row in data["tables"]["case_evidence"]}
+    maps = restore["maps"]
     for source in data["samples"]:
-        identifier = int(source["id"])
-        path = f"samples/{identifier}.bin"
-        if path not in files:
+        content = _restored_sample(source, files, evidence)
+        if content is None:
             continue
+        identifier = int(source["id"])
         evidence_id = maps["evidence"].get(str(source["evidence_id"]))
-        if not evidence_id or digest(files[path]) != source["sha256"]:
+        if not evidence_id:
             raise ValidationError("دليل العينة أو بصمتها غير مطابق")
         new_id = insert_values(
             "autopsy_samples",
             {
-                "case_id": case_id,
+                "case_id": restore["case_id"],
                 "evidence_id": evidence_id,
                 "filename": _restored_filename(source.get("filename")),
                 "sha256": source["sha256"],
-                "size": len(files[path]),
-                "ciphertext": cipher().encrypt(files[path]),
-                "created_by": principal,
-                "created_at": now,
+                "size": len(content),
+                "ciphertext": cipher().encrypt(content),
+                "created_by": restore["principal"],
+                "created_at": restore["now"],
             },
+            restore["columns"],
         )
         maps["samples"][str(identifier)] = new_id
 
 
 @autopsy_capsules_api.get("/api/cases/<int:case_id>/capsule")
+@answers(200, 403, 404, 422)
+@query({"profile": text(choices=("team", "backup"), default="team", description="team shares the case; backup also carries the samples and needs a manager")})
 @require_permission("cases.export")
 @require_permission("evidence.download")
 def export_case_capsule(case_id: int):
@@ -814,23 +1049,111 @@ def export_case_capsule(case_id: int):
 
 
 @autopsy_capsules_api.post("/api/cases/import-capsule")
+@answers(201, 403, 409, 422)
 @require_permission("cases.create")
 @require_permission("evidence.add")
+@request_body(form({"file": upload("A case capsule (ZIP) exported from SOCify; at most 64 MiB once expanded")}, required=("file",)))
 def import_case_capsule():
     # BoundedRequest allows this path MAX_ARCHIVE plus multipart framing (socify/request_limits.py).
     upload = request.files.get("file")
-    if not upload or set(request.files) != {"file"} or request.form:
+    if not upload:
         return error_response("INVALID_CAPSULE", "أرفق ملف ZIP واحدًا لحزمة القضية", 422)
     content = upload.stream.read(MAX_ARCHIVE + 1)
+    archive_digest = digest(content)
+    # A retry after a lost answer names the same key: it gets the case its first attempt restored.
+    retry, refusal = _creation_retry({"capsule_sha256": archive_digest})
+    if refusal is not None:
+        return refusal
     try:
         manifest, data, files = inspect_capsule(content)
         if manifest["profile"] == "backup" and (not manager() or not has_permission(current_user(), "samples.download")):
             return error_response("PERMISSION_DENIED", "استيراد نسخة كاملة يتطلب المدير وصلاحية العينات", 403)
         with transaction():
-            result = restore_capsule(content, manifest, data, files)
+            if retry is not None:
+                receipt = (
+                    get_db()
+                    .execute(
+                        "SELECT request_hash, case_id FROM case_creation_receipts WHERE workspace_id = ? AND actor_id = ? AND request_key = ?",
+                        (workspace_id(), actor_id(), retry[0]),
+                    )
+                    .fetchone()
+                )
+                if receipt is not None and receipt["request_hash"] != retry[1]:
+                    return error_response("CASE_REQUEST_CONFLICT", "تغير محتوى الطلب؛ أعد المحاولة كعملية جديدة", 409)
+                if receipt is not None:
+                    return jsonify(_restored_result(receipt["case_id"])), 201
+            refused = _already_restored(archive_digest)
+            if refused is not None:
+                return refused
+            result = restore_capsule(content, manifest, data, files, archive_digest)
+            if retry is not None:
+                get_db().execute(
+                    "INSERT INTO case_creation_receipts(workspace_id, actor_id, request_key, request_hash, case_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (workspace_id(), actor_id(), retry[0], retry[1], result["case_id"], iso_now()),
+                )
     except (ValueError, InvalidToken, sqlite3.IntegrityError, OverflowError, UnicodeError, KeyError, TypeError) as exc:
         return error_response("INVALID_CAPSULE", public_error_message(exc, "حزمة القضية غير صالحة أو تالفة"), 422)
     return jsonify(result), 201
+
+
+def _already_restored(sha256):
+    """The refusal for an archive the team has already restored (a second upload, a double click): restoring it again
+    would open a second case with its own copy of every event. The answer names that case when the caller may see it."""
+    existing = (
+        get_db()
+        .execute(
+            "SELECT a.case_id FROM autopsy_capsule_archives a JOIN incident_cases c ON c.id = a.case_id WHERE c.workspace_id = ? AND a.sha256 = ? ORDER BY a.id LIMIT 1",
+            (workspace_id(), sha256),
+        )
+        .fetchone()
+    )
+    if existing is None:
+        return None
+    case = _case_row(existing["case_id"])
+    details = {"case_id": case["id"], "reference": case["reference"]} if case is not None else None
+    return error_response("CAPSULE_ALREADY_RESTORED", "استُعيدت هذه الحزمة من قبل في قضية للفريق؛ افتح تلك القضية بدل استعادتها مرة أخرى", 409, details)
+
+
+def _restored_result(case_id):
+    """What the import answered for the case a capsule was restored into, read again for a retried request."""
+    archive = get_db().execute("SELECT id, sha256, id_map FROM autopsy_capsule_archives WHERE case_id = ? ORDER BY id LIMIT 1", (case_id,)).fetchone()
+    case = get_db().execute("SELECT status FROM incident_cases WHERE id = ?", (case_id,)).fetchone()
+    # The count of replaced characters is kept only in the restore's custody entry (restore_capsule).
+    entry = (
+        get_db()
+        .execute(
+            "SELECT json_extract(details, '$.characters_replaced') FROM autopsy_custody WHERE case_id = ? AND action = 'capsule_imported' ORDER BY id LIMIT 1",
+            (case_id,),
+        )
+        .fetchone()
+    )
+    return {
+        "case_id": case_id,
+        "capsule_id": archive["id"],
+        "sha256": archive["sha256"],
+        "id_map": json.loads(archive["id_map"]),
+        "state": case["status"],
+        "foreign_approvals_trusted": False,
+        "characters_replaced": int(entry[0] or 0) if entry else 0,
+    }
+
+
+def _stored_member(content, path):
+    """(manifest, one member's bytes or None) from an archive that was fully inspected when it was imported. Its stored
+    copy is authenticated encryption, so a page view or a download reads the manifest and the one member it needs,
+    checking that member's size and digest, instead of unpacking and verifying the whole archive on every request."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            manifest = decode_json(archive.read("manifest.json"))
+            entry = next((item for item in manifest["members"] if item["path"] == path), None)
+            if entry is None:
+                return manifest, None
+            payload = archive.read(path)
+    except ZIP_READ_ERRORS as exc:
+        raise ValidationError("حزمة ZIP غير صالحة أو تالفة") from exc
+    if len(payload) != entry["size"] or digest(payload) != entry["sha256"]:
+        raise ValidationError("بصمة ملف الحزمة أو حجمه غير مطابق")
+    return manifest, payload
 
 
 def archive_access(case_id, archive_id):
@@ -843,6 +1166,7 @@ def archive_access(case_id, archive_id):
 
 
 @autopsy_capsules_api.get("/api/cases/<int:case_id>/capsules")
+@answers(200, 404)
 @require_permission("cases.read")
 def list_case_capsules(case_id: int):
     if not _case_row(case_id) or not full_case_access(case_id):
@@ -860,6 +1184,14 @@ def list_case_capsules(case_id: int):
 
 
 @autopsy_capsules_api.get("/api/cases/<int:case_id>/capsules/<int:archive_id>/snapshot")
+@answers(200, 404, 422)
+@query(
+    {
+        "section": text(default="case", description="manifest, a part of the archived case, or one of its tables"),
+        "page": integer(1, 1000000, default=1),
+        "limit": integer(1, 100, default=50),
+    }
+)
 @require_permission("cases.read")
 def capsule_snapshot(case_id: int, archive_id: int):
     row = archive_access(case_id, archive_id)
@@ -870,7 +1202,8 @@ def capsule_snapshot(case_id: int, archive_id: int):
         page, limit = int(request.args.get("page", 1)), int(request.args.get("limit", 50))
         if not 1 <= page <= 1000000 or not 1 <= limit <= 100 or set(request.args) - {"section", "page", "limit"}:
             raise ValidationError("الترقيم أو المرشح غير صالح")
-        manifest, snapshot, _ = inspect_capsule(cipher().decrypt(row["ciphertext"]))
+        manifest, data = _stored_member(cipher().decrypt(row["ciphertext"]), "data.json")
+        snapshot = decode_json(data)
         if section == "manifest":
             value = manifest["members"]
         elif section in snapshot and section != "tables":
@@ -896,6 +1229,7 @@ def capsule_snapshot(case_id: int, archive_id: int):
 
 
 @autopsy_capsules_api.get("/api/cases/<int:case_id>/capsules/<int:archive_id>/file/<path:member>")
+@answers(200, 404, 409)
 @require_permission("cases.read")
 @require_permission("evidence.download")
 def capsule_file(case_id: int, archive_id: int, member: str):
@@ -903,19 +1237,40 @@ def capsule_file(case_id: int, archive_id: int, member: str):
     if not row or not PATH.fullmatch(member):
         return error_response("CAPSULE_FILE_NOT_FOUND", "الملف غير متاح", 404)
     try:
-        _, _, files = inspect_capsule(cipher().decrypt(row["ciphertext"]))
+        _, payload = _stored_member(cipher().decrypt(row["ciphertext"]), member)
     except (ValueError, InvalidToken):
         return error_response("CAPSULE_INTEGRITY_FAILED", "الأرشيف غير سليم", 409)
-    if member not in files:
+    if payload is None:
         return error_response("CAPSULE_FILE_NOT_FOUND", "الملف غير متاح", 404)
+    payload_digest = digest(payload)
+    if member.startswith("samples/"):
+        # A sample never reaches a workstation as raw bytes: it leaves in the same encrypted ZIP a sample download gives
+        # (socify.autopsy_samples.download_sample), so antivirus does not delete it on arrival and nobody runs it by a
+        # double click. The digest is the sample's own.
+        number = member.removeprefix("samples/").removesuffix(".bin")
+        archive = encrypted_zip(f"capsule-sample-{number}.bin", payload, utc_now())
+        with transaction():
+            custody(case_id, "capsule_member_downloaded", {"archive_id": archive_id, "member": member, "sha256": payload_digest, "archive": "zip-infected"})
+        return Response(
+            archive,
+            mimetype="application/zip",
+            headers={
+                "Content-Disposition": attachment_disposition(f"quarantined-capsule-{archive_id}-sample-{number}.zip"),
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "X-Content-SHA256": payload_digest,
+                "X-SOCify-Archive-Password": SAMPLE_ARCHIVE_PASSWORD,
+                "Cache-Control": "no-store",
+                "X-SOCify-Quarantined": "true",
+            },
+        )
     with transaction():
-        custody(case_id, "capsule_member_downloaded", {"archive_id": archive_id, "member": member, "sha256": digest(files[member])})
+        custody(case_id, "capsule_member_downloaded", {"archive_id": archive_id, "member": member, "sha256": payload_digest})
     return Response(
-        files[member],
+        payload,
         mimetype="application/octet-stream",
         headers={
             "Content-Disposition": attachment_disposition("imported-capsule-evidence.bin"),
-            "X-Content-SHA256": digest(files[member]),
+            "X-Content-SHA256": payload_digest,
             "Cache-Control": "no-store",
             "Content-Security-Policy": "default-src 'none'; sandbox",
         },

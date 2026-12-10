@@ -1,26 +1,27 @@
 import hashlib
 import json
 import secrets
+import sqlite3
 from datetime import timedelta
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, array, integer, query, request_body, text
 from .audit import record_audit
 from .case_policy import case_policy
 from .case_states import NO_NEW_WORK, SQL_NO_NEW_WORK
 from .db import contains, get_db, inserted_id, transaction
 from .operational import case_scope, case_visible
+from .roles import TEAM_ROLES
 from .security import actor_id, current_user, error_response, has_permission, login_required, require_permission, workspace_id
-from .timeutils import iso_now, utc_now
+from .timeutils import iso_now, iso_stamp, utc_now
 from .validation import ValidationError, public_error_message
 
 teams_api = Blueprint("teams", __name__)
 
 
 def allowed_roles():
-    """Roles a team manager may give: every active role except the platform administrator (socify.roles)."""
-    from .roles import TEAM_ROLES
-
+    """Roles a team manager may give: every active role except the team administrator (socify.roles)."""
     return TEAM_ROLES
 
 
@@ -35,6 +36,43 @@ HANDOFF_MESSAGE = "حدد بديلًا قبل سحب الوصول والمهام
 DELEGATE_TEAM_MESSAGE = "الحساب المرتبط لا يدعو أعضاء ولا يغير أدوارهم أو صلاحياتهم ولا يوقفهم؛ يتولى ذلك مدير الأمن السيبراني في الفريق"
 DELEGATE_CREDENTIAL_MESSAGE = "الحساب المرتبط لا يصدر مفاتيح استقبال ولا ينشئ تكاملات استقبال أو يعدلها؛ يتولى ذلك مدير الأمن السيبراني في الفريق"
 MANAGEMENT_ROLES = frozenset({"soc_manager", "admin"})
+
+
+def withdraw_issued_invitations(user_id: int, connection: sqlite3.Connection | None = None) -> int:
+    """Delete the unused team invitations a person issued. An invitation acts with its issuer's authority, so it ends
+    with a credential event on them (password change or reset, MFA removal or reset, role change, deactivation) and with
+    a linked account's grant; otherwise it would still create a permanent member after that authority is gone. Returns
+    how many were withdrawn."""
+    database = connection or get_db()
+    return int(database.execute("DELETE FROM team_invitations WHERE created_by = ? AND consumed_at IS NULL", (user_id,)).rowcount)
+
+
+def grant_team_administrator(email: str) -> int:
+    """Server operator action (scripts.bootstrap_team): make an existing active account its team's administrator, only
+    while that team has no active administrator. Unlocking or resetting a member's MFA needs ``users.manage``, which only
+    an administrator holds, so a team whose first account was created as a manager had nobody to do it; this is the way
+    out, and it never adds a second administrator behind an existing one's back (they promote members on the
+    administration page). The account's sessions end so the role takes effect at the next sign-in; recorded in its team
+    as a role change by the server operator. Runs in the caller's application context and transaction. Raises
+    ValueError with the reason; returns the account id."""
+    from .auth import end_person_sessions
+
+    user = get_db().execute("SELECT id, workspace_id, role, is_active, delegate_of FROM users WHERE lower(email) = ?", (email.strip().lower(),)).fetchone()
+    if user is None:
+        raise ValueError("الحساب غير موجود في قاعدة البيانات المحددة؛ لن يُنشأ حساب بديل")
+    if not user["is_active"] or user["delegate_of"] is not None:
+        raise ValueError("الحساب معطل أو حساب مرتبط بمزود خدمة مدارة؛ لا يصبح مسؤول الفريق")
+    if user["role"] == "admin":
+        raise ValueError("الحساب مسؤول الفريق أصلًا")
+    workspace = int(user["workspace_id"])
+    if get_db().execute("SELECT 1 FROM users WHERE workspace_id = ? AND role = 'admin' AND is_active = 1 AND delegate_of IS NULL", (workspace,)).fetchone():
+        raise ValueError("للفريق مسؤول فريق نشط؛ هو من يمنح دور مسؤول الفريق")
+    get_db().execute("UPDATE users SET role = 'admin' WHERE id = ?", (user["id"],))
+    get_db().execute("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?", (workspace, user["id"]))
+    ended = end_person_sessions(int(user["id"]), "role_changed")
+    details = {"from": user["role"], "to": "admin", "origin": "local_server_administrator", "sessions_ended": ended}
+    record_audit(get_db(), "role_change", "user", user["id"], details=details, workspace=workspace)
+    return int(user["id"])
 
 
 def delegate_persistence_refused(actor, message: str = DELEGATE_TEAM_MESSAGE):
@@ -165,6 +203,7 @@ DELEGATE_ROLE_MESSAGE = "دور الحساب المرتبط يحدده مزود 
 
 
 @teams_api.get("/api/team")
+@answers(200, 403)
 @login_required
 def team_detail():
     from .mssp import affiliations
@@ -233,6 +272,15 @@ def team_detail():
 
 
 @teams_api.get("/api/team/assignments")
+@answers(200, 422)
+@query(
+    {
+        "q": text(200, description="Literal text in the task or case"),
+        "status": text(choices=("", "pending", "in_progress", "completed", "reviewed")),
+        "scope": text(choices=("me", "team"), default="me", description="team is for managers; anyone else sees their own"),
+        "page": integer(1, 1000000, default=1),
+    }
+)
 @require_permission("cases.read")
 def list_assignments():
     query = request.args.get("q", "").strip()
@@ -290,7 +338,16 @@ def list_assignments():
 
 
 @teams_api.post("/api/team/invitations")
+@answers(201, 403, 422, 429)
 @login_required
+@request_body(
+    {
+        "email": text(254, format="email"),
+        "role": text(choices=TEAM_ROLES),
+        "current_password": text(72, description="The inviting manager's own password, needed to invite a manager"),
+    },
+    required=("email", "role"),
+)
 def invite_member():
     from .auth import re_email, step_up_refusal
 
@@ -306,9 +363,8 @@ def invite_member():
         or not re_email(data["email"])
         or not isinstance(data.get("role"), str)
         or data["role"] not in allowed_roles()
-        or not {"email", "role"} <= set(data) <= {"email", "role", "current_password"}
     ):
-        return error_response("INVALID_INVITATION", "حدد البريد والدور المسموح", 422)
+        return error_response("INVALID_INVITATION_REQUEST", "حدد البريد والدور المسموح", 422)
     if data["role"] in MANAGEMENT_ROLES:
         # An invitation as manager hands out management as a promotion does, so it is confirmed the same way.
         refused = step_up_refusal(current_user() or {}, data.get("current_password"), INVITATION_STEP_UP_MESSAGE)
@@ -317,7 +373,7 @@ def invite_member():
     email = data["email"].strip().lower()
     token = secrets.token_urlsafe(32)
     now = utc_now()
-    expires = (now + timedelta(days=1)).isoformat().replace("+00:00", "Z")
+    expires = iso_stamp(now + timedelta(days=1))
     with transaction():
         # One live invitation per address: a new link (another role, a lost message) ends the earlier ones.
         get_db().execute(
@@ -328,24 +384,27 @@ def invite_member():
             "INSERT INTO team_invitations (workspace_id, email, role, token_hash, created_by, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
             (workspace_id(), email, data["role"], hashlib.sha256(token.encode()).hexdigest(), actor_id(), expires),
         )
-        record_audit(get_db(), "invite", "team", workspace_id(), details={"role": data["role"]})
+        record_audit(get_db(), "invite", "team", workspace_id(), details={"role": data["role"], "email": email})
     return jsonify({"invitation_token": token, "expires_at": expires}), 201
 
 
 @teams_api.patch("/api/team/members/<int:user_id>")
+@answers(200, 403, 404, 409, 422, 429)
 @login_required
+@request_body(
+    {
+        "role": text(choices=TEAM_ROLES),
+        "current_password": text(72, description="The acting manager's own password, needed to promote to or demote from manager"),
+    },
+    required=("role",),
+)
 def change_member(user_id):
     if not manager():
         return error_response("PERMISSION_DENIED", "تغيير الأدوار للمدير فقط", 403)
     from .auth import end_person_sessions, step_up_refusal
 
     data = request.get_json(silent=True)
-    if (
-        not isinstance(data, dict)
-        or not isinstance(data.get("role"), str)
-        or data["role"] not in allowed_roles()
-        or not {"role"} <= set(data) <= {"role", "current_password"}
-    ):
+    if not isinstance(data, dict) or not isinstance(data.get("role"), str) or data["role"] not in allowed_roles():
         return error_response("INVALID_ROLE", "الدور غير مسموح", 422)
     member_query = "SELECT role, is_active, delegate_of FROM users WHERE id = ? AND workspace_id = ? AND is_active = 1"
     before = get_db().execute(member_query, (user_id, workspace_id())).fetchone()
@@ -371,6 +430,10 @@ def change_member(user_id):
         refused = delegate_persistence_refused(current_user())
         if refused is not None:
             return refused
+        if member["role"] == data["role"]:
+            # The member already holds the role (a form left open while another manager changed it): nothing changes,
+            # so no session ends, no token or invitation is withdrawn and no role change is recorded.
+            return jsonify({"updated": False})
         if removes_last_manager(member, {"role": data["role"]}, workspace_id(), user_id):
             return error_response("LAST_MANAGER", "لا يمكن إزالة آخر مدير", 409)
         if member_change_needs_step_up(member, {"role": data["role"]}) and not verified:
@@ -384,12 +447,23 @@ def change_member(user_id):
             from .api_tokens import revoke_person_tokens
 
             revoke_person_tokens(user_id, "role_changed")
-        record_audit(get_db(), "role_change", "user", user_id, details={"from": member["role"], "to": data["role"]})
+        details: dict[str, object] = {"from": member["role"], "to": data["role"]}
+        # Invitations the person issued end when they leave the management roles that let them invite; a move between
+        # those roles (manager to administrator or back) keeps them.
+        withdrawn = withdraw_issued_invitations(user_id) if data["role"] not in MANAGEMENT_ROLES else 0
+        if withdrawn:
+            details["invitations_withdrawn"] = withdrawn
+        record_audit(get_db(), "role_change", "user", user_id, details=details)
     return jsonify({"updated": True})
 
 
 @teams_api.put("/api/team/roles/<role>")
+@answers(200, 403, 422)
 @login_required
+@request_body(
+    {"permissions": array(text(), description="The permissions the role keeps in this team, within the role's own")},
+    required=("permissions",),
+)
 def role_policy(role):
     from .security import effective_permissions
 
@@ -418,7 +492,17 @@ def role_policy(role):
 
 @teams_api.post("/api/team/assignments")
 @case_policy(case_from="body")
+@answers(200, 201, 403, 409, 422)
 @login_required
+@request_body(
+    {
+        "job_id": integer(description="A completed import of the case"),
+        "case_id": integer(description="The case the import belongs to"),
+        "assignee": integer(description="An active member of the team"),
+        "instructions": text(2000, min_length=3, description="Surrounding spaces are ignored"),
+    },
+    required=("job_id", "case_id", "assignee", "instructions"),
+)
 def assign_logs():
     from .cases import _case_row, _history
     from .ingestion import _job_access
@@ -501,8 +585,17 @@ def assign_logs():
 
 
 @teams_api.patch("/api/team/assignments/<int:assignment_id>")
-@case_policy(case_from="assignment")
+# The assignee may see only the batch the work is on; the view checks that batch itself (job_visible), as it always has.
+@case_policy(case_from="assignment", batch_member=("PATCH",))
+@answers(200, 403, 404, 409, 422)
 @login_required
+@request_body(
+    {
+        "status": text(choices=("in_progress", "completed")),
+        "expected_status": text(description="The task status the person saw; refused with 409 TASK_CHANGED when it has changed since"),
+    },
+    required=("status",),
+)
 def update_assignment(assignment_id):
     if not has_permission(current_user(), "cases.update"):
         return error_response("PERMISSION_DENIED", "الدور لا يسمح بتحديث مهام التحقيق", 403)
@@ -514,7 +607,7 @@ def update_assignment(assignment_id):
 
 
 def update_assignment_status(assignment_id, status, expected_status=None):
-    from .cases import _history
+    from .cases import _history, task_status_change
 
     with transaction():
         row = (
@@ -544,24 +637,36 @@ def update_assignment_status(assignment_id, status, expected_status=None):
             )
         if expected_status is not None and expected_status != row["task_status"]:
             return error_response("TASK_CHANGED", "تغيرت المهمة. حدّث القائمة قبل المتابعة", 409)
+        # The task follows the same review rules as any other (socify.cases.task_status_change).
+        task = get_db().execute("SELECT * FROM case_tasks WHERE id = ?", (row["task_id"],)).fetchone()
+        refusal, changes, marker = task_status_change(task, status)
+        if refusal is not None:
+            return refusal
         completed = status in {"completed", "reviewed"}
-        completed_at = iso_now() if completed else None
-        get_db().execute(
-            "UPDATE case_tasks SET status = ?, completed_by = ?, completed_at = ? WHERE id = ?",
-            (status, actor_id() if completed else None, completed_at, row["task_id"]),
-        )
+        # The assignment shows the task's own completion time (a review keeps the time the work was completed).
+        completed_at = changes.get("completed_at", task["completed_at"]) if completed else None
+        get_db().execute(f"UPDATE case_tasks SET {', '.join(f'{column} = ?' for column in changes)} WHERE id = ?", (*changes.values(), row["task_id"]))
         get_db().execute(
             "UPDATE team_log_assignments SET state = ?, completed_at = ? WHERE id = ?",
             ("completed" if completed else "assigned" if status == "pending" else status, completed_at, assignment_id),
         )
         _history(get_db(), row["case_id"], "assigned_logs_updated", None, {"assignment_id": assignment_id, "status": status})
-        record_audit(get_db(), "update", "team_logs", assignment_id, details={"status": status, "case_id": row["case_id"]})
+        record_audit(get_db(), "update", "team_logs", assignment_id, details={"status": status, "case_id": row["case_id"], **marker})
         version = get_db().execute("SELECT version FROM incident_cases WHERE id=?", (row["case_id"],)).fetchone()[0]
     return jsonify({"id": row["task_id"], "status": status, "updated": True, "case_version_before": row["case_version"], "case_version": version})
 
 
 @teams_api.post("/api/team/members/<int:user_id>/deactivate")
+@answers(200, 403, 404, 409, 422, 429)
 @login_required
+@request_body(
+    {
+        "handoff_to": integer(nullable=True, description="Another member who takes over the open work"),
+        "reason": text(1000, min_length=1, description="Surrounding spaces are ignored"),
+        "current_password": text(72, description="The acting manager's own password, needed to switch a manager off"),
+    },
+    required=("reason",),
+)
 def deactivate_member(user_id: int):
     from .autopsy_domain import custody, text_value
 
@@ -571,7 +676,7 @@ def deactivate_member(user_id: int):
 
     data = request.get_json(silent=True)
     try:
-        if not isinstance(data, dict) or set(data) - {"handoff_to", "reason", "current_password"}:
+        if not isinstance(data, dict):
             raise ValidationError("حدد سبب الإيقاف والبديل إن كانت هناك مسؤوليات")
         reason = text_value(data.get("reason"), 1000, True)
         target = data.get("handoff_to")
@@ -644,11 +749,18 @@ def deactivate_member(user_id: int):
             )
             if duplicate:
                 return error_response("HANDOFF_ASSIGNMENT_CONFLICT", "البديل لديه إسناد لهذه الدفعة؛ اختر بديلًا آخر أو عالج الإسناد الحالي أولًا", 409)
+            from .cases import set_case_owner
+
             for case in cases:
-                get_db().execute(
-                    "INSERT INTO autopsy_case_members(case_id, user_id, responsibility, assigned_by, assigned_at) VALUES (?, ?, 'owner', ?, ?) ON CONFLICT(case_id, user_id) DO UPDATE SET responsibility = 'owner', assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at",
-                    (case["id"], target, actor_id(), iso_now()),
-                )
+                # The replacement owns the cases the member was assigned; in the others (the member's open tasks,
+                # corrective actions or escalations only) they join as an investigator, so no case gets a second owner.
+                if get_db().execute("SELECT 1 FROM incident_cases WHERE id = ? AND assignee = ?", (case["id"], user_id)).fetchone():
+                    set_case_owner(get_db(), case["id"], target, actor_id(), iso_now())
+                else:
+                    get_db().execute(
+                        "INSERT INTO autopsy_case_members(case_id, user_id, responsibility, assigned_by, assigned_at) VALUES (?, ?, 'investigator', ?, ?) ON CONFLICT(case_id, user_id) DO NOTHING",
+                        (case["id"], target, actor_id(), iso_now()),
+                    )
                 get_db().execute(
                     "UPDATE incident_cases SET assignee = CASE WHEN assignee = ? THEN ? ELSE assignee END WHERE id = ?", (user_id, target, case["id"])
                 )
@@ -683,24 +795,43 @@ def deactivate_member(user_id: int):
         from .api_tokens import revoke_person_tokens
 
         revoke_person_tokens(user_id, "deactivated")
+        from .mssp import withdraw_case_connector_keys
+
         details = {"handoff_to": target, "reason": reason, "cases": len(cases)}
         if member["delegate_of"] is not None or grants_ended:
             details["grants_revoked"] = grants_ended
+        # What acted with the member's own authority ends with it: the invitations they issued and the ingest keys they
+        # issued through a case's SIEM connector. The team's log source keys and intake secrets stay (team assets).
+        withdrawn = {
+            "invitations_withdrawn": withdraw_issued_invitations(user_id),
+            "ingest_keys_withdrawn": withdraw_case_connector_keys(user_id, workspace_id()),
+        }
+        details.update({key: count for key, count in withdrawn.items() if count})
         record_audit(get_db(), "deactivate", "user", user_id, details=details)
     return jsonify({"deactivated": True, "handoff_to": target, "cases_transferred": len(cases), "grants_revoked": grants_ended})
 
 
 @teams_api.post("/api/cases/<int:case_id>/handoff")
+@answers(200, 403, 404, 409, 422)
 @login_required
+@request_body(
+    {
+        "from_user": integer(1, description="The case member handing the work over"),
+        "to_user": integer(1, description="The member taking it; not from_user"),
+        "version": integer(1, description="The case's current version"),
+        "reason": text(1000, min_length=1, description="Surrounding spaces are ignored"),
+    },
+    required=("from_user", "to_user", "version", "reason"),
+)
 def shift_handoff(case_id: int):
     from .autopsy_domain import custody, member_has_open_work, text_value, touch_case
-    from .cases import _case_row
+    from .cases import _case_row, set_case_owner
 
     if not manager() or not all(has_permission(current_user(), permission) for permission in ("cases.update", "cases.assign")):
         return error_response("PERMISSION_DENIED", "تسليم المناوبة للمدير المخول فقط", 403)
     data = request.get_json(silent=True)
     try:
-        if not isinstance(data, dict) or set(data) != {"from_user", "to_user", "version", "reason"}:
+        if not isinstance(data, dict) or not {"from_user", "to_user", "version", "reason"} <= data.keys():
             raise ValidationError("حدد المسؤول السابق والبديل والإصدار والسبب")
         source, target = data["from_user"], data["to_user"]
         if any(type(item) is not int or item < 1 for item in (source, target, data["version"])) or source == target:
@@ -750,12 +881,19 @@ def shift_handoff(case_id: int):
         if duplicate:
             return error_response("HANDOFF_ASSIGNMENT_CONFLICT", "البديل لديه إسناد لهذه الدفعة؛ عالج الإسناد الحالي أولًا", 409)
         responsibility = get_db().execute("SELECT responsibility FROM autopsy_case_members WHERE case_id=? AND user_id=?", (case_id, source)).fetchone()[0]
-        if responsibility == "previous_shift":
-            responsibility = "owner" if case["assignee"] == source else "investigator"
-        get_db().execute(
-            "INSERT INTO autopsy_case_members(case_id,user_id,responsibility,assigned_by,assigned_at) VALUES (?,?,?,?,?) ON CONFLICT(case_id,user_id) DO UPDATE SET responsibility=excluded.responsibility,assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at",
-            (case_id, target, responsibility, actor_id(), iso_now()),
-        )
+        # Ownership passes with the assignee's shift only; anyone else (a past shift, or a membership still marked owner
+        # from before) hands on an investigator's part, so the case keeps one owner.
+        if case["assignee"] == source:
+            responsibility = "owner"
+        elif responsibility in {"previous_shift", "owner"}:
+            responsibility = "investigator"
+        if responsibility == "owner":
+            set_case_owner(get_db(), case_id, target, actor_id(), iso_now())
+        else:
+            get_db().execute(
+                "INSERT INTO autopsy_case_members(case_id,user_id,responsibility,assigned_by,assigned_at) VALUES (?,?,?,?,?) ON CONFLICT(case_id,user_id) DO UPDATE SET responsibility=excluded.responsibility,assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at",
+                (case_id, target, responsibility, actor_id(), iso_now()),
+            )
         get_db().execute(
             "UPDATE autopsy_case_members SET responsibility='previous_shift',assigned_by=?,assigned_at=? WHERE case_id=? AND user_id=?",
             (actor_id(), iso_now(), case_id, source),

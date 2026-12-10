@@ -79,6 +79,8 @@ def audit_pages(output: Path) -> list[dict]:
                 "DATABASE": str(directory / "socify.db"),
                 "ENV_NAME": "development",
                 "DEMO_MODE": True,
+                # The audit signs in its own administrator directly; the server-wide MFA requirement stays off here.
+                "REQUIRE_MFA_FOR_MANAGERS": False,
                 "REQUIRE_CASE_APPROVAL": True,
                 "REQUIRE_INVESTIGATION_SELECTION": True,
                 "SECRET_KEY": keys["SOCIFY_SECRET_KEY"],

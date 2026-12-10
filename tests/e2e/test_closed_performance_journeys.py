@@ -7,7 +7,7 @@ import pytest
 from playwright.sync_api import expect
 
 from socify.timeutils import iso_now, utc_now
-from tests.e2e.browser_helpers import account_menu, keep_request_interception
+from tests.e2e.browser_helpers import STATE_TIMEOUT, account_menu, keep_request_interception
 from tests.e2e.test_batch_boundary_journeys import restrict_batch, upload_logs
 from tests.e2e.test_investigation_link_journeys import capture, choose, corrective_dialog, records, root_cause
 from tests.e2e.test_performance_goal_journeys import counter, delivery, period
@@ -30,6 +30,9 @@ def test_analyst_can_follow_closed_work_from_performance(app, database, language
             choose(j, dialog, "root_cause_id", "Retained identity policy gap")
             choose(j, dialog, "why_id", "Why was the identity scope missed?")
             j.click("button", "حفظ", dialog)
+            # The dialog closes only once the follow-up is stored: the case is closed behind the page after that, never
+            # while the save may still be on its way.
+            expect(dialog).not_to_be_visible(timeout=STATE_TIMEOUT)
         close_existing_case(database, j, result)
         j.nav("الأداء")
         assert counter(j, "أغلقت خلال الفترة") == 1
@@ -46,9 +49,11 @@ def test_analyst_can_follow_closed_work_from_performance(app, database, language
             dialog.locator("input[name=status]").fill(j.page.evaluate("autopsyLabel('validated')"))
             dialog.locator("textarea[name=validation]").fill("The retained approval was independently reviewed and the corrective action verified.")
             j.click("button", "حفظ", dialog)
+            # Closed by a stored change, not by a quiet network: only then is the stored status read.
+            expect(dialog).not_to_be_visible(timeout=STATE_TIMEOUT)
             assert records(j, "corrective")[0]["payload"]["status"] == "validated"
         else:
-            expect(j.page.get_by_role("button", name=j.text("إكمال المهمة"), exact=True)).to_have_count(0)
+            expect(j.page.get_by_role("button", name=j.row_action("إكمال المهمة"))).to_have_count(0)
         result["outcomes"] = ["closed work reached from its performance count and retained follow-up completed"]
         capture(j, result)
 

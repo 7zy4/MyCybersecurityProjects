@@ -6,7 +6,8 @@ from tests.conftest import DEMO_LOGIN_VALUE
 @pytest.mark.parametrize(
     "method,path,payload,status,code",
     [
-        ("get", "/api/incidents?page=no", None, 400, "INVALID_PAGINATION"),
+        ("get", "/api/incidents?page=no", None, 422, "INVALID_PAGINATION"),
+        ("get", "/api/audit?page=no", None, 422, "INVALID_PAGINATION"),
         ("get", "/api/incidents?q=" + "x" * 201, None, 422, "QUERY_TOO_LONG"),
         ("post", "/api/incidents", [], 400, "INVALID_JSON"),
         ("post", "/api/incidents", {}, 422, "INVALID_CASE"),
@@ -18,6 +19,8 @@ from tests.conftest import DEMO_LOGIN_VALUE
         ("post", "/api/sources", [], 400, "INVALID_JSON"),
         ("post", "/api/sources", {}, 422, "INVALID_SOURCE_NAME"),
         ("post", "/api/sources", {"name": "Source", "type": "bad"}, 422, "INVALID_SOURCE_TYPE"),
+        ("post", "/api/sources", {"name": "Source", "type": []}, 422, "INVALID_SOURCE_TYPE"),
+        ("post", "/api/sources", {"name": "Source", "type": {}}, 422, "INVALID_SOURCE_TYPE"),
         ("post", "/api/sources", {"name": "Source", "type": "file", "endpoint": 3}, 422, "INVALID_SOURCE_ENDPOINT"),
         ("post", "/api/sources", {"name": "Source", "type": "file", "credential": ""}, 422, "INVALID_SOURCE_CREDENTIAL"),
         ("post", "/api/sources", {"name": "Source", "type": "file", "is_active": 1}, 422, "INVALID_SOURCE_STATE"),
@@ -120,9 +123,13 @@ def test_case_validation_and_task_lifecycle(client, login_as, user_ids, database
     task_url = f"{url}/tasks/{task.json['id']}"
     assert client.patch(task_url, json={"status": "invalid"}).status_code == 422
     for state in ["in_progress", "completed", "reviewed", "pending"]:
+        if state == "reviewed":
+            # A review is another person's sign-off on the completed task.
+            login_as("soc_manager")
         assert client.patch(task_url, json={"status": state}).json["status"] == state
         stored = next(item for item in client.get(url).json["tasks"] if item["id"] == task.json["id"])
         assert bool(stored["completed_at"]) == (state in {"completed", "reviewed"})
+    login_as("admin")
     evidence = {"type": "raw_log", "reference_id": "boundary-log", "title": "Evidence", "content": "Synthetic log"}
     assert client.post(url + "/evidence", json=evidence).status_code == 201
     assert client.post(url + "/evidence", json=evidence).status_code == 409
@@ -144,3 +151,15 @@ def test_admin_role_changes_and_mfa_recovery(client, login_as, user_ids, databas
         client.delete(f"/api/admin/users/{identifier}/mfa", json={"reason": "Verified recovery request", "current_password": DEMO_LOGIN_VALUE}).status_code
         == 204
     )
+
+
+def test_the_case_list_pages_cases_updated_together_in_a_stable_order(client, login_as, database):
+    login_as("soc_manager")
+    created = [
+        client.post("/api/incidents", json={"title": f"Same moment case {index}", "reason": "alert_review", "objective": "Page order"}).json["id"]
+        for index in range(3)
+    ]
+    database.execute(f"UPDATE incident_cases SET updated_at = '2999-01-01T00:00:00Z' WHERE id IN ({','.join('?' * len(created))})", created)
+    pages = [client.get(f"/api/incidents?page_size=1&page={page}").json["items"][0]["id"] for page in (1, 2, 3)]
+    # Ties on the update time are ordered by the newest case first, so no case repeats or drops out across pages.
+    assert pages == sorted(created, reverse=True)

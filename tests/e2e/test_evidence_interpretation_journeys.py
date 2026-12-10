@@ -1,8 +1,7 @@
-"""Scripted evidence decisions; no human study or native-export acceptance claim."""
+"""Conflicting mail authentication claims and periodic traffic beside maintenance evidence lead to qualified decisions."""
 
 import hashlib
 import json
-import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.message import EmailMessage
@@ -14,7 +13,7 @@ import pytest
 from playwright.sync_api import expect
 
 import tests.e2e.test_review_workflow as review_module
-from tests.e2e.browser_helpers import assert_accessible
+from tests.e2e.browser_helpers import assert_accessible, row_action
 from tests.e2e.test_email_goal_journeys import reviews, upload
 from tests.e2e.test_followup_decision_journeys import preview_note
 from tests.e2e.test_investigation_link_journeys import choose, note_dialog, records
@@ -23,30 +22,6 @@ from tests.e2e.test_review_workflow import review_session
 from tests.unit.test_telemetry import zeek
 
 ARTIFACTS = Path("artifacts/e2e/evidence-interpretation")
-FILES = (
-    "socify/autopsy_email.py",
-    "socify/network_insights.py",
-    "static/autopsy_analysis.js",
-    "static/telemetry.js",
-    "static/autopsy_reports.js",
-    "static/socify.css",
-)
-SCENARIOS = {
-    "AFTER-47": {
-        "hypothesis": "Conflicting retained mail authentication claims can be investigated without asserting live SPF/DKIM validation.",
-        "nearest_prior": "test_email_goal_journeys.py::mail-header-language checks one mismatch and readable labels, not conflicting authserv-id trust or a saved decision.",
-        "novel_boundary": "Two contradictory Authentication-Results origins; qualified conclusion plus a linked pending follow-up and report preview.",
-    },
-    "AFTER-48": {
-        "hypothesis": "Periodicity can be compared with maintenance evidence without being treated as a command-and-control verdict.",
-        "nearest_prior": "test_telemetry_browser.py::test_telemetry_investigation_and_evidence_navigation checks details/event links, not a competing maintenance explanation.",
-        "novel_boundary": "Regular heartbeat with matching independent maintenance evidence and irregular control; retained qualified decision, case remains open.",
-    },
-}
-
-
-def fingerprints():
-    return {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in FILES}
 
 
 @contextmanager
@@ -55,32 +30,13 @@ def decision_session(app, monkeypatch, language, scenario):
     folder.mkdir(parents=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", folder)
     with review_session(app, language, scenario) as (j, _manager, result):
-        result.update(
-            **SCENARIOS[scenario],
-            plan_id=scenario,
-            interpretation_kind="Scripted decision hypothesis and observed interface behavior; no human participants or inferred satisfaction",
-            human_participants=0,
-            clean_round_claim=False,
-            native_export_claim=False,
-            checked_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),  # noqa: S603,S607
-            test_file_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            production_hashes_before=fingerprints(),
-            setup_provenance="Isolated seeded accounts only. Initial case, all evidence uploads, decisions and report generation use actual UI; API reads independently assert persisted state.",
-            evidence_folder=str(folder),
-        )
         external = []
         j.page.on("request", lambda request: external.append(request.url) if urlsplit(request.url).hostname not in {"127.0.0.1", "localhost", None} else None)
         try:
             yield j, result, folder
             assert not external, "Unexpected external browser request"
-            result["outcome_classification"] = "completed scripted decision task"
-        except Exception as error:
-            result["outcome_classification"] = "product failure" if "PRODUCT:" in str(error) else "unclassified failure pending review"
-            raise
         finally:
             result["external_browser_requests"] = external
-            result["production_hashes_after"] = fingerprints()
-            result["product_changed_during_attempt"] = result["production_hashes_before"] != result["production_hashes_after"]
 
 
 def fixture(folder, result, filename, body, purpose):
@@ -175,7 +131,7 @@ def mail(subject, conflicting=False):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_conflicting_mail_claims_lead_to_qualified_followup(app, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "AFTER-47") as (j, result, folder):
+    with decision_session(app, monkeypatch, language, "mail-conflicting-authentication") as (j, result, folder):
         control = mail("Unrelated maintenance notice")
         content = mail("Forwarded authentication claims", conflicting=True)
         fixture(folder, result, "unrelated-control.eml", control, "Unrelated inert message with no Authentication-Results")
@@ -232,7 +188,7 @@ def upload_records(j, rows, filename):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_periodicity_is_compared_with_maintenance_evidence(app, monkeypatch, language):
-    with decision_session(app, monkeypatch, language, "AFTER-48") as (j, result, folder):
+    with decision_session(app, monkeypatch, language, "periodic-traffic-maintenance") as (j, result, folder):
         regular = [zeek(i, uid=f"MAINT-{i}") for i in range(7)]
         irregular = [
             zeek(i, ts=1790000000 + offset, uid=f"CONTROL-{i}", **{"id.resp_h": "203.0.113.44"}) for i, offset in enumerate((0, 13, 70, 99, 240, 490, 900))
@@ -271,11 +227,13 @@ def test_periodicity_is_compared_with_maintenance_evidence(app, monkeypatch, lan
         j.click("button", "إغلاق", j.page.get_by_role("dialog"))
         j.click("link", "الملفات")
         j.click("link", "الشبكة")
-        row = j.page.locator(".network-results tbody tr").filter(has=j.page.get_by_role("button", name="203.0.113.9", exact=True))
+        # A destination's button is named with its whole row (source and port), since one address can sit on several rows.
+        row = j.page.locator(".network-results tbody tr").filter(has=j.page.get_by_role("button", name=row_action("203.0.113.9")))
         expect(row).to_contain_text("دوري" if language == "ar" else "Periodic")
-        control = j.page.locator(".network-results tbody tr").filter(has=j.page.get_by_role("button", name="203.0.113.44", exact=True))
+        control = j.page.locator(".network-results tbody tr").filter(has=j.page.get_by_role("button", name=row_action("203.0.113.44")))
         expect(control).not_to_contain_text("دوري" if language == "ar" else "Periodic")
-        j.click("button", "203.0.113.9", row)
+        row.get_by_role("button", name=row_action("203.0.113.9")).click()
+        j.settle()
         detail = j.page.locator(".network-detail")
         expected_percent = j.page.evaluate("new Intl.NumberFormat(SOCifyLocale.language).format(100)") + "%"
         expect(detail).to_contain_text(expected_percent)
@@ -290,7 +248,8 @@ def test_periodicity_is_compared_with_maintenance_evidence(app, monkeypatch, lan
         expect(j.page.get_by_role("dialog")).to_contain_text('"ts": 1790000000')
         capture(j, result, folder, "underlying-connection")
         j.click("button", "إغلاق", j.page.get_by_role("dialog"))
-        j.click("button", "203.0.113.44", control)
+        control.get_by_role("button", name=row_action("203.0.113.44")).click()
+        j.settle()
         expect(detail).to_contain_text("203.0.113.44")
         assert detail.locator(".evidence-links button").count() == 7
         note = (

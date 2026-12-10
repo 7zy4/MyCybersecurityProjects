@@ -4,8 +4,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  {#- The same icon and bar colour as every other page; without the icon link the browser asks for /favicon.ico and is
+      answered with this page again. -#}
+  <meta name="theme-color" content="#141415">
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand-mark.svg') }}">
   <title data-ui-copy>الصفحة غير متاحة | {{ product_name }}</title>
-  <script src="{{ url_for('static', filename='localization.js') }}"></script>
+  <script src="{{ url_for('static', filename='interface-language.js') }}" data-english-catalog="{{ url_for('static', filename='localization.js') }}"></script>
   <script src="{{ url_for('static', filename='theme.js') }}"></script>
   <link rel="stylesheet" href="{{ url_for('static', filename='fonts.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='tokens.css') }}">

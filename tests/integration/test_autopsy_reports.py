@@ -3,13 +3,15 @@ import io
 import json
 import sqlite3
 import zipfile
+from datetime import timedelta
 
 import pytest
 
 from socify.autopsy_domain import canonical
 from socify.autopsy_report_render import bundled_report_asset_fetcher
-from socify.autopsy_reports import case_metrics, duration
 from socify.autopsy_worker import run_autopsy_worker_once
+from socify.autopsy_workflow import factual_metrics
+from socify.timeutils import parse_timestamp, utc_now
 from tests.conftest import linux_only
 
 
@@ -56,6 +58,9 @@ def test_local_report_formats_snapshot_review_and_closure(autopsy_case, app, cli
     for task in client.get(base).json["tasks"]:
         assert client.patch(f"/api/incidents/{case_id}/tasks/{task['id']}", json={"status": "completed"}).status_code == 200
     assert transition(client, case_id, "awaiting_review").status_code == 200
+    if quick_close:
+        # The manager decides on a quick report only once it reaches them; a saved draft is refused (409).
+        assert client.post(base + "/quick-report/escalate", json={}).status_code == 200
     created = request_report(client, case_id)
     assert created.status_code == 202, created.json
     report_id = created.json["id"]
@@ -166,6 +171,52 @@ def test_local_report_formats_snapshot_review_and_closure(autopsy_case, app, cli
     assert database.execute("SELECT content FROM autopsy_report_files WHERE report_id = ? AND format = 'pdf'", (report_id,)).fetchone()[0][:5] != b"%PDF-"
 
 
+def _queued_report(client, case_id):
+    assert transition(client, case_id, "investigating").status_code == 200
+    assert transition(client, case_id, "awaiting_review").status_code == 200
+    created = request_report(client, case_id)
+    assert created.status_code == 202, created.json
+    return created.json
+
+
+@pytest.mark.parametrize(("budget", "lease"), [(None, 180), ("20", 120), ("300", 360), ("600", 660)])
+def test_a_claimed_report_job_is_leased_for_the_whole_report_budget(autopsy_case, app, client, monkeypatch, budget, lease):
+    from socify import autopsy_worker
+
+    if budget is None:
+        monkeypatch.delenv("SOCIFY_ANALYSIS_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("SOCIFY_ANALYSIS_TIMEOUT_SECONDS", budget)
+    report = _queued_report(client, autopsy_case)
+    with app.app_context():
+        before = utc_now()
+        job = autopsy_worker.claim_job("lease-test")
+    assert job["id"] == report["job_id"]
+    # The budget plus a minute for the request and the write, and never less than two minutes.
+    held = (parse_timestamp(job["lease_expires_at"]) - before).total_seconds()
+    assert lease <= held < lease + 5, held
+
+
+def test_a_report_written_after_its_budget_but_inside_its_lease_is_kept(autopsy_case, app, client, monkeypatch):
+    from socify import autopsy_worker
+
+    monkeypatch.setenv("SOCIFY_ANALYSIS_TIMEOUT_SECONDS", "300")
+    report = _queued_report(client, autopsy_case)
+    elapsed = {"render": timedelta(0)}
+    monkeypatch.setattr(autopsy_worker, "utc_now", lambda: utc_now() + elapsed["render"])
+
+    def long_render(payload):
+        # Longer than the budget and than the two-minute lease jobs used to get; inside the budget plus its margin.
+        elapsed["render"] = timedelta(seconds=330)
+        return {kind: b"Rendered after a long wait" for kind in ("json", "html", "md", "pdf", "docx")}
+
+    monkeypatch.setattr(autopsy_worker, "compute_report", long_render)
+    with app.app_context():
+        assert run_autopsy_worker_once("long-renderer") == report["job_id"]
+    ready = client.get(f"/api/cases/{autopsy_case}/reports/{report['id']}").json
+    assert ready["job"]["state"] == "completed" and set(ready["formats"]) == {"json", "html", "md", "pdf", "docx"}
+
+
 def test_stale_approval_and_closure_cannot_use_legacy_override(autopsy_case, app, client, login_as, monkeypatch):
     from socify import autopsy_worker
 
@@ -246,14 +297,114 @@ def test_renderer_rejects_every_unbundled_resource(url):
 
 
 def test_evidence_based_metrics_do_not_invent_unknown_or_negative_durations():
-    assert duration(None, "2026-10-24T12:00:00Z") is None
-    assert duration("2026-10-24T12:00:00Z", "2026-10-24T11:00:00Z") is None
-    metrics = case_metrics(
+    now = parse_timestamp("2026-10-25T00:00:00Z")
+    metrics = factual_metrics(
+        {"closed_at": None},
         {
-            "foothold": [{"payload": {"first_observed_at": "2026-10-24T10:00:00Z", "evidence_id": 1}}],
-            "response": [{"payload": {"phase": "detection", "status": "succeeded", "performed_at": "2026-10-24T10:03:00Z", "evidence_id": 2}}],
-        }
+            "foothold": [{"first_observed_at": "2026-10-24T10:00:00Z", "evidence_id": 1}],
+            "response": [
+                {"phase": "detection", "status": "succeeded", "performed_at": "2026-10-24T10:03:00Z", "evidence_id": 2},
+                # A containment time recorded before detection is a negative interval: left out, and said so.
+                {"phase": "containment", "status": "succeeded", "performed_at": "2026-10-24T09:00:00Z", "evidence_id": 3},
+                # A time without its evidence counts for nothing.
+                {"phase": "acknowledgement", "status": "succeeded", "performed_at": "2026-10-24T10:04:00Z"},
+            ],
+        },
+        now,
     )
     assert metrics["detection_delay_seconds"] == 180
-    assert metrics["containment_delay_seconds"] is None
+    assert metrics["containment_delay_seconds"] is None and "containment: negative interval excluded" in metrics["issues"]
     assert metrics["acknowledgement_delay_seconds"] is None
+    assert metrics["closure_delay_seconds"] is None
+    # A time in the future is not evidence of anything yet.
+    future = factual_metrics(
+        {"closed_at": None},
+        {"response": [{"phase": "detection", "status": "succeeded", "performed_at": "2026-10-26T00:00:00Z", "evidence_id": 1}]},
+        now,
+    )
+    assert future["milestones"]["detection"] is None and "detection: future timestamp" in future["issues"]
+
+
+def test_a_person_at_their_report_limit_is_refused_before_the_snapshot_is_built(autopsy_case, client, login_as, monkeypatch):
+    from socify import autopsy_reports
+
+    base = f"/api/cases/{autopsy_case}"
+
+    def ask():
+        return client.post(base + "/reports", json={"version": client.get(base).json["version"], "profile": "metadata_only_v1"})
+
+    assert [ask().status_code for _ in range(3)] == [202, 202, 202]
+    built = []
+    original = autopsy_reports.build_snapshot
+    monkeypatch.setattr(autopsy_reports, "build_snapshot", lambda *args, **kwargs: built.append(args) or original(*args, **kwargs))
+    # Building the snapshot reads the whole case: a person at their limit is refused without one being built.
+    refused = ask()
+    assert refused.status_code == 429 and refused.json["error"]["code"] == "REPORT_JOBS_PER_PERSON"
+    assert built == []
+
+
+def test_one_person_has_at_most_three_reports_in_preparation(autopsy_case, client, login_as, database, user_ids):
+    base = f"/api/cases/{autopsy_case}"
+
+    def ask():
+        return client.post(base + "/reports", json={"version": client.get(base).json["version"], "profile": "metadata_only_v1"})
+
+    assert [ask().status_code for _ in range(3)] == [202, 202, 202]
+    refused = ask()
+    assert refused.status_code == 429 and refused.json["error"]["code"] == "REPORT_JOBS_PER_PERSON"
+    assert database.execute("SELECT COUNT(*) FROM autopsy_reports WHERE case_id = ?", (autopsy_case,)).fetchone()[0] == 3
+    # Someone else's report is not held back by it, and once one is prepared the analyst may ask again.
+    login_as("soc_manager")
+    assert ask().status_code == 202
+    database.execute(
+        "UPDATE autopsy_jobs SET state = 'completed' WHERE id = (SELECT MIN(id) FROM autopsy_jobs WHERE kind = 'report' AND created_by = ?)",
+        (user_ids["analyst"],),
+    )
+    login_as("analyst")
+    assert ask().status_code == 202
+
+
+def test_a_retried_report_meets_the_limits_a_new_report_meets(autopsy_case, client, login_as, database, user_ids):
+    base = f"/api/cases/{autopsy_case}"
+
+    def ask():
+        return client.post(base + "/reports", json={"version": client.get(base).json["version"], "profile": "metadata_only_v1"})
+
+    jobs = [ask().json["job_id"] for _ in range(3)]
+    # Cancelled while queued, a job keeps attempts at 0: cancel and retry must not lift the author past the limit.
+    assert client.post(base + f"/jobs/{jobs[0]}/cancel").status_code == 200
+    assert ask().status_code == 202
+    refused = client.post(base + f"/jobs/{jobs[0]}/retry")
+    assert refused.status_code == 429 and refused.json["error"]["code"] == "REPORT_JOBS_PER_PERSON"
+    # A manager retrying it meets the author's limit too, told whose limit it is.
+    login_as("soc_manager")
+    for_author = client.post(base + f"/jobs/{jobs[0]}/retry")
+    assert for_author.status_code == 429 and for_author.json["error"]["code"] == "REPORT_JOBS_PER_PERSON"
+    assert for_author.json["error"]["message"] != refused.json["error"]["message"]
+    assert database.execute("SELECT state FROM autopsy_jobs WHERE id = ?", (jobs[0],)).fetchone()["state"] == "cancelled"
+    # The team's queue holds 20 jobs of every kind; a retry is refused once it is full, whoever asks.
+    database.execute("UPDATE autopsy_jobs SET state = 'completed' WHERE kind = 'report' AND created_by = ? AND state = 'queued'", (user_ids["analyst"],))
+    for _ in range(20):
+        database.execute(
+            "INSERT INTO autopsy_jobs(case_id, kind, parameters, created_by, created_at) VALUES (?, 'report', '{}', ?, '2026-11-01T00:00:00Z')",
+            (autopsy_case, user_ids["soc_manager"]),
+        )
+    full = client.post(base + f"/jobs/{jobs[0]}/retry")
+    assert full.status_code == 429 and full.json["error"]["code"] == "JOB_QUEUE_FULL"
+    database.execute("UPDATE autopsy_jobs SET state = 'completed' WHERE created_by = ? AND state = 'queued'", (user_ids["soc_manager"],))
+    assert client.post(base + f"/jobs/{jobs[0]}/retry").status_code == 200
+
+
+def test_the_milestones_are_written_with_the_z_suffix_every_other_time_has():
+    now = parse_timestamp("2026-10-25T00:00:00Z")
+    metrics = factual_metrics(
+        {"closed_at": None},
+        {
+            "foothold": [{"first_observed_at": "2026-10-24T10:00:00+03:00", "evidence_id": 1}],
+            "response": [{"phase": "detection", "status": "succeeded", "performed_at": "2026-10-24T10:03:00.500Z", "evidence_id": 2}],
+        },
+        now,
+    )
+    assert metrics["milestones"]["first_evidenced_activity"] == "2026-10-24T07:00:00Z"
+    assert metrics["milestones"]["detection"] == "2026-10-24T10:03:00.500000Z"
+    assert not any("+00:00" in value for value in metrics["milestones"].values() if value)

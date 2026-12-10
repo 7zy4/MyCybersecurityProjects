@@ -13,7 +13,8 @@ def test_stale_assignment_leaves_ownership_membership_and_audit_intact(autopsy_c
     login_as("soc_manager")
     url = f"/api/cases/{autopsy_case}/members"
     original = client.get(f"/api/cases/{autopsy_case}").json["version"]
-    body = {"user_id": user_ids["analyst"], "responsibility": "owner", "version": original}
+    # A member other than the owner: the owner keeps that role until the case is handed over (CASE_OWNER_UNCHANGED).
+    body = {"user_id": user_ids["instructor"], "responsibility": "l1", "version": original}
     response = client.post(url, json=body)
     assert response.status_code == 200, response.json
     before = snapshot(client, autopsy_case)

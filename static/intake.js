@@ -26,6 +26,11 @@ window.SOCifyIntake = (() => {
   };
   const kindLabels = { wazuh: "Wazuh", elastic: "Elastic Security", splunk: "Splunk", sentinel: "Microsoft Sentinel", generic: () => t("صيغة SOCify العامة") };
   const kindLabel = (kind) => (typeof kindLabels[kind] === "function" ? kindLabels[kind]() : kindLabels[kind] || kind);
+  // "N cases match and the newest M are shown": the noun agrees with N (3 to 10 take the plural in Arabic).
+  const CASES_SHOWN_FORMS = {
+    few: "تطابق {0} قضايا ويُعرض أحدث {1}؛ ابحث بالمرجع أو العنوان لتضييق القائمة.",
+    other: "تطابق {0} قضية ويُعرض أحدث {1}؛ ابحث بالمرجع أو العنوان لتضييق القائمة.",
+  };
   const severityLabel = (value) => (value === "info" ? t("معلوماتي") : autopsyLabel(value));
   const severityBadge = (value) => node("span", { class: `badge badge-severity ${value === "info" ? "low" : value}`, text: severityLabel(value) });
   const columns = () => [t("التفاصيل"), t("الخطورة"), t("آخر ظهور"), t("التنبيه"), t("المصدر"), t("التكرار"), t("المسؤول"), t("الحالة")];
@@ -90,40 +95,59 @@ window.SOCifyIntake = (() => {
     const owner = alert.claimed_by_name
       ? node("p", { class: "intake-owner" }, [node("span", { text: t("يتولاه") }), personChip(alert.claimed_by_name), timeNode(alert.claimed_at, { class: "cell-meta" })])
       : null;
-    const take = button(mine ? t("إعادة إلى القائمة") : t("أتولى الفرز"), null);
+    // Several alerts can be open at once: each control names the alert it acts on.
+    const named = (control) => autopsyRowAction(control, alert.title);
+    const take = named(button(mine ? t("إعادة إلى القائمة") : t("أتولى الفرز"), null));
     take.addEventListener("click", busy(take, async () => { await api(`/api/intake/alerts/${alert.id}/${mine ? "release" : "claim"}`, { method: "POST", body: {} }); done(); }));
     const slot = node("div", { class: "intake-action-form" });
     const reveal = (form) => { slot.replaceChildren(form); form.querySelector("input,select")?.focus(); };
 
-    const create = button(t("إنشاء قضية"), null, "primary");
+    const create = named(button(t("إنشاء قضية"), null, "primary"));
     create.addEventListener("click", busy(create, async () => {
       const made = await api(`/api/intake/alerts/${alert.id}/case`, { method: "POST", body: {} });
       window.location.assign(`/cases/${made.case_id}`);
     }));
 
+    // The chooser lists the open cases the server finds for the search (100 at most, newest first) and says when more
+    // match, so an older case is found by its reference or title rather than missing from a silent partial list.
     const caseChoice = node("select", { name: "case_id", required: true }, [node("option", { value: "", text: t("اختر القضية") })]);
+    const caseSearch = node("input", { name: "case_q", type: "search", maxlength: 200, autocomplete: "off", placeholder: t("مرجع القضية أو عنوانها") });
+    const caseNote = node("p", { class: "field-hint", role: "status" });
+    const findSubmit = node("button", { type: "button", class: "button ghost", text: t("بحث القضايا") });
     const linkSubmit = node("button", { type: "submit", class: "button", text: t("ربط التنبيه") });
-    const linkForm = node("form", { class: "inline-action" }, [field(t("القضية"), caseChoice), linkSubmit]);
+    const linkForm = node("form", { class: "inline-action" }, [field(t("بحث القضايا"), caseSearch), findSubmit, field(t("القضية"), caseChoice), linkSubmit, caseNote]);
     linkForm.addEventListener("submit", busy(linkSubmit, async () => { await api(`/api/intake/alerts/${alert.id}/link`, { method: "POST", body: { case_id: Number(caseChoice.value) } }); done(); }));
-    const link = button(t("ربط بقضية"), () => {
-      reveal(linkForm);
-      if (caseChoice.options.length > 1) return;
-      api("/api/cases?page=1&page_size=50").then((cases) => cases.items.filter((item) => item.status !== "closed").forEach((item) => caseChoice.append(node("option", { value: item.id, text: `${item.reference} | ${item.title}` })))).catch(fail);
-    });
+    let loaded = null;
+    const loadCases = async () => {
+      const query = caseSearch.value.trim();
+      if (loaded === query) return;
+      const cases = await api(`/api/cases?page=1&page_size=100${query ? `&q=${encodeURIComponent(query)}` : ""}`);
+      loaded = query;
+      const open = cases.items.filter((item) => !["closed", "cancelled", "false_positive"].includes(item.status));
+      caseChoice.replaceChildren(node("option", { value: "", text: t("اختر القضية") }), ...open.map((item) => node("option", { value: item.id, text: `${item.reference} | ${item.title}` })));
+      // Closed cases are left out here, after the server's cut to 100: the line counts what the list holds, and an empty
+      // result says so instead of leaving the chooser unchanged and silent.
+      caseNote.textContent = !open.length ? t("لا توجد قضية مفتوحة تطابق البحث؛ جرّب مرجعًا أو عنوانًا آخر.")
+        : cases.total > cases.items.length ? countText(cases.total, CASES_SHOWN_FORMS, open.length) : "";
+    };
+    findSubmit.addEventListener("click", () => loadCases().catch(fail));
+    caseSearch.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); loadCases().catch(fail); } });
+    const link = named(button(t("ربط بقضية"), () => { reveal(linkForm); loadCases().catch(fail); }));
 
     const reason = node("input", { name: "reason", required: true, minlength: 5, maxlength: 500, autocomplete: "off" });
     const dismissSubmit = node("button", { type: "submit", class: "button", text: t("استبعاد التنبيه") });
     const dismissForm = node("form", { class: "inline-action" }, [field(t("سبب الاستبعاد"), reason), dismissSubmit]);
     dismissForm.addEventListener("submit", busy(dismissSubmit, async () => { await api(`/api/intake/alerts/${alert.id}/dismiss`, { method: "POST", body: { reason: reason.value.trim() } }); done(); }));
-    const dismiss = button(t("استبعاد"), () => reveal(dismissForm));
+    const dismiss = named(button(t("استبعاد"), () => reveal(dismissForm)));
 
     holder.append(...[owner, heldByColleague ? null : node("div", { class: "action-row" }, [create, link, dismiss, take]), slot, errors].filter(Boolean));
     return holder;
   }
 
   function outcome(alert) {
-    if (alert.case_id) return node("div", { class: "action-row" }, linkedButton(t("فتح القضية"), `/cases/${alert.case_id}`));
-    if (alert.dismissed_reason) return node("p", { class: "notice", "data-user-content": "true", text: SOCifyLocale.template`سبب الاستبعاد: ${alert.dismissed_reason}` });
+    if (alert.case_id) return node("div", { class: "action-row" }, autopsyRowAction(linkedButton(t("فتح القضية"), `/cases/${alert.case_id}`), alert.title));
+    // The reason is the analyst's own text, isolated inside the sentence: its closing full stop stays at its own end.
+    if (alert.dismissed_reason) return node("p", { class: "notice", "data-dismissed-reason": "" }, sentenceNodes(t("سبب الاستبعاد: {0}"), [userText(alert.dismissed_reason, "bdi")]));
     return null;
   }
 
@@ -196,7 +220,7 @@ window.SOCifyIntake = (() => {
             const side = node("div", { class: "intake-side" }, [open && data.can_triage ? triage(full, reload) : outcome(full)]);
             if (full.playbooks?.length) side.append(playbooks(full.playbooks));
             content.replaceChildren(facts(full), side);
-            const assistant = window.SOCifyAI ? await window.SOCifyAI.panel("intake_alert", full.id, { canRun: data.can_triage }) : null;
+            const assistant = window.SOCifyAI ? await window.SOCifyAI.panel("intake_alert", full.id, { canRun: data.can_triage, subject: full.title }) : null;
             if (assistant) side.append(assistant);
             loaded = true;
           } catch (error) { content.replaceChildren(node("p", { class: "notice", role: "alert", text: error.message })); }
@@ -206,7 +230,7 @@ window.SOCifyIntake = (() => {
         titleToggle.addEventListener("click", toggle);
         const rule = item.normalized.rule_name && item.normalized.rule_name !== item.title ? item.normalized.rule_name : item.external_id;
         const statusCell = item.case_id
-          ? node("div", {}, [node("span", { class: "badge", text: statusLabels[item.status]() }), node("a", { class: "case-link cell-meta", href: `/cases/${item.case_id}`, text: t("فتح القضية") })])
+          ? node("div", {}, [node("span", { class: "badge", text: statusLabels[item.status]() }), autopsyRowAction(node("a", { class: "case-link cell-meta", href: `/cases/${item.case_id}`, text: t("فتح القضية") }), item.title)])
           : node("span", { class: "badge", text: statusLabels[item.status]() });
         const cells = [
           expand,
@@ -221,11 +245,11 @@ window.SOCifyIntake = (() => {
         body.append(node("tr", { "data-intake-row": item.id }, cells.map((value, index) => node("td", { "data-label": labels[index], class: index === OCCURRENCES ? "numeric-cell" : "" }, value))), detail);
       }
       const headRow = node("thead", {}, node("tr", {}, labels.map((label, index) => node("th", { scope: "col", class: index === OCCURRENCES ? "numeric-cell" : "", text: label }))));
-      surface.append(node("div", { class: "table-wrap", role: "region", tabindex: 0, "aria-label": t("جدول التنبيهات") }, node("table", { class: "monitoring-table" }, [headRow, body])));
+      surface.append(scrollFrame(node("div", { class: "table-wrap" }, node("table", { class: "monitoring-table" }, [headRow, body])), t("جدول التنبيهات")));
     }
     root.append(surface);
     if (data.total > data.page_size || data.page > 1) {
-      const pages = node("nav", { class: "pagination monitoring-pagination", "aria-label": t("جدول التنبيهات") }, node("p", { text: t("الصفحة") + " " + number(data.page) + " / " + number(Math.max(1, Math.ceil(data.total / data.page_size))) }));
+      const pages = node("nav", { class: "pagination monitoring-pagination", "aria-label": t("صفحات جدول التنبيهات") }, node("p", { text: t("الصفحة") + " " + number(data.page) + " / " + number(Math.max(1, Math.ceil(data.total / data.page_size))) }));
       for (const [label, page] of [[t("السابق"), data.page - 1], [t("التالي"), data.page + 1]]) {
         if (page < 1 || (page === data.page + 1 && data.page * data.page_size >= data.total)) continue;
         const target = new URL(location.href);
@@ -241,10 +265,54 @@ window.SOCifyIntake = (() => {
     return rules.min_severity ? SOCifyLocale.template`من خطورة ${autopsyLabel(rules.min_severity)} فأعلى` : t("يدويًا");
   }
 
-  // Intake integrations for managers: the list first, a dialog to add one, and the endpoint and secret shown once.
+  // The receiving address and, for a signed integration, its secret: shown once, after creation and after a new secret.
+  function secretDialog(title, item, secret) {
+    const endpoint = new URL(item.endpoint, window.location.origin).toString();
+    autopsyModal(title, node("div", { class: "form-grid" }, [
+      field(t("عنوان الاستقبال"), node("input", { readonly: true, value: endpoint, dir: "ltr" }), true),
+      secret
+        ? field(t("سر التوقيع"), node("input", { readonly: true, value: secret, dir: "ltr", "data-intake-secret": "" }), true)
+        : node("p", { class: "field-hint span-2", text: t("أرسل رمز API بنطاق intake:write في Authorization: Bearer.") }),
+      secret ? node("p", { class: "field-hint span-2", text: t("يظهر السر مرة واحدة فقط.") }) : null,
+    ]));
+  }
+
+  // An integration's state: "يعمل" / "موقوف" carry their own context keys (On / Off in English), because the same Arabic
+  // words name a member's suspension and a watchlist entry elsewhere. A retired one says so, with the day it ended.
+  function integrationState(item) {
+    if (item.retired_at) return metaLine([node("span", { class: "badge", "data-integration-state": "retired", text: t("أُنهي") }), timeNode(item.retired_at)], "");
+    return node("span", { class: "badge", "data-integration-state": item.enabled ? "on" : "off", text: SOCifyLocale.text(item.enabled ? "يعمل" : "موقوف", "integration") });
+  }
+
+  // Intake integrations for managers: the list first, a dialog to add one, and the endpoint and secret shown once. Each
+  // row's actions are named with the integration; after one, the list is drawn again and focus stays on that row.
   async function integrationsPanel() {
     const holder = node("div", { class: "panel-body" });
     const add = button(t("إضافة تكامل"), null, "primary");
+    const actions = (item, draw) => {
+      if (item.retired_at) return "—";
+      const act = async (send) => { try { await send(); await draw(); } catch (error) { handleError(error); } };
+      const toggle = button(item.enabled ? SOCifyLocale.text("إيقاف", "integration") : t("تشغيل"), () => act(() => api(`/api/intake/integrations/${item.id}`, { method: "PATCH", body: { enabled: !item.enabled } })));
+      // The toggle's label changes with the state, so its name attribute is what brings focus back to it after the redraw.
+      toggle.name = `integration-toggle-${item.id}`;
+      const controls = [autopsyRowAction(toggle, item.name)];
+      if (item.auth_mode === "hmac") {
+        controls.push(autopsyRowAction(button(t("تجديد سر التوقيع"), async () => {
+          if (!window.confirm(SOCifyLocale.template`تجديد سر التوقيع للتكامل ${isolated(item.name)}؟ يتوقف السر الحالي فورًا، ويلزم وضع السر الجديد في المصدر المرسل.`)) return;
+          try {
+            const rotated = await api(`/api/intake/integrations/${item.id}/rotate-secret`, { method: "POST", body: {} });
+            // The list is drawn first, so the dialog hands focus back to this row's button when it closes.
+            await draw().catch(handleError);
+            secretDialog(t("سر توقيع جديد"), rotated.item, rotated.hmac_secret);
+          } catch (error) { handleError(error); }
+        }), item.name));
+      }
+      controls.push(autopsyRowAction(button(t("إنهاء التكامل"), () => {
+        if (!window.confirm(SOCifyLocale.template`إنهاء التكامل ${isolated(item.name)} نهائيًا؟ يتوقف استقباله ويُحذف سرّه، ولا يمكن التراجع عن ذلك؛ تبقى تنبيهاته السابقة.`)) return null;
+        return act(() => api(`/api/intake/integrations/${item.id}/retire`, { method: "POST", body: {} }));
+      }), item.name));
+      return node("div", { class: "action-row" }, controls);
+    };
     const draw = async () => {
       const data = await api("/api/intake/integrations");
       // A linked MSSP account sees the integrations but manages none (the server refuses it too).
@@ -262,32 +330,29 @@ window.SOCifyIntake = (() => {
           event.preventDefault();
           errors.hidden = true;
           submit.disabled = true;
+          let created;
           try {
-            const created = await api("/api/intake/integrations", { method: "POST", body: { kind: kind.value, name: name.value.trim(), auth_mode: auth.value, auto_case: minimum.value ? { min_severity: minimum.value } : null } });
-            SOCifyDrafts.saved(form);
-            dialog.close();
-            const endpoint = new URL(created.item.endpoint, window.location.origin).toString();
-            autopsyModal(t("تكامل استقبال جديد"), node("div", { class: "form-grid" }, [
-              field(t("عنوان الاستقبال"), node("input", { readonly: true, value: endpoint, dir: "ltr" }), true),
-              created.hmac_secret
-                ? field(t("سر التوقيع"), node("input", { readonly: true, value: created.hmac_secret, dir: "ltr", "data-intake-secret": "" }), true)
-                : node("p", { class: "field-hint span-2", text: t("أرسل رمز API بنطاق intake:write في Authorization: Bearer.") }),
-              created.hmac_secret ? node("p", { class: "field-hint span-2", text: t("يظهر السر مرة واحدة فقط.") }) : null,
-            ]));
-            await draw();
-          } catch (error) { errors.textContent = error.message; errors.hidden = false; }
+            created = await api("/api/intake/integrations", { method: "POST", body: { kind: kind.value, name: name.value.trim(), auth_mode: auth.value, auto_case: minimum.value ? { min_severity: minimum.value } : null } });
+          } catch (error) { errors.textContent = error.message; errors.hidden = false; return; }
           finally { submit.disabled = false; }
+          SOCifyDrafts.saved(form);
+          dialog.close();
+          secretDialog(t("تكامل استقبال جديد"), created.item, created.hmac_secret);
+          // The form's dialog is closed by now: a list that fails to load is said on the page, not in that form.
+          await draw().catch(handleError);
         });
       };
+      const settle = holdFocus(holder);
       holder.replaceChildren(data.items.length ? stackedTable([
         { label: t("الاسم"), value: (item) => node("span", { "data-user-content": "true", text: item.name }) },
         { label: t("النوع"), value: (item) => kindLabel(item.kind) },
         { label: t("المصادقة"), value: (item) => (item.auth_mode === "hmac" ? "HMAC" : t("رمز API")) },
         { label: t("عنوان الاستقبال"), value: (item) => node("bdi", { class: "mono", dir: "ltr", text: new URL(item.endpoint, window.location.origin).toString() }) },
         { label: t("إنشاء القضايا"), value: (item) => ruleLabel(item.auto_case) },
-        { label: t("الحالة"), value: (item) => node("span", { class: "badge", text: item.enabled ? t("يعمل") : t("موقوف") }) },
-        { label: t("إجراء"), value: (item) => button(item.enabled ? t("إيقاف") : t("تشغيل"), async () => { try { await api(`/api/intake/integrations/${item.id}`, { method: "PATCH", body: { enabled: !item.enabled } }); await draw(); } catch (error) { handleError(error); } }) },
+        { label: t("الحالة"), value: integrationState },
+        { label: t("إجراء"), value: (item) => actions(item, draw) },
       ].filter((column) => data.can_manage || column.label !== t("إجراء")), data.items) : emptyState(t("لا توجد تكاملات استقبال"), null));
+      settle();
     };
     try { await draw(); } catch (error) { holder.replaceChildren(node("p", { class: "notice", role: "alert", text: error.message })); }
     return panel(t("الاستقبال"), holder, true, add);

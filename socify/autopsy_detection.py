@@ -6,12 +6,14 @@ from datetime import timedelta
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import LARGEST_ID, answers, array, identifier, integer, query, request_body, structure, text
 from .audit import record_audit
 from .autopsy_domain import canonical, custody, text_value, touch_case
+from .autopsy_pipeline import CASE_ALERT_SQL, CASE_EVENT_SQL
 from .case_states import NO_NEW_WORK
 from .cases import _case_row
 from .db import get_db, inserted_id, transaction
-from .detection import evaluate_rules
+from .detection import FIELDS, evaluate_rules
 from .security import actor_id, current_user, error_response, has_permission, require_permission, workspace_id
 from .sigma_subset import CAPABILITIES, compile_sigma, validate_fixtures
 from .timeutils import iso_now, iso_timestamp, parse_timestamp, utc_now
@@ -28,7 +30,8 @@ def migrate(connection):
         "CREATE TABLE IF NOT EXISTS autopsy_sigma_sources(rule_id INTEGER NOT NULL REFERENCES rules(id), version INTEGER NOT NULL, source TEXT NOT NULL, sha256 TEXT NOT NULL, compiler TEXT NOT NULL, fixtures TEXT NOT NULL, PRIMARY KEY(rule_id,version))"
     )
     connection.execute(
-        "CREATE TABLE IF NOT EXISTS autopsy_alert_reviews(alert_id INTEGER PRIMARY KEY REFERENCES alerts(id), case_id INTEGER NOT NULL REFERENCES incident_cases(id), version INTEGER NOT NULL DEFAULT 1, payload TEXT NOT NULL CHECK(json_valid(payload)), changed_by INTEGER NOT NULL, changed_at TEXT NOT NULL)"
+        # One review per case and alert (migration 6 rebuilt the earlier one-per-alert table into this shape).
+        "CREATE TABLE IF NOT EXISTS autopsy_alert_reviews(alert_id INTEGER NOT NULL REFERENCES alerts(id), case_id INTEGER NOT NULL REFERENCES incident_cases(id), version INTEGER NOT NULL DEFAULT 1, payload TEXT NOT NULL CHECK(json_valid(payload)), changed_by INTEGER NOT NULL, changed_at TEXT NOT NULL, PRIMARY KEY(case_id, alert_id))"
     )
     for action in ("UPDATE", "DELETE"):
         connection.execute(
@@ -37,6 +40,7 @@ def migrate(connection):
 
 
 @autopsy_detection_api.get("/api/autopsy/detection/builtin-rules")
+@answers(200)
 @require_permission("cases.read")
 def builtin_rules_list():
     from .builtin_rules import seed_builtin_rules
@@ -55,6 +59,7 @@ def builtin_rules_list():
 
 
 @autopsy_detection_api.get("/api/autopsy/detection/capabilities")
+@answers(200)
 @require_permission("cases.read")
 def detection_capabilities():
     return jsonify(
@@ -68,6 +73,7 @@ def detection_capabilities():
 
 
 @autopsy_detection_api.get("/api/autopsy/sigma/rules")
+@answers(200)
 @require_permission("rules.manage")
 def sigma_rules():
     found = (
@@ -81,15 +87,34 @@ def sigma_rules():
     return jsonify({"items": [{**dict(row), "fixtures": json.loads(row["fixtures"])} for row in found], "capabilities": CAPABILITIES})
 
 
+# A fixture event: its keys are normalised event fields, the only ones a rule may test.
+FIXTURE_EVENT = {"type": "object", "propertyNames": {"enum": sorted(FIELDS)}, "description": "A normalized event; its keys are normalized field names"}
+
+
 @autopsy_detection_api.post("/api/autopsy/sigma/<action>")
+@answers(200, 201, 404, 409, 422)
 @require_permission("rules.manage")
+@request_body(
+    {
+        "source": text(65536, min_length=1, description="The rule in the supported Sigma subset (YAML)"),
+        "fixtures": structure(
+            {"positive": array(FIXTURE_EVENT, min_items=1, max_items=50), "negative": array(FIXTURE_EVENT, min_items=1, max_items=50)},
+            required=("positive", "negative"),
+            description="Events the rule must match, and events it must not",
+        ),
+        "rule_id": identifier(nullable=True, description="The published rule a publication replaces"),
+        "version": integer(description="The version of rule_id the change was made on; required with rule_id"),
+        "reason": text(1000, min_length=1, description="Required to publish"),
+    },
+    required=("source", "fixtures"),
+)
 def sigma_action(action):
     if action not in {"compile", "publish"}:
         return error_response("SIGMA_ACTION_NOT_FOUND", "إجراء Sigma غير متاح", 404)
     data = request.get_json(silent=True)
     request_key = request.headers.get("Idempotency-Key") if action == "publish" else None
     try:
-        if not isinstance(data, dict) or set(data) - {"source", "fixtures", "rule_id", "version", "reason"}:
+        if not isinstance(data, dict):
             raise ValidationError("حقول Sigma غير معروفة")
         if request_key is not None and not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", request_key):
             raise ValidationError("معرف إعادة المحاولة غير صالح")
@@ -212,6 +237,8 @@ def detection_job_view(job, case):
 
 
 @autopsy_detection_api.get("/api/cases/<int:case_id>/detection")
+@answers(200, 404, 422)
+@query({"page": integer(1, 1000000, default=1)})
 @require_permission("cases.read")
 def list_detection_jobs(case_id):
     case = _case_row(case_id)
@@ -232,12 +259,20 @@ def list_detection_jobs(case_id):
 
 
 @autopsy_detection_api.post("/api/cases/<int:case_id>/detection")
+@answers(202, 404, 409, 422, 429)
 @require_permission("cases.update")
+@request_body(
+    {
+        "version": integer(1, description="The case version the scan was asked on"),
+        "mode": text(choices=("rules", "anomaly")),
+        "after_id": integer(0, LARGEST_ID, description="Continue after this event; 0 when left out"),
+    },
+    required=("version", "mode"),
+)
 def queue_detection(case_id):
     data = request.get_json(silent=True)
     if (
         not isinstance(data, dict)
-        or set(data) - {"version", "mode", "after_id"}
         or type(data.get("version")) is not int
         or data.get("mode") not in ("rules", "anomaly")
         or type(data.get("after_id", 0)) is not int
@@ -403,6 +438,8 @@ def run_detection_job(job):
 
 
 @autopsy_detection_api.get("/api/cases/<int:case_id>/alerts")
+@answers(200, 404, 422)
+@query({"page": integer(1, 1000000, default=1)})
 @require_permission("cases.read")
 def case_alerts(case_id):
     if not _case_row(case_id):
@@ -416,8 +453,8 @@ def case_alerts(case_id):
     found = (
         get_db()
         .execute(
-            "SELECT a.*,r.payload AS review,r.version AS review_version FROM alerts a LEFT JOIN autopsy_alert_reviews r ON r.alert_id=a.id WHERE a.owner_case_id=? ORDER BY a.id DESC LIMIT 100 OFFSET ?",
-            (case_id, (page - 1) * 100),
+            f"SELECT a.*,r.payload AS review,r.version AS review_version FROM alerts a LEFT JOIN autopsy_alert_reviews r ON r.alert_id=a.id AND r.case_id=? WHERE {CASE_ALERT_SQL} ORDER BY a.id DESC LIMIT 100 OFFSET ?",
+            (case_id, case_id, case_id, (page - 1) * 100),
         )
         .fetchall()
     )
@@ -427,8 +464,8 @@ def case_alerts(case_id):
         entity = (
             get_db()
             .execute(
-                "SELECT e.source_ip,e.hostname FROM alert_events ae JOIN security_events e ON e.id=ae.event_id WHERE ae.alert_id=? AND e.owner_case_id=? ORDER BY e.id LIMIT 1",
-                (row["id"], case_id),
+                f"SELECT e.source_ip,e.hostname FROM alert_events ae JOIN security_events e ON e.id=ae.event_id WHERE ae.alert_id=? AND {CASE_EVENT_SQL} ORDER BY e.id LIMIT 1",
+                (row["id"], case_id, case_id),
             )
             .fetchone()
         )
@@ -456,20 +493,32 @@ def case_alerts(case_id):
         {
             "items": items,
             "page": page,
-            "total": get_db().execute("SELECT COUNT(*) FROM alerts WHERE owner_case_id=?", (case_id,)).fetchone()[0],
+            "total": get_db().execute(f"SELECT COUNT(*) FROM alerts a WHERE {CASE_ALERT_SQL}", (case_id, case_id)).fetchone()[0],
             "policy": "grouping and suppression are review metadata; all original alerts and their evidence remain visible",
         }
     )
 
 
 @autopsy_detection_api.patch("/api/cases/<int:case_id>/alerts/<int:alert_id>")
+@answers(200, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "version": integer(0, description="The review version the change was made on; 0 before the first review"),
+        "verdict": text(choices=("undetermined", "malicious", "benign", "false_positive")),
+        "attack_outcome": text(choices=("unknown", "successful", "blocked", "partial")),
+        "group": text(100, description="A group name shared by related alerts; blank for none"),
+        "suppressed_until": text(format="date-time", nullable=True, description="UTC (ending in Z), within 30 days; null for no suppression"),
+        "reason": text(2000, min_length=1),
+    },
+    required=("version", "verdict", "attack_outcome", "group", "suppressed_until", "reason"),
+)
 def review_alert(case_id, alert_id):
     data = request.get_json(silent=True)
     try:
         if (
             not isinstance(data, dict)
-            or set(data) != {"version", "verdict", "attack_outcome", "group", "suppressed_until", "reason"}
+            or not {"version", "verdict", "attack_outcome", "group", "suppressed_until", "reason"} <= data.keys()
             or type(data["version"]) is not int
         ):
             raise ValidationError("حدد إصدار المراجعة وقرار التنبيه ونتيجة الهجوم والمجموعة وسبب التغيير")
@@ -481,10 +530,10 @@ def review_alert(case_id, alert_id):
         until = data["suppressed_until"]
         if until is not None:
             if not isinstance(until, str) or not until.endswith("Z"):
-                raise ValidationError("نهاية suppression تتطلب UTC")
+                raise ValidationError("نهاية إخفاء الإشعار يجب أن تكون بتوقيت UTC")
             until = iso_timestamp(until)
             if not utc_now() < parse_timestamp(until) <= utc_now() + timedelta(days=30):
-                raise ValidationError("مدة suppression من الآن وحتى 30 يومًا")
+                raise ValidationError("يمكن إخفاء الإشعار من الآن وحتى 30 يومًا")
     except (ValueError, TypeError, UnicodeError) as exc:
         return error_response("INVALID_ALERT_REVIEW", public_error_message(exc, "مراجعة التنبيه غير صالحة"), 422)
     with transaction():
@@ -492,8 +541,8 @@ def review_alert(case_id, alert_id):
         row = (
             get_db()
             .execute(
-                "SELECT a.id,COALESCE(r.version,0) AS version FROM alerts a LEFT JOIN autopsy_alert_reviews r ON r.alert_id=a.id WHERE a.id=? AND a.owner_case_id=?",
-                (alert_id, case_id),
+                f"SELECT a.id,COALESCE(r.version,0) AS version FROM alerts a LEFT JOIN autopsy_alert_reviews r ON r.alert_id=a.id AND r.case_id=? WHERE a.id=? AND {CASE_ALERT_SQL}",
+                (case_id, alert_id, case_id, case_id),
             )
             .fetchone()
         )
@@ -504,7 +553,7 @@ def review_alert(case_id, alert_id):
         payload = {"verdict": verdict, "attack_outcome": outcome, "group": group, "suppressed_until": until, "reason": reason}
         version = row["version"] + 1
         get_db().execute(
-            "INSERT INTO autopsy_alert_reviews(alert_id,case_id,version,payload,changed_by,changed_at) VALUES (?,?,?,?,?,?) ON CONFLICT(alert_id) DO UPDATE SET version=excluded.version,payload=excluded.payload,changed_by=excluded.changed_by,changed_at=excluded.changed_at",
+            "INSERT INTO autopsy_alert_reviews(alert_id,case_id,version,payload,changed_by,changed_at) VALUES (?,?,?,?,?,?) ON CONFLICT(case_id,alert_id) DO UPDATE SET version=excluded.version,payload=excluded.payload,changed_by=excluded.changed_by,changed_at=excluded.changed_at",
             (alert_id, case_id, version, canonical(payload), actor_id(), iso_now()),
         )
         custody(

@@ -23,7 +23,7 @@ ALIASES = {
     "Computer": "hostname",
     "SourceIp": "source_ip",
     "DestinationIp": "destination_ip",
-    "Hashes": "file_hash",
+    "Hashes": "hashes",
 }
 
 

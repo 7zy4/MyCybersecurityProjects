@@ -9,6 +9,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.e2e import test_review_workflow as review_module
+from tests.e2e.browser_helpers import STATE_TIMEOUT
 from tests.e2e.test_review_workflow import review_session
 
 ARTIFACTS = Path("artifacts/e2e/pending-evidence-report")
@@ -70,14 +71,6 @@ def test_pending_evidence_handoff_keeps_reasoning_and_source_limits(app, monkeyp
     folder.mkdir(parents=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", folder)
     with review_session(app, language, "pending-evidence-repair", create_case=False) as (j, _manager, result):
-        result.update(
-            purpose="Regression of the existing pending-evidence handoff task; not a new scenario",
-            counted_as_new_scenario=False,
-            human_participants=0,
-            original_task_modified=False,
-            native_report_export_claim=False,
-            setup="Isolated app fixture. Case, upload, assessment, bookmark and quick preview use visible UI controls.",
-        )
         j.click("button", "إنشاء قضية")
         dialog = j.page.get_by_role("dialog")
         dialog.locator("input[name=title]").fill("VPN evidence awaiting validation")
@@ -96,11 +89,11 @@ def test_pending_evidence_handoff_keeps_reasoning_and_source_limits(app, monkeyp
         dialog = j.page.get_by_role("dialog")
         dialog.locator("textarea[name=reason]").fill(REASON)
         j.click("button", "حفظ", dialog)
-        if dialog.is_visible():
-            j.click("button", "إغلاق", dialog)
+        # A saved review closes its dialog.
+        expect(dialog).not_to_be_visible(timeout=STATE_TIMEOUT)
         j.click("link", "التحقيق")
         row = j.page.locator("li").filter(has=j.page.get_by_role("heading", name="VPN authentication accepted", exact=True))
-        j.click("button", "ملاحظة", row)
+        j.click("button", "إضافة علامة", row)
         dialog = j.page.get_by_role("dialog")
         dialog.locator("input[name=title]").fill("Accepted authentication needs validation")
         dialog.locator("textarea[name=notes]").fill(BOOKMARK)
@@ -127,15 +120,15 @@ def test_pending_evidence_handoff_keeps_reasoning_and_source_limits(app, monkeyp
         expected_choices = {
             "ar": ["لم يتحدد التصنيف بعد", "غير محدد بانتظار أدلة إضافية", "لم يُنفذ احتواء بانتظار الأدلة", "جمع الأدلة والتحقق منها قبل اتخاذ قرار الاستجابة"],
             "en": [
-                "Classification Pending Evidence",
-                "Undetermined - Awaiting Evidence",
-                "No Containment Performed - Awaiting Evidence",
-                "Collect and Validate Evidence Before Response",
+                "Classification pending evidence",
+                "Undetermined - awaiting evidence",
+                "No containment performed - awaiting evidence",
+                "Collect and validate evidence before response",
             ],
         }
         for label in expected_choices[language]:
             expect(preview.locator("main")).to_contain_text(label)
-        expect(preview.locator("main")).not_to_contain_text("Unauthorized Access / Brute Force")
+        expect(preview.locator("main")).not_to_contain_text("Unauthorized access / brute force")
         expect(preview.locator("main")).not_to_contain_text("وصول غير مصرح / تخمين كلمات مرور")
         capture(preview, folder, "quick-preview", result)
         (folder / "quick-preview.txt").write_text(preview.locator("main").inner_text(), encoding="utf-8")

@@ -93,3 +93,99 @@ def test_every_permission_the_code_checks_is_on_the_matrix_and_labelled():
         match = re.search(rf'"{re.escape(permission)}": "([^"]+)"', labels)
         assert match, f"{permission} has no label in static/autopsy_team.js"
         assert f'"{match.group(1)}":' in catalogue, f"{match.group(1)} has no English translation"
+
+
+# What each role may do by default, written out in full: a permission added to a role by mistake (a role name slipped
+# into one of the shared update loops in socify.security) widens that role silently unless this table changes with it.
+_INVESTIGATION = {
+    "events.read",
+    "events.create",
+    "alerts.read",
+    "alerts.triage",
+    "cases.read",
+    "cases.create",
+    "cases.update",
+    "cases.export",
+    "evidence.add",
+    "evidence.download",
+    "notes.add",
+    "hunt.execute",
+    "hunt.save",
+    "graph.read",
+    "playbooks.request",
+    "sources.read",
+    "rules.read",
+    "intake.read",
+    "intake.triage",
+}
+_READ_ONLY = {"events.read", "alerts.read", "cases.read", "graph.read", "audit.read", "rules.read", "sources.read", "intake.read"}
+DEFAULT_PERMISSIONS = {
+    "admin": {"*"},
+    "soc_manager": _INVESTIGATION
+    | {
+        "cases.close",
+        "cases.override",
+        "cases.assign",
+        "hunt.share",
+        "playbooks.manage",
+        "sources.manage",
+        "rules.manage",
+        "audit.read",
+        "users.read",
+        "reports.approve",
+        "intel.manage",
+        "samples.download",
+        "integrations.manage",
+    },
+    "analyst": _INVESTIGATION,
+    "l1_analyst": _INVESTIGATION,
+    "l2_responder": _INVESTIGATION,
+    "investigator": _INVESTIGATION,
+    "reviewer": _READ_ONLY | {"reports.approve", "notes.add"},
+    "auditor": _READ_ONLY,
+    # The retired role keeps what its existing accounts had; it cannot be given any more.
+    "instructor": {
+        "events.read",
+        "alerts.read",
+        "cases.read",
+        "cases.create",
+        "cases.update",
+        "evidence.add",
+        "notes.add",
+        "hunt.execute",
+        "hunt.save",
+        "hunt.share",
+        "graph.read",
+        "playbooks.request",
+        "rules.read",
+        "sources.read",
+        "intake.read",
+        "intake.triage",
+    },
+}
+
+
+def test_every_role_holds_exactly_its_default_permissions():
+    assert {role: set(permissions) for role, permissions in ROLE_PERMISSIONS.items()} == DEFAULT_PERMISSIONS
+
+
+def test_read_only_roles_change_nothing_and_manager_powers_belong_to_the_manager_alone():
+    writes = re.compile(r"\.(create|update|add|triage|manage|approve|assign|close|override|download|export|share|save|execute|request)$")
+    assert not {permission for permission in ROLE_PERMISSIONS["auditor"] if writes.search(permission)}
+    # The reviewer approves reports and writes notes; nothing else it holds changes anything.
+    assert {permission for permission in ROLE_PERMISSIONS["reviewer"] if writes.search(permission)} == {"reports.approve", "notes.add"}
+    manager_only = {
+        "sources.manage",
+        "integrations.manage",
+        "cases.assign",
+        "cases.close",
+        "cases.override",
+        "intel.manage",
+        "samples.download",
+        "rules.manage",
+        "playbooks.manage",
+        "users.read",
+    }
+    for permission in manager_only:
+        holders = {role for role, permissions in ROLE_PERMISSIONS.items() if permission in permissions}
+        assert holders == {"soc_manager"}, permission

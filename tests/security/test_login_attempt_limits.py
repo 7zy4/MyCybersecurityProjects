@@ -178,3 +178,28 @@ def test_another_account_and_unknown_accounts_are_handled_alike(client, account_
     unknown = _from(client, "203.0.113.30", email="nobody@example.test")
     assert unknown.status_code == 429 and "Retry-After" in unknown.headers
     assert _from(client, "198.51.100.31", email="manager@socify.local", password=DEMO_LOGIN_VALUE).status_code == 200
+
+
+def test_the_address_limit_counts_failed_sign_ins_only_and_every_limiter_records_its_kind(app, client, database):
+    app.config.update(RATE_LIMIT_LOGIN_IP_ATTEMPTS=3)
+    # A collector behind the office's address keeps sending with a key it no longer has, and a page sends a wrong
+    # metrics token: their own limiters count them, the sign-in limit of everyone at that address does not.
+    collector = app.test_client()
+    for _ in range(4):
+        assert collector.post("/api/sources/999999/ingest", data=b"line").status_code == 401
+    kinds = dict(database.execute("SELECT kind, COUNT(*) FROM login_attempts GROUP BY kind").fetchall())
+    assert kinds == {"source_key": 4}
+    assert _login(client).status_code == 200
+    client.post("/api/auth/logout", json={})
+    for index in range(3):
+        assert client.post("/api/auth/login", json={"email": f"guess-{index}@example.test", "password": WRONG}).status_code == 401
+    limited = _login(client)
+    assert limited.status_code == 429 and limited.json["error"]["code"] == "LOGIN_RATE_LIMITED"
+    assert dict(database.execute("SELECT kind, COUNT(*) FROM login_attempts WHERE succeeded = 0 GROUP BY kind").fetchall()) == {"source_key": 4, "sign_in": 3}
+
+
+def test_an_attempt_of_no_known_kind_is_refused_before_it_is_stored(app):
+    from socify.auth import record_failed_attempt
+
+    with app.test_request_context("/"), pytest.raises(ValueError):
+        record_failed_attempt("metrics", "sign_in")

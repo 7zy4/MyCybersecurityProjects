@@ -83,12 +83,12 @@ def packet_records(content: bytes, source: str, maximum: int) -> Iterator[dict[s
         reader = dpkt.pcapng.Reader(stream) if content[:4] == b"\x0a\x0d\x0d\x0a" else dpkt.pcap.Reader(stream)
         link = reader.datalink()
         if link not in {dpkt.pcap.DLT_EN10MB, dpkt.pcap.DLT_RAW, 101}:
-            raise ValidationError("packet link type is not supported; original capture remains preserved")
+            raise ValidationError("نوع الربط في الالتقاط غير مدعوم؛ يبقى الالتقاط الأصلي محفوظًا")
         for ordinal, (timestamp, frame) in enumerate(reader, 1):
             if ordinal > maximum:
-                raise ValidationError("packet count exceeds the configured row limit")
+                raise ValidationError("عدد الحزم يتجاوز حد السجلات المضبوط")
             if len(frame) > 1048576:
-                raise ValidationError("captured frame exceeds 1 MiB")
+                raise ValidationError("إطار ملتقط يتجاوز 1 MiB")
             try:
                 network = (
                     dpkt.ethernet.Ethernet(frame).data
@@ -153,7 +153,15 @@ def packet_records(content: bytes, source: str, maximum: int) -> Iterator[dict[s
                         "limitations": "single-frame metadata; no traffic acquisition, TCP reassembly or TLS decryption",
                     },
                 }
-            except (dpkt.UnpackError, ValueError, OverflowError, IndexError) as exc:
-                yield {"__parse_error": f"frame {ordinal}: {type(exc).__name__}", "provenance": {"sha256": source_hash, "frame_number": ordinal}}
+            except (dpkt.UnpackError, ValueError, OverflowError, IndexError):
+                # Reported at its frame number: frames that are not IP yield nothing, so the count of records read so far
+                # would point above it.
+                yield {
+                    "__parse_error": "تعذرت قراءة الإطار؛ قد يكون تالفًا أو مقطوعًا",
+                    "provenance": {"sha256": source_hash, "frame_number": ordinal, "row": ordinal},
+                }
+    except ValidationError:
+        # A refusal written for the analyst (a link type not read, a frame over its size) keeps its own words.
+        raise
     except (dpkt.UnpackError, ValueError, struct.error, EOFError) as exc:
         raise ValueError(f"invalid or unsupported packet capture: {type(exc).__name__}") from exc

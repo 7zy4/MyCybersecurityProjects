@@ -80,7 +80,8 @@ def test_docx_preserves_latin_fragments_in_rtl_paragraphs_and_keeps_digest_ident
         if run.text == url
     )
     assert url_run.font.rtl is False
-    evidence_table = document.tables[-1]
+    # The last table is the verification box; the evidence section's table comes before it.
+    evidence_table = document.tables[-2]
     short_rows = list(evidence_table.rows)[:4]
     assert all(row.cells[0].paragraphs[0].paragraph_format.keep_with_next for row in short_rows[:-1])
     assert short_rows[-1].cells[0].paragraphs[0].paragraph_format.keep_with_next is False

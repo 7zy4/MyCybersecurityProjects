@@ -6,8 +6,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from scripts.bootstrap_team import create_manager
-from tests.conftest import issue_session
+from tests.conftest import create_team, issue_session
 from tests.integration.test_ai_triage import _deliver, _work
 
 PATH = "/api/autopsy/intelligence"
@@ -98,7 +97,7 @@ def test_stix_and_misp_feeds_import_offline_are_audited_and_match_once_active(ap
 def test_a_feed_stays_inside_its_team_and_bad_content_is_refused(app, client, login_as, database):
     login_as("soc_manager")
     assert client.post(PATH, json=_body("Partner feed", "1", "stix21", STIX)).status_code == 201
-    other = create_manager(app, "lead@other-team.test", "Other Lead", "Other team", "A-long-unique-pass-2026!")  # pragma: allowlist secret
+    other = create_team(app, "lead@other-team.test", "Other Lead", "Other team", "A-long-unique-pass-2026!")  # pragma: allowlist secret
     connection = sqlite3.connect(str(app.config["DATABASE"]))
     team = connection.execute("SELECT workspace_id FROM users WHERE id = ?", (other,)).fetchone()[0]
     connection.close()

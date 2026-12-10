@@ -76,8 +76,9 @@ def test_account_language_and_labelled_network_report(app, language, width):
             assert page.locator("html").get_attribute("lang") == language
             assert ("معرف قاعدة الرصد" if language == "ar" else "Sensor rule ID") in page.locator(".report-sheet").inner_text()
             decisions = page.locator(".qa-table").first.inner_text()
-            assert ("تصنيف الحادثة" if language == "ar" else "Incident Classification") in decisions
-            assert ("Incident Classification" if language == "ar" else "تصنيف الحادثة") not in decisions
+            # The question keeps its number in both languages; the English half reads in sentence case.
+            assert ("1. تصنيف الحادثة" if language == "ar" else "1. Incident classification") in decisions
+            assert ("Incident classification" if language == "ar" else "تصنيف الحادثة") not in decisions
             assert "نورة — مراجعة تنبيه الشبكة" in page.locator(".report-title").inner_text()
             # Alert assessments and the manager decision reuse the note-box style; this is the investigator summary.
             assert page.locator(".note-box:not(.report-narrative):not(.manager-box)").inner_text().endswith("حفظ")

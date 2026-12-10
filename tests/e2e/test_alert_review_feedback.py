@@ -58,7 +58,7 @@ def test_monitoring_review_link_reaches_alert_review(app, language):
         j.page.locator("[data-alert-toggle]").first.click()
         j.click("link", "مراجعة التنبيه")
         shot(j, "destination", language)
-        expect(j.page.get_by_role("button", name=j.text("تفاصيل ومراجعة"), exact=True)).to_be_visible()
+        expect(j.page.get_by_role("button", name=j.row_action("تفاصيل ومراجعة"))).to_be_visible()
         result["outcomes"] = ["Review alert opens the actual alert review controls without a second navigation guess"]
 
 
@@ -81,7 +81,7 @@ def test_saved_alert_review_closes_and_reopens_with_current_version(app, languag
             assert saved["review_version"] == alert["review_version"] + index
             shot(j, f"saved-{index}", language)
             expect(dialog).not_to_be_visible()
-            expect(j.page.get_by_role("button", name=j.text("تفاصيل ومراجعة"), exact=True)).to_be_focused()
+            expect(j.page.get_by_role("button", name=j.row_action("تفاصيل ومراجعة"))).to_be_focused()
         assert_accessible(j.page)
         j.page.set_viewport_size({"width": 390, "height": 1000})
         assert j.page.evaluate("document.documentElement.scrollWidth <= innerWidth")

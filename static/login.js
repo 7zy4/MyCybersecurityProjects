@@ -10,11 +10,26 @@
   const submit = form.querySelector("button[type=submit]");
   const hintKey = "socify-login-mfa";
   const messages = {
+    INVALID_CREDENTIALS: "تعذر تسجيل الدخول. تحقق من البريد وكلمة المرور.",
     MFA_REQUIRED: "أدخل رمز المصادقة متعددة العوامل أو رمز الاسترداد الخاص بك.",
     INVALID_MFA_CODE: "رمز المصادقة غير صحيح. تحقق من الرمز وتوقيت جهازك.",
     LOGIN_RATE_LIMITED: "محاولات دخول كثيرة. انتظر انتهاء مدة الحماية ثم أعد المحاولة دون تكرار الطلب.",
+    // The same sentence as the server's (socify.auth.MFA_LOCKED_MESSAGE): retrying cannot help, an administrator can.
+    MFA_LOCKED: "أُوقف التحقق بالرمز لهذا الحساب بعد رموز خاطئة متتالية كثيرة؛ اطلب من مسؤول الفريق إعادة فتحه",
   };
+  // A refusal this page does not know reads as the server's own message (in the reader's language), never as a wrong
+  // password; only a refusal without one falls back to that.
   const fallback = "تعذر تسجيل الدخول. تحقق من البريد وكلمة المرور.";
+  // The wait with its noun in the right form (Arabic has one for one, two, three to ten and more; English for one and
+  // more): the same rule as countText in the app's pages, which this page does not load.
+  const WAIT_FORMS = {
+    one: "محاولات دخول خاطئة كثيرة لهذا الحساب. أعد المحاولة بعد ثانية واحدة.",
+    two: "محاولات دخول خاطئة كثيرة لهذا الحساب. أعد المحاولة بعد ثانيتين.",
+    few: "محاولات دخول خاطئة كثيرة لهذا الحساب. أعد المحاولة بعد {0} ثوانٍ.",
+    other: "محاولات دخول خاطئة كثيرة لهذا الحساب. أعد المحاولة بعد {0} ثانية.",
+  };
+  const plural = new Intl.PluralRules("ar");
+  const waitText = (seconds) => SOCifyLocale.text(WAIT_FORMS[plural.select(seconds)] ?? WAIT_FORMS.other).replace("{0}", seconds.toLocaleString(SOCifyLocale.locale));
 
   function remembered() {
     try { return localStorage.getItem(hintKey) === "1"; } catch (_) { return false; }
@@ -27,7 +42,8 @@
     for (const old of form.querySelectorAll(".notice")) old.remove();
     const notice = document.createElement("div");
     notice.className = error ? "notice error" : "notice";
-    notice.setAttribute("role", "alert");
+    // The request for a code is the next step, not a failure: announced politely and drawn in the plain notice tone.
+    notice.setAttribute("role", error ? "alert" : "status");
     notice.dataset.loginMessage = "";
     notice.textContent = text;
     form.querySelector("label[for=email]").before(notice);
@@ -66,7 +82,9 @@
       return;
     }
     if (response.ok) {
-      window.location.assign(target());
+      // A session the account policy holds (a temporary password, MFA the server requires of a manager) goes straight
+      // to the profile page, which settles it; every other page would lead there anyway.
+      window.location.assign(payload?.session_restriction ? "/profile" : target());
       return;
     }
     const errorCode = payload?.error?.code;
@@ -79,13 +97,16 @@
     submit.disabled = false;
     const wait = Number(payload.error.details?.retry_after);
     show(Number.isSafeInteger(wait) && wait > 0
-      ? SOCifyLocale.template`محاولات دخول خاطئة كثيرة لهذا الحساب. أعد المحاولة بعد ${wait} ثانية.`
-      : SOCifyLocale.error(errorCode, messages[errorCode] || fallback), errorCode !== "MFA_REQUIRED");
+      ? waitText(wait)
+      : SOCifyLocale.error(errorCode, messages[errorCode] || payload.error.message || fallback), errorCode !== "MFA_REQUIRED");
     if (errorCode === "MFA_REQUIRED" && mfa && codeField) {
       remember();
       mfa.open = true;
       codeField.focus();
-    } else if (errorCode === "INVALID_MFA_CODE" && codeField) {
+    } else if (["INVALID_MFA_CODE", "MFA_KEY_MISMATCH"].includes(errorCode) && codeField) {
+      // The server cannot read the account's code set-up (MFA_KEY_MISMATCH): a recovery code still signs in, typed in
+      // the same field, so the message's advice leads straight to it.
+      if (mfa) mfa.open = true;
       codeField.select();
       codeField.focus();
     }

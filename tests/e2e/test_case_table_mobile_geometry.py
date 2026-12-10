@@ -6,6 +6,7 @@ card and inside the viewport, no badge or button cut, the case title first and t
 labelled. On a desktop the same lists stay ordinary tables.
 """
 
+import contextlib
 import json
 
 import pytest
@@ -13,6 +14,7 @@ from conftest import DEMO_LOGIN_VALUE
 from playwright.sync_api import expect
 
 from tests.e2e.browser_helpers import assert_accessible, launch_browser, serve_app, shared_playwright
+from tests.waiting import playwright_pause, wait_until
 
 TITLES = (
     ("Suspicious invoice message INV-042 with a deliberately long title that wraps onto a second line", "critical", True),
@@ -132,9 +134,14 @@ def test_case_lists_are_unclipped_cards_on_a_phone_and_tables_on_a_desktop(app, 
                 assert_accessible(page)
 
                 page.set_viewport_size({"width": 1440, "height": 900})
-                page.wait_for_timeout(100)
-                for shape in page.evaluate(DESKTOP):
-                    assert shape == {"head": "table-header-group", "row": "table-row", "before": "none"}, shape
+                table = {"head": "table-header-group", "row": "table-row", "before": "none"}
+                # Wait for the wide layout to apply, then name any list that kept its card shape.
+                with contextlib.suppress(TimeoutError):
+                    wait_until(lambda: all(shape == table for shape in page.evaluate(DESKTOP)), 10, pause=playwright_pause(page))
+                shapes = page.evaluate(DESKTOP)
+                assert len(shapes) == 2, shapes
+                for shape in shapes:
+                    assert shape == table, shape
                 assert not errors, errors
             finally:
                 context.close()

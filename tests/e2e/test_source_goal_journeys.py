@@ -27,6 +27,21 @@ def create_connector(journey, endpoint=None):
     return created
 
 
+def create_case_source(analyst, manager, endpoint=None):
+    """Only a source manager sets up a case source (it issues an ingest key and may pull from outside): the manager signs
+    in, once, opens the analyst's case and creates it; the analyst then opens the case's records and sees it."""
+    if "/cases" not in manager.page.url:
+        manager.login("manager@socify.local")
+    manager.case_url, manager.case_id = analyst.case_url, analyst.case_id
+    manager.page.goto(analyst.case_url)
+    manager.settle()
+    connector = create_connector(manager, endpoint)
+    analyst.page.reload()
+    analyst.settle()
+    analyst.click("link", "السجلات")
+    return connector
+
+
 def send_records(base, connector, content, *, token=None, case_id=None):
     url = base + connector["ingest_url"] + (f"?case_id={case_id}" if case_id is not None else "")
     request = urllib.request.Request(  # noqa: S310 -- bound to the test's local HTTP server
@@ -58,7 +73,7 @@ def visible_logs(journey):
 def test_case_source_delivers_only_its_authorized_records(app, monkeypatch, language, scenario):
     monkeypatch.delenv("SOCIFY_SOURCE_ALLOWLIST", raising=False)
     with review_session(app, language, scenario) as (j, manager, result):
-        connector = create_connector(j, "https://siem.example.test/events" if scenario == "source-pull-policy-recovery" else None)
+        connector = create_case_source(j, manager, "https://siem.example.test/events" if scenario == "source-pull-policy-recovery" else None)
         assert connector["status"] == "not_tested"
         expect(j.page.get_by_role("cell", name=j.text("بانتظار السجلات"), exact=True)).to_be_visible()
         payload = json.dumps(
@@ -69,10 +84,12 @@ def test_case_source_delivers_only_its_authorized_records(app, monkeypatch, lang
             }
         ).encode()
         if scenario == "source-case-boundary":
-            manager.login("manager@socify.local")
+            manager.page.goto(manager.base + "/cases")
+            manager.settle()
             manager.create_case()
-            code, _ = send_records(j.base, connector, payload, case_id=manager.case_id)
-            assert code in {403, 422}, "A case-scoped source must not write to a different case"
+            # A case-scoped source must not write to a different case.
+            status, refused = send_records(j.base, connector, payload, case_id=manager.case_id)
+            assert (status, refused["error"]["code"]) == (403, "SOURCE_CASE_MISMATCH"), refused
             assert visible_logs(manager)["total"] == 0
         elif scenario == "source-key-recovery":
             code, _ = send_records(j.base, connector, payload, token=secrets.token_urlsafe(32))
@@ -83,8 +100,10 @@ def test_case_source_delivers_only_its_authorized_records(app, monkeypatch, lang
             assert code == 422
             assert visible_logs(j)["total"] == 0
         elif scenario == "source-pull-policy-recovery":
-            j.click("button", "سحب السجلات الآن")
-            expect(j.page.locator("#global-message")).to_be_visible()
+            # Pulling reaches outside, so only the source manager is offered it.
+            expect(j.page.get_by_role("button", name=j.row_action("سحب السجلات الآن"))).to_have_count(0)
+            manager.click("button", "سحب السجلات الآن")
+            expect(manager.page.locator("#global-message")).to_be_visible()
             assert j.page.evaluate("id => api(`/api/cases/${id}/logs`)", j.case_id)["total"] == 0
             result["scope_limit"] = "Blocked outbound pull; recovery uses a real local webhook sender. No production SIEM was connected."
         code, delivered = send_records(j.base, connector, payload)

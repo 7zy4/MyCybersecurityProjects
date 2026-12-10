@@ -2,6 +2,8 @@ import json
 
 import pytest
 
+from socify.playbook_pack import PACK_VERSION
+
 
 def create_template(client, steps=None, name="Local containment"):
     return client.post(
@@ -69,7 +71,7 @@ def test_template_validation(autopsy_case, client, login_as, steps):
 def test_template_seeds_roles_bola_and_closed_case(autopsy_case, client, login_as, database):
     login_as("soc_manager")
     assert client.post("/api/autopsy/procedures/seed").json["added"] == 8
-    assert client.post("/api/autopsy/procedures/seed").json == {"added": 0, "updated": 0, "pack_version": "2026.11"}
+    assert client.post("/api/autopsy/procedures/seed").json == {"added": 0, "updated": 0, "pack_version": PACK_VERSION}
     template = create_template(client, [{"title": "Reviewer only", "role": "reviewer", "required": False}]).json["id"]
     assert client.post(f"/api/autopsy/procedures/{template}/publish").status_code == 200
     record = client.post(f"/api/cases/{autopsy_case}/procedures", json={"template_id": template}).json["id"]
@@ -89,3 +91,25 @@ def test_template_seeds_roles_bola_and_closed_case(autopsy_case, client, login_a
     database.execute("UPDATE incident_cases SET status = 'closed' WHERE id = ?", (autopsy_case,))
     assert client.patch(path, json={"version": 3, "status": "in_progress"}).status_code == 409
     assert client.post(f"/api/cases/{autopsy_case}/procedures", json={"template_id": template}).status_code == 409
+
+
+def test_a_step_keeps_who_completed_it_when_a_manager_approves_it_and_records_the_approval_beside_it(autopsy_case, client, login_as, database, user_ids):
+    login_as("soc_manager")
+    template = create_template(client)
+    assert client.post(f"/api/autopsy/procedures/{template.json['id']}/publish").status_code == 200
+    login_as("analyst")
+    record = client.post(f"/api/cases/{autopsy_case}/procedures", json={"template_id": template.json["id"]}).json
+    path = f"/api/cases/{autopsy_case}/procedures/{record['id']}/steps/1"
+    assert client.post(f"/api/cases/{autopsy_case}/imports", json={"filename": "proof.json", "content": '[{"title":"Containment proof"}]'}).status_code == 201
+    evidence = client.get(f"/api/cases/{autopsy_case}").json["evidence"][0]["id"]
+    body = {"status": "completed", "evidence_id": evidence, "notes": "Containment documented"}
+    done = client.patch(path, json={**body, "version": 1}).json["payload"]["steps"][0]
+    assert (done["status"], done["completed_by"]) == ("awaiting_approval", user_ids["analyst"]) and done["completed_at"]
+    assert "approved_by" not in done
+    login_as("soc_manager")
+    approved = client.patch(path, json={**body, "version": 2}).json["payload"]["steps"][0]
+    assert (approved["status"], approved["completed_by"], approved["completed_at"]) == ("completed", user_ids["analyst"], done["completed_at"])
+    assert approved["approved_by"] == user_ids["soc_manager"] and approved["approved_at"] >= done["completed_at"]
+    # Reopened, the step holds nobody's completion or approval.
+    reopened = client.patch(path, json={"version": 3, "status": "pending"}).json["payload"]["steps"][0]
+    assert not {"completed_by", "completed_at", "approved_by", "approved_at"} & reopened.keys()

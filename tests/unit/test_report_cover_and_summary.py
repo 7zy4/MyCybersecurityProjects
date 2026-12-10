@@ -61,7 +61,8 @@ def test_the_executive_summary_is_a_bordered_two_column_table(language):
 def test_the_docx_summary_table_has_borders_and_the_same_rows():
     document = Document(io.BytesIO(render_docx(_payload("ar"))))
     styled = [table for table in document.tables if table.style is not None and table.style.name == "Table Grid"]
-    assert len(styled) == 1
+    # The summary and, last, the verification box with the digest.
+    assert len(styled) == 2 and "SHA-256: " in styled[-1].rows[0].cells[0].text
     cells = [cell.text for row in styled[0].rows for cell in row.cells]
     assert "قرار التنبيه" in cells and "5" in cells
 

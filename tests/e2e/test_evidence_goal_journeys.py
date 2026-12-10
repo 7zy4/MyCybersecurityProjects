@@ -73,6 +73,9 @@ def test_investigator_selects_actual_evidence_from_the_correct_case(app, languag
             upload_logs(j, "collected.json", "Retained collection result")
             j.click("link", "الاستجابة")
             dialog = collection_form(j)
+            # Each source the recipe asks for is offered by its name, never by its storage identifier.
+            offered = dialog.locator("select[multiple] option").evaluate_all("options => options.map(option => [option.value, option.textContent])")
+            assert offered and all(name and name != value and "_" not in name for value, name in offered), offered
             dialog.locator("input[name=evidence_id]").press("ArrowDown")
             dialog.get_by_role("option").filter(has_text="collected.json").first.click()
             j.click("button", "حفظ", dialog)
@@ -80,6 +83,9 @@ def test_investigator_selects_actual_evidence_from_the_correct_case(app, languag
             expect(j.page.locator("main")).to_contain_text(j.text("وُثق الجمع جزئيًا"))
             expect(j.page.locator("main")).not_to_contain_text("documented_with_gaps")
             expect(j.page.get_by_role("columnheader", name=j.text("المصادر التي لم تُجمع"), exact=True)).to_be_visible()
+            for value, _name in offered:
+                expect(j.page.locator("main")).not_to_contain_text(value)
+            expect(j.page.locator("main")).to_contain_text(offered[-1][1])
             if scenario == "collection-gap-followup":
                 j.click("button", "استكمال توثيق الجمع")
                 dialog = j.page.get_by_role("dialog")
@@ -165,7 +171,7 @@ def test_reprocessing_an_import_marks_its_previous_report_outdated(app, language
         assert sum(bool(row["active_version"]) for row in imports["items"]) == 1
         j.click("link", "التقارير والمراجعة")
         expect(j.page.locator(".report-revision")).to_contain_text(j.text("تغيرت القضية بعد إعداد هذا التقرير"))
-        expect(j.page.get_by_role("button", name=j.text("مراجعة واعتماد النسخة"), exact=True)).to_have_count(0)
+        expect(j.page.get_by_role("button", name=j.row_action("مراجعة واعتماد النسخة"))).to_have_count(0)
         after = j.page.evaluate("path => api(path)", report_path)
         assert after["payload"] == before["payload"] and after["source_version"] == before["source_version"]
         result["outcomes"] = [

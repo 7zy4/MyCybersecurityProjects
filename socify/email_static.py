@@ -46,7 +46,7 @@ class MailText(HTMLParser):
 
 def inspect_email(content: bytes) -> dict:
     if not content or len(content) > MAXIMUM:
-        raise ValidationError("حجم رسالة EML يجب ألا يتجاوز 2MiB")
+        raise ValidationError("حجم رسالة EML يجب ألا يتجاوز 2 MiB")
     try:
         message = BytesParser(policy=policy.default).parsebytes(content)
     except RecursionError as exc:
@@ -99,7 +99,7 @@ def _email_domain(addr: str) -> str:
 def inspect_email_with_attachment_triage(content: bytes) -> dict:
     max_eml_bytes = 5 * 1024 * 1024
     if not content or len(content) > max_eml_bytes:
-        raise ValidationError("حجم رسالة EML يجب ألا يتجاوز 5MiB")
+        raise ValidationError("حجم رسالة EML يجب ألا يتجاوز 5 MiB")
     try:
         message = BytesParser(policy=policy.default).parsebytes(content)
     except RecursionError as exc:
@@ -270,8 +270,8 @@ def _triage_email_parts(email_risk, leaves):
 # list against the inspectors' source.
 TRIAGE_REFUSALS = frozenset(
     {
-        "حجم رسالة EML يجب ألا يتجاوز 2MiB",
-        "حجم رسالة EML يجب ألا يتجاوز 5MiB",
+        "حجم رسالة EML يجب ألا يتجاوز 2 MiB",
+        "حجم رسالة EML يجب ألا يتجاوز 5 MiB",
         "تداخل أجزاء MIME يتجاوز الحد المسموح",
         "الملف لا يحتوي رؤوس رسالة EML معروفة",
         "محتوى جزء MIME ليس بيانات ثنائية صالحة",

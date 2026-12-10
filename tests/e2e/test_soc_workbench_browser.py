@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -60,7 +61,7 @@ def test_soc_triage_case_tools_email_and_immediate_report_permissions(app, datab
             expect(page.locator("#primary-nav [data-section=email-security]")).to_have_attribute("href", f"/email-security?case_id={case['id']}")
             page.locator("#primary-nav [data-section=endpoint-security]").click()
             expect(page.locator(".asset-table")).to_contain_text("192.0.2.20")
-            page.get_by_role("button", name="View Asset", exact=True).click()
+            page.get_by_role("button", name=re.compile(r"^View asset: ")).first.click()
             expect(page.locator("dialog")).to_contain_text("Identity gateway")
             page.get_by_role("button", name="Close", exact=True).click()
             page.locator("#primary-nav [data-section=email-security]").click()

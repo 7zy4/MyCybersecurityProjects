@@ -189,7 +189,10 @@ def test_rounding_never_hides_the_last_pending_or_late_case(app, client, login_a
     assert one["completion"]["completed"] == 1 and one["completion"]["pending"] == 1999 and one["completion"]["total"] == 2000
     assert one["completion"]["percentage"] == 0.05
     assert client.post("/api/cases", json={"title": "Outside the supported performance scope"}).status_code == 201
-    assert client.get("/api/soc/performance").status_code == 422
+    # A period reads its own cases whatever the history; only the whole history keeps the bound, and says so.
+    assert client.get("/api/soc/performance").status_code == 200
+    unbounded = client.get("/api/soc/performance?days=all")
+    assert unbounded.status_code == 413 and unbounded.json["error"]["code"] == "PERFORMANCE_SCOPE_TOO_LARGE"
 
 
 @pytest.mark.parametrize("numerator,expected", [(1, 0.001), (99999, 99.999)])
@@ -227,3 +230,47 @@ def test_pending_task_case_context_never_crosses_case_batch_or_selection_scope(a
     login_as("soc_manager")
     app.config["REQUIRE_INVESTIGATION_SELECTION"] = True
     assert performance(client, "member=team")["tasks"] == []
+
+
+def test_a_period_reads_its_own_cases_however_long_the_history(app, client, login_as, database, performance_clock, monkeypatch):
+    monkeypatch.setattr("socify.soc_insights.PERFORMANCE_CASES", 2)
+    login_as("soc_manager")
+    for index in range(2):
+        old = case(client, database, f"Closed long ago {index}", "2026-01-02T08:00:00Z", status="closed", closed="2026-01-03T08:00:00Z")
+        database.execute("UPDATE incident_cases SET updated_at = '2026-01-03T08:00:00Z' WHERE id = ?", (old,))
+    case(client, database, "Open this week", status="investigating")
+    week = performance(client)
+    assert week["counts"]["open"] == 1 and week["counts"]["closed"] == 0
+    refused = client.get("/api/soc/performance?days=all")
+    assert refused.status_code == 413 and refused.json["error"]["code"] == "PERFORMANCE_SCOPE_TOO_LARGE"
+
+
+def test_a_period_above_its_ceiling_is_refused_and_a_narrower_view_still_answers(app, client, login_as, database, performance_clock, monkeypatch, user_ids):
+    monkeypatch.setattr("socify.soc_insights.PERFORMANCE_PERIOD_CASES", 2)
+    login_as("soc_manager")
+    for index in range(3):
+        case(client, database, f"Open this week {index}", status="investigating")
+    refused = client.get("/api/soc/performance?days=7")
+    assert refused.status_code == 413 and refused.json["error"]["code"] == "PERFORMANCE_SCOPE_TOO_LARGE"
+    # One member's cases are a narrower view of the same period.
+    assert performance(client, f"days=7&member={user_ids['analyst']}")["counts"]["open"] == 0
+
+
+def test_a_period_reads_its_cases_whatever_their_number_against_the_limit_on_bound_values(app, client, login_as, database, performance_clock, monkeypatch):
+    import sqlite3
+
+    from socify import db
+
+    login_as("soc_manager")
+    for index in range(24):
+        case(client, database, f"Open this week {index}", status="investigating")
+    original = db.connect_path
+
+    def few_bound_values(*args, **kwargs):
+        # The same check SQLite makes above 32,766 values, made here at 20: the case ids travel as one value.
+        connection = original(*args, **kwargs)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 20)
+        return connection
+
+    monkeypatch.setattr(db, "connect_path", few_bound_values)
+    assert performance(client)["counts"]["open"] == 24

@@ -159,15 +159,15 @@ def test_assigned_work_has_an_actionable_and_consistent_state(app, language, sce
             expect(j.page.locator(".assignment-queue [role=alert]")).to_be_visible()
             assert assignments(manager)[0]["task_status"] == "pending"
             j.click("button", "تحديث القائمة")
-            expect(j.page.get_by_role("button", name=j.text("بدء التحليل"), exact=True)).to_have_count(0)
-            expect(j.page.get_by_role("link", name=j.text("فتح الدفعة"), exact=True)).to_be_visible()
+            expect(j.page.get_by_role("button", name=j.row_action("بدء التحليل"))).to_have_count(0)
+            expect(j.page.get_by_role("link", name=j.row_action("فتح الدفعة"))).to_be_visible()
         elif scenario == "task-concurrent-state":
             manager.click("button", "إكمال المهمة", manager.page.locator(".assignment-queue"))
             j.click("button", "بدء التحليل")
             expect(j.page.locator(".assignment-queue [role=alert]")).to_contain_text(j.text("تغيرت المهمة. حدّث القائمة قبل المتابعة"))
             assert assignments(j)[0]["task_status"] == "completed"
             j.click("button", "تحديث القائمة")
-            expect(j.page.get_by_role("button", name=j.text("إعادة فتح المهمة"), exact=True)).to_be_visible()
+            expect(j.page.get_by_role("button", name=j.row_action("إعادة فتح المهمة"))).to_be_visible()
         elif scenario == "task-queue-pagination":
             for index in range(1, 26):
                 manager.page.goto(j.case_url)
@@ -217,7 +217,7 @@ def test_case_reader_sees_ownership_without_an_unavailable_completion_action(app
         j.settle()
         row = j.page.locator("tr").filter(has=j.page.get_by_role("cell", name="Review the retained identity batch", exact=True))
         expect(row).to_be_visible()
-        expect(row.get_by_role("button", name=j.text("إكمال المهمة"), exact=True)).to_have_count(0)
+        expect(row.get_by_role("button", name=j.row_action("إكمال المهمة"))).to_have_count(0)
         manager.click("button", "إكمال المهمة", manager.page.locator(".assignment-queue"))
         j.page.reload()
         j.settle()

@@ -4,6 +4,8 @@
 * { box-sizing: border-box; }
 body { margin: 0; padding: 24px; background: var(--bg); color: var(--paper-text); font: 400 15px/1.75 var(--font-body), sans-serif; font-variant-numeric: tabular-nums; }
 html[lang="en"] body { line-height: 1.6; }
+/* As in the interface: marked copy waits for the deferred English catalogue (interface-language.js adds .ui-ready). */
+html[lang="en"]:not(.ui-ready) [data-ui-copy] { visibility: hidden; }
 h1, h2, h3 { font-family: var(--font-heading), sans-serif; font-weight: 700; letter-spacing: 0; }
 strong { font-weight: 600; }
 code, .mono { font: inherit; font-size: 0.93em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -78,9 +80,13 @@ code, .mono { font: inherit; font-size: 0.93em; font-variant-numeric: tabular-nu
 }
 @page { size: A4; margin: 14mm 12mm; }
 @media print {
-  body { background: #FFFFFF; padding: 0; }
+  /* Browsers drop backgrounds when printing unless told otherwise (Chromium's default), which would print the severity
+     and verdict tags without their fills (the critical tag's white ink on nothing) and the note boxes and table rules
+     without theirs: the sheet prints with its own colors. */
+  body { background: #FFFFFF; padding: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .print-toolbar { display: none !important; }
   .report-sheet { border: 0; border-radius: 0; padding: 0; max-width: none; }
-  tr { break-inside: avoid; }
-  .section-title { break-after: avoid; }
+  /* A row, a note box or a narrative stays on one page, and a heading stays with what follows it. */
+  tr, .note-box, .report-narrative { break-inside: avoid; }
+  .section-title, .report-sheet > h3, .report-narrative > h3 { break-after: avoid; }
 }

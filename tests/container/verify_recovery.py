@@ -1,29 +1,68 @@
 import argparse
+import base64
 import hashlib
+import hmac
 import http.client
 import json
 import secrets
 import shutil
+import struct
 import subprocess
 import time
 from http.cookies import SimpleCookie
 from pathlib import Path
 
+# Run from the repository root (python -m tests.container.verify_recovery), so the shared bounded wait is importable.
+from tests.waiting import wait_until
 
-def wait_until(check, timeout, *, interval=0.2, message="condition not met"):
-    """Return check()'s first truthy result, or raise TimeoutError after `timeout` seconds.
+OUTAGE = "ANALYSIS_UNAVAILABLE"
 
-    A local copy of tests/waiting.py: this script runs on its own (inside the container for verify_autopsy.py),
-    where the tests package is not available.
+
+def wait_for_outage_backoff(read_job, timeout: float = 15, interval: float = 0.1) -> dict:
+    """Wait until the worker has put a job back in the queue because the analysis service is down; return the job.
+
+    The worker's claim commits `processing` and counts the attempt before it tries the analysis socket, which it tries
+    four times with back-off, so for most of a second the job reads `processing`, attempt 1, no error. Only the outage
+    code proves the worker saw the outage and wrote it back, so the wait is for that code, never for the attempt count.
     """
-    deadline = time.monotonic() + timeout
-    while True:
-        result = check()
-        if result:
-            return result
-        if time.monotonic() >= deadline:
-            raise TimeoutError(message)
-        time.sleep(interval)
+    job = wait_until(
+        lambda: (read := read_job())["error_code"] == OUTAGE and read, timeout, interval=interval, message="Worker did not observe the isolated backend outage"
+    )
+    assert job["state"] == "queued" and job["attempts"] >= 1 and job["available_at"], job
+    return job
+
+
+def totp_code(secret: str, moment: float | None = None) -> str:
+    """The authenticator code for a base32 secret at ``moment`` (now by default): SHA-1, six digits, 30-second steps.
+
+    It must stay equal to socify.security.totp_code, the code the server checks (tests/unit/test_container_acceptance.py
+    compares the two). This script runs in a job that has none of the application's packages, so it cannot import it.
+    """
+    key = base64.b32decode(secret + "=" * ((8 - len(secret) % 8) % 8), casefold=True)
+    digest = hmac.new(key, struct.pack(">Q", int(time.time() if moment is None else moment) // 30), hashlib.sha1).digest()
+    offset = digest[-1] & 15
+    return f"{(struct.unpack('>I', digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1000000:06d}"
+
+
+def evidence_digests(case: dict) -> dict:
+    """The digest of each evidence file of a case view; a case with none leaves nothing to compare after the restart."""
+    digests = {row["id"]: row["sha256"] for row in case["evidence"]}
+    assert digests, "the completed import added no evidence to compare after the restart"
+    return digests
+
+
+def restarted_services(before: dict, after: dict) -> list[str]:
+    """The services whose container started again between two readings of each service's start time."""
+    return sorted(service for service, started in after.items() if started != before.get(service))
+
+
+SESSION_FIELDS = ("user", "permissions", "session_restriction")
+
+
+def same_session(identity: dict, current: dict) -> bool:
+    """Whether /api/auth/me still answers for the same person, rights and session state. The rest of the answer changes
+    by itself: the CSRF token is signed with the time of the call, and a security notice is shown once."""
+    return all(current.get(field) == identity.get(field) for field in SESSION_FIELDS)
 
 
 def main():
@@ -74,18 +113,40 @@ def main():
             connection.close()
 
     def wait(path, field, pending):
-        return wait_until(lambda: (result := call(path))[field] not in pending and result, 90, message="Synthetic recovery acceptance deadline exceeded")
+        return wait_until(
+            lambda: (result := call(path))[field] not in pending and result, 90, interval=0.2, message="Synthetic recovery acceptance deadline exceeded"
+        )
 
-    call("/api/auth/login", {"email": email, "password": password})
+    signed_in = call("/api/auth/login", {"email": email, "password": password})
+    # The bootstrapped account is a team administrator with a temporary password: its first session can only replace
+    # that password and then, when the server requires MFA of managers, enrol MFA, before anything else.
+    if signed_in.get("session_restriction") == "password_change":
+        replacement = secrets.token_urlsafe(28) + "Bb8!"
+        call("/api/profile/password", {"current_password": password, "new_password": replacement})
+        password = replacement
+    if call("/api/auth/me").get("session_restriction") == "mfa_enrolment":
+        enrolment = call("/api/auth/mfa/enroll", {"current_password": password})
+        call("/api/auth/mfa/verify", {"code": totp_code(enrolment["secret"])})
     identity = call("/api/auth/me")
+    assert identity.get("session_restriction") is None
     created = call(
         "/api/cases",
         {"title": "Synthetic restart recovery", "reason": "forensic_review", "objective": "Prove session jobs evidence and custody survive service restart"},
     )
     base = "/api/cases/" + str(created["id"])
+    # Chosen into the workspace as the interface does, so the run also passes where the server requires that choice.
+    call("/api/investigation-selection", {"case_ids": [created["id"]]})
     original = call(base + "/imports", {"filename": "before.json", "content": '[{"title":"Evidence retained before restart"}]'})
     assert wait(base + "/imports/" + str(original["id"]), "status", {"queued", "processing", "interrupted"})["status"] == "completed"
-    original_hashes = {row["id"]: row["sha256"] for row in call(base)["evidence"]}
+    original_hashes = evidence_digests(call(base))
+
+    def start_times():
+        containers = json.loads(run(["inspect", *run(compose + ["ps", "--all", "--quiet"]).decode().split()]))
+        return {container["Config"]["Labels"]["com.docker.compose.service"]: container["State"]["StartedAt"] for container in containers}
+
+    # Every service running now must have started again once the restart is over; the result names them.
+    running = set(run(compose + ["ps", "--services"]).decode().split())
+    started_before = start_times()
     run(compose + ["stop", "--timeout", "60", "import-worker", "autopsy-worker"])
     restarted = time.monotonic()
     try:
@@ -99,11 +160,13 @@ def main():
 
     def signed_in_again():
         try:
-            return call("/api/auth/me") == identity
+            return same_session(identity, call("/api/auth/me"))
         except (OSError, http.client.HTTPException, AssertionError):
             return False
 
     wait_until(signed_in_again, 60, interval=0.5, message="The session did not survive the restart")
+    restarted_names = restarted_services(started_before, start_times())
+    assert running <= set(restarted_names), (sorted(running), restarted_names)
     assert wait(base + "/imports/" + str(pending_import["id"]), "status", {"queued", "processing", "interrupted"})["status"] == "completed"
     assert wait(base + "/jobs/" + str(pending_report["job_id"]), "state", {"queued", "processing"})["state"] == "completed"
     assert call(base + "/logs")["total"] == 2
@@ -116,9 +179,7 @@ def main():
     try:
         outage_report = call(base + "/reports", {"version": call(base)["version"]})
         job_path = base + "/jobs/" + str(outage_report["job_id"])
-        status = wait_until(lambda: (job := call(job_path))["attempts"] and job, 15, interval=0.1, message="Worker did not observe the isolated backend outage")
-        assert status["state"] == "queued" and status["error_code"] == "ANALYSIS_UNAVAILABLE", status
-        assert status["available_at"]
+        wait_for_outage_backoff(lambda: call(job_path))
     finally:
         run(compose + ["start", "analysis"])
     recovered_analysis = wait(job_path, "state", {"queued", "processing"})
@@ -149,7 +210,7 @@ def main():
         "schema": "socify-v3-production-recovery/1",
         "synthetic_only": True,
         "existing_authenticated_session_retained": True,
-        "all_five_services_restarted": True,
+        "services_restarted": restarted_names,
         "queued_import_and_report_completed": True,
         "original_evidence_hashes_retained": True,
         "custody_chain_valid": True,

@@ -28,7 +28,6 @@ def test_source_owner_recovers_provider_status_without_importing_error_content(a
     new = {"external_id": "provider-new", "title": "Current provider investigation record", "hostname": "PROVIDER-HOST"}
     tls_source["responses"]["body"] = json.dumps(old).encode()
     with review_session(app, language, scenario) as (analyst, manager, result):
-        result["plan_id"] = "NEXT-20" if status == 302 else "NEXT-21"
         result["initial_goal"] = "Collect the next provider export in the existing investigation without changing its retained evidence."
         manager.login("manager@socify.local")
         manager.case_url, manager.case_id = analyst.case_url, analyst.case_id

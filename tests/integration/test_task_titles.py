@@ -37,7 +37,10 @@ def test_system_title_and_search_use_active_language(case, client, language, key
 
 @pytest.mark.parametrize("title", [TITLES["validate_evidence"][0], TITLES["document_response"][1], "Analyst original wording"])
 def test_authored_title_cannot_claim_system_origin(case, client, title):
-    response = client.post(f"/api/incidents/{case}/tasks", json={"title": title, "system_key": "validate_evidence"})
+    # A task's origin is the server's to record: a system_key sent with the task is refused, and nothing is stored.
+    claimed = client.post(f"/api/incidents/{case}/tasks", json={"title": title, "system_key": "validate_evidence"})
+    assert claimed.status_code == 422 and claimed.json["error"]["details"]["fields"] == ["system_key"]
+    response = client.post(f"/api/incidents/{case}/tasks", json={"title": title})
     assert response.status_code == 201
     for language in ["ar", "en"]:
         rows = client.get(f"/api/cases/{case}/tasks", headers={"X-SOCify-Language": language}).json["items"]

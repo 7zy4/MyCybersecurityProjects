@@ -4,15 +4,16 @@ there, and lose access the moment the grant is revoked; linked accounts cannot b
 import hashlib
 import json
 import sqlite3
+from datetime import timedelta
 
 import bcrypt
 import pytest
 
-from scripts.bootstrap_team import create_manager
 from socify import mssp
 from socify.db import get_db
 from socify.security import encrypt_secret, totp_code
-from tests.conftest import issue_session
+from socify.timeutils import utc_now
+from tests.conftest import DEMO_LOGIN_VALUE, create_team, issue_session, refusal
 
 PASSWORD = "A-long-unique-pass-2026!"  # noqa: S105  # pragma: allowlist secret - synthetic test credential
 
@@ -28,8 +29,8 @@ def _sign_in(client, app, user_id, workspace, role):
 
 @pytest.fixture
 def mssp_setup(app):
-    provider_manager = create_manager(app, "lead@mssp.test", "MSSP Lead", "Provider SOC", PASSWORD)
-    other_manager = create_manager(app, "lead@other-client.test", "Other Lead", "Other client", PASSWORD)
+    provider_manager = create_team(app, "lead@mssp.test", "MSSP Lead", "Provider SOC", PASSWORD)
+    other_manager = create_team(app, "lead@other-client.test", "Other Lead", "Other client", PASSWORD)
     connection = sqlite3.connect(str(app.config["DATABASE"]))
     try:
         provider = connection.execute("SELECT workspace_id FROM users WHERE id = ?", (provider_manager,)).fetchone()[0]
@@ -62,11 +63,14 @@ def _grant(client, app, setup, role="l2_responder", tenant=1):
 
 def test_only_the_provider_manager_grants_and_only_to_linked_clients(app, client, login_as, mssp_setup):
     login_as("soc_manager")
-    assert client.get("/api/mssp/grants").status_code == 403
+    assert refusal(client.get("/api/mssp/grants")) == (403, "PERMISSION_DENIED")
     _sign_in(client, app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
-    assert client.get("/api/mssp/grants").status_code == 403
+    assert refusal(client.get("/api/mssp/grants")) == (403, "PERMISSION_DENIED")
     assert _grant(client, app, mssp_setup, tenant=mssp_setup["other"]).json["error"]["code"] == "TENANT_NOT_LINKED"
-    assert client.post("/api/mssp/grants", json={"tenant_workspace_id": 1, "user_id": mssp_setup["analyst"], "role": "admin"}).status_code == 422
+    assert refusal(client.post("/api/mssp/grants", json={"tenant_workspace_id": 1, "user_id": mssp_setup["analyst"], "role": "admin"})) == (
+        422,
+        "INVALID_TENANT_GRANT",
+    )
     view = client.get("/api/mssp/grants").json
     assert [item["workspace_id"] for item in view["tenants"]] == [1]
     created = _grant(client, app, mssp_setup)
@@ -81,7 +85,7 @@ def test_acting_in_a_client_shows_only_that_client_and_revoking_ends_it_at_once(
     _sign_in(client, app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
     context = client.get("/api/mssp/context").json
     assert context["acting"] is None and context["tenants"] == [{"workspace_id": 1, "name": context["tenants"][0]["name"], "role": "l2_responder"}]
-    assert client.post("/api/mssp/switch", json={"workspace_id": mssp_setup["other"]}).status_code == 403
+    assert refusal(client.post("/api/mssp/switch", json={"workspace_id": mssp_setup["other"]})) == (403, "TENANT_NOT_GRANTED")
     switched = client.post("/api/mssp/switch", json={"workspace_id": 1})
     assert switched.status_code == 200
     acting = client.get("/api/mssp/context").json["acting"]
@@ -98,14 +102,14 @@ def test_acting_in_a_client_shows_only_that_client_and_revoking_ends_it_at_once(
     me = client.get("/api/auth/me").json["user"]
     assert me["name"] == "MSSP Analyst" and me["provider_name"] == "Provider SOC"
     # The linked account cannot hold an API token that would outlive the grant.
-    assert client.post("/api/tokens", json={"name": "Linked token", "scopes": ["cases:read"]}).status_code == 403
+    assert refusal(client.post("/api/tokens", json={"name": "Linked token", "scopes": ["cases:read"]})) == (403, "PERMISSION_DENIED")
     with app.app_context():
         grant = get_db().execute("SELECT * FROM tenant_grants WHERE id = ?", (grant_id,)).fetchone()
         mssp.revoke(grant, mssp_setup["manager"])
         get_db().commit()
-    assert client.get("/api/cases").status_code == 401
+    assert refusal(client.get("/api/cases")) == (401, "AUTHENTICATION_REQUIRED")
     _sign_in(client, app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
-    assert client.post("/api/mssp/switch", json={"workspace_id": 1}).status_code == 403
+    assert refusal(client.post("/api/mssp/switch", json={"workspace_id": 1})) == (403, "TENANT_NOT_GRANTED")
     assert client.get("/api/mssp/overview").json["items"] == []
     audits = database.execute(
         "SELECT COUNT(*) FROM security_audit_logs WHERE resource_type = 'mssp_tenant' AND action IN ('grant', 'revoke') AND workspace_id = 1"
@@ -138,13 +142,14 @@ def test_a_linked_account_cannot_be_used_without_its_owner_session(app, client, 
     assert delegate["email"].endswith("@delegate.invalid")
     # A session for the linked account that its owner did not start is refused.
     _sign_in(client, app, delegate["id"], 1, "l2_responder")
-    assert client.get("/api/cases").status_code == 401
+    assert refusal(client.get("/api/cases")) == (401, "AUTHENTICATION_REQUIRED")
     # It has no usable password, and password sign-in refuses linked accounts outright.
     with client.session_transaction() as browser_session:
         browser_session.clear()
     assert client.get("/api/auth/csrf").status_code == 200
     answer = client.post("/api/auth/login", json={"email": delegate["email"], "password": PASSWORD})
-    assert answer.status_code in {401, 403}
+    # The same answer as a wrong password: nothing tells the sender the account exists.
+    assert (answer.status_code, answer.json["error"]["code"]) == (401, "INVALID_CREDENTIALS")
 
 
 def _delegate_id(app, setup, tenant=1):
@@ -155,6 +160,37 @@ def _delegate_id(app, setup, tenant=1):
 def _act_in(client, app, setup, tenant):
     _sign_in(client, app, setup["analyst"], setup["provider"], "l2_responder")
     assert client.post("/api/mssp/switch", json={"workspace_id": tenant}).status_code == 200
+
+
+def _session_hash(client):
+    with client.session_transaction() as browser_session:
+        return hashlib.sha256(browser_session["session_id"].encode()).hexdigest()
+
+
+def _session_expiry(client, database):
+    return database.execute("SELECT expires_at FROM auth_sessions WHERE session_hash = ? AND revoked_at IS NULL", (_session_hash(client),)).fetchone()[0]
+
+
+def test_switching_to_a_client_and_back_keeps_the_absolute_lifetime_of_the_sign_in(app, client, mssp_setup, database):
+    _grant(client, app, mssp_setup)
+    _sign_in(client, app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
+    # A sign-in an hour from its absolute end: a switch opens a new session, but never a longer one.
+    original = (utc_now() + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    database.execute("UPDATE auth_sessions SET expires_at = ? WHERE session_hash = ?", (original, _session_hash(client)))
+    assert client.post("/api/mssp/switch", json={"workspace_id": 1}).status_code == 200
+    assert _session_expiry(client, database) == original
+    assert client.post("/api/mssp/return").status_code == 200
+    assert _session_expiry(client, database) == original
+    assert client.get("/api/auth/me").status_code == 200
+
+
+def test_an_expired_session_is_not_revived_by_switching(app, client, mssp_setup, database):
+    _grant(client, app, mssp_setup)
+    _sign_in(client, app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
+    database.execute("UPDATE auth_sessions SET expires_at = '2026-01-01T00:00:00Z' WHERE session_hash = ?", (_session_hash(client),))
+    answer = client.post("/api/mssp/switch", json={"workspace_id": 1})
+    assert refusal(answer) == (401, "AUTHENTICATION_REQUIRED")
+    assert database.execute("SELECT COUNT(*) FROM auth_sessions WHERE user_id = ?", (_delegate_id(app, mssp_setup),)).fetchone()[0] == 0
 
 
 def test_a_client_team_cannot_change_a_linked_account_role(app, client, login_as, user_ids, mssp_setup, database):
@@ -185,6 +221,9 @@ def test_a_linked_manager_never_keeps_a_client_team_managed(app, client, login_a
     """Vector 2: the client's only own manager cannot step down or leave while a linked manager is active, and the
     linked manager cannot remove them either, so revoking the grant never strands the team without a manager."""
     other = mssp_setup["other"]
+    # A client team whose only own manager is a manager, not an administrator, as earlier releases created teams.
+    database.execute("UPDATE users SET role = 'soc_manager' WHERE id = ?", (mssp_setup["other_manager"],))
+    database.execute("UPDATE workspace_memberships SET role = 'soc_manager' WHERE user_id = ?", (mssp_setup["other_manager"],))
     with app.app_context():
         mssp.link(get_db(), mssp_setup["provider"], other)
         get_db().commit()
@@ -261,9 +300,9 @@ def test_withdrawing_a_linked_account_in_the_client_ends_the_grant_everywhere(ap
     assert grant_id not in {item["id"] for item in client.get("/api/mssp/grants").json["grants"]}
     if delegate_cookie is not None:
         client.set_cookie(delegate_cookie.key, delegate_cookie.value)
-        assert client.get("/api/cases").status_code == 401
+        assert refusal(client.get("/api/cases")) == (401, "AUTHENTICATION_REQUIRED")
     _sign_in(client, app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
-    assert client.post("/api/mssp/switch", json={"workspace_id": 1}).status_code == 403
+    assert refusal(client.post("/api/mssp/switch", json={"workspace_id": 1})) == (403, "TENANT_NOT_GRANTED")
 
 
 def _second_delegate(client, app, setup, database, role="soc_manager"):
@@ -309,7 +348,7 @@ def test_the_admin_page_hands_open_work_over_before_deactivating_a_member(app, c
     # The team page answers the same counts for the same member.
     login_as("soc_manager")
     team = client.post(f"/api/team/members/{analyst}/deactivate", json={"reason": "Leaving the team"})
-    assert team.status_code == 409 and team.json["error"]["details"] == details
+    assert refusal(team) == (409, "HANDOFF_REQUIRED") and team.json["error"]["details"] == details
     # Once the case is handed over, the administration page deactivates the member.
     database.execute("UPDATE incident_cases SET assignee = ? WHERE assignee = ?", (user_ids["soc_manager"], analyst))
     database.execute("DELETE FROM autopsy_case_members WHERE user_id = ? AND responsibility = 'owner'", (analyst,))
@@ -342,10 +381,10 @@ def test_a_log_assignment_alone_needs_a_handoff_on_both_pages(app, client, login
     )
     login_as("admin")
     answer = client.patch(f"/api/admin/users/{analyst}", json={"is_active": False})
-    assert answer.status_code == 409 and answer.json["error"]["details"]["open_assignments"] == 1
+    assert refusal(answer) == (409, "HANDOFF_REQUIRED") and answer.json["error"]["details"]["open_assignments"] == 1
     login_as("soc_manager")
     answer = client.post(f"/api/team/members/{analyst}/deactivate", json={"reason": "Leaving the team"})
-    assert answer.status_code == 409 and answer.json["error"]["details"]["open_assignments"] == 1
+    assert refusal(answer) == (409, "HANDOFF_REQUIRED") and answer.json["error"]["details"]["open_assignments"] == 1
 
 
 def test_admin_rows_share_one_shape_and_never_carry_a_placeholder_address(app, client, login_as, mssp_setup, database):
@@ -465,7 +504,7 @@ def test_a_refused_switch_while_acting_in_a_client_is_not_written_into_that_clie
     _grant(client, app, mssp_setup)
     _act_in(client, app, mssp_setup, 1)
     before = len(_audits(database, 1))
-    assert client.post("/api/mssp/switch", json={"workspace_id": mssp_setup["other"]}).status_code == 403
+    assert refusal(client.post("/api/mssp/switch", json={"workspace_id": mssp_setup["other"]})) == (403, "TENANT_NOT_GRANTED")
     assert len(_audits(database, 1)) == before
     denied = _audits(database, mssp_setup["provider"])[-1]
     assert denied[0] == "switch" and denied[2] == "denied" and denied[1] == str(mssp_setup["other"])
@@ -788,7 +827,7 @@ def test_upgrade_withdraws_the_ingest_keys_and_integrations_linked_accounts_set_
     }
     # The withdrawn key no longer opens the connector.
     pushed = client.post(f"/api/sources/{connector}/ingest", headers={"X-SOCify-Source-Key": connector_key}, json={"events": [{"title": "After the upgrade"}]})
-    assert pushed.status_code == 401
+    assert refusal(pushed) == (401, "INVALID_SOURCE_KEY")
 
 
 # A credential event on the person ends the sessions of their linked accounts too, and the person
@@ -821,7 +860,7 @@ def test_changing_the_home_password_ends_every_linked_session(app, client, mssp_
     attacker = _stolen_linked_session(app, mssp_setup)
     owner = _home(app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
     assert owner.post("/api/profile/password", json={"current_password": PASSWORD, "new_password": NEW_PASSWORD}).status_code == 200
-    assert attacker.get("/api/auth/me").status_code == 401
+    assert refusal(attacker.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
     assert owner.get("/api/auth/me").status_code == 200
     assert _linked_reasons(database, mssp_setup["analyst"]) == {"password_changed"}
 
@@ -838,7 +877,7 @@ def test_turning_mfa_off_ends_every_linked_session(app, client, mssp_setup, data
     attacker = _stolen_linked_session(app, mssp_setup)
     owner = _home(app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
     assert owner.delete("/api/auth/mfa", json={"current_password": PASSWORD, "code": totp_code(secret)}).status_code == 204
-    assert attacker.get("/api/auth/me").status_code == 401
+    assert refusal(attacker.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
     assert _linked_reasons(database, mssp_setup["analyst"]) == {"mfa_disabled"}
 
 
@@ -856,12 +895,12 @@ def test_an_administrator_mfa_reset_and_a_role_change_end_every_linked_session(a
     assert operator.delete(path, json={"reason": "Verified recovery request"}).json["error"]["code"] == "REAUTHENTICATION_REQUIRED"
     assert attacker.get("/api/auth/me").status_code == 200
     assert operator.delete(path, json={"reason": "Verified recovery request", "current_password": PASSWORD}).status_code == 204
-    assert attacker.get("/api/auth/me").status_code == 401
+    assert refusal(attacker.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
     assert _linked_reasons(database, mssp_setup["analyst"]) == {"mfa_reset"}
     attacker = _stolen_linked_session(app, mssp_setup)
     manager = _home(app, mssp_setup["manager"], mssp_setup["provider"], "soc_manager")
     assert manager.patch(f"/api/team/members/{mssp_setup['analyst']}", json={"role": "l1_analyst"}).status_code == 200
-    assert attacker.get("/api/auth/me").status_code == 401
+    assert refusal(attacker.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
     assert _linked_reasons(database, mssp_setup["analyst"]) == {"mfa_reset", "role_changed"}
 
 
@@ -875,7 +914,7 @@ def test_the_owner_sees_and_ends_a_linked_session(app, client, mssp_setup, datab
     assert len(linked) == 1 and linked[0]["team_name"] == client_name and linked[0]["is_current"] is False
     assert all(item["team_name"] is None for item in items if not item["is_linked"])
     assert owner.delete(f"/api/auth/sessions/{linked[0]['id']}").status_code == 204
-    assert attacker.get("/api/auth/me").status_code == 401
+    assert refusal(attacker.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
     assert database.execute("SELECT revoked_reason FROM auth_sessions WHERE id = ?", (linked[0]["id"],)).fetchone()[0] == "user_revoked"
 
     def audits():
@@ -900,7 +939,7 @@ def test_a_linked_manager_neither_lists_nor_revokes_the_client_team_tokens(app, 
     from socify.api_tokens import revoke_person_tokens
 
     login_as("soc_manager")
-    issued = client.post("/api/tokens", json={"name": "Client SIEM", "scopes": ["cases:read"]})
+    issued = client.post("/api/tokens", json={"name": "Client SIEM", "scopes": ["cases:read"], "current_password": DEMO_LOGIN_VALUE})
     assert issued.status_code == 201
     token_id = issued.json["item"]["id"]
     assert _grant(client, app, mssp_setup, role="soc_manager").status_code == 201
@@ -917,8 +956,23 @@ def test_a_linked_manager_neither_lists_nor_revokes_the_client_team_tokens(app, 
 def test_granting_a_client_manager_role_asks_for_the_provider_manager_password(app, client, mssp_setup, database):
     _sign_in(client, app, mssp_setup["manager"], mssp_setup["provider"], "soc_manager")
     body = {"tenant_workspace_id": 1, "user_id": mssp_setup["analyst"], "role": "soc_manager"}
-    missing = client.post("/api/mssp/grants", json=body)
-    assert missing.status_code == 403 and missing.json["error"]["code"] == "REAUTHENTICATION_REQUIRED"
-    assert client.post("/api/mssp/grants", json={**body, "current_password": "Not-the-password-2026"}).status_code == 403  # pragma: allowlist secret
+    assert refusal(client.post("/api/mssp/grants", json=body)) == (403, "REAUTHENTICATION_REQUIRED")
+    wrong = {**body, "current_password": "Not-the-password-2026"}  # pragma: allowlist secret
+    assert refusal(client.post("/api/mssp/grants", json=wrong)) == (403, "REAUTHENTICATION_FAILED")
     assert database.execute("SELECT COUNT(*) FROM tenant_grants").fetchone()[0] == 0
     assert client.post("/api/mssp/grants", json={**body, "current_password": PASSWORD}).status_code == 201  # pragma: allowlist secret
+
+
+def test_a_linked_auditor_reads_the_client_audit_without_its_api_token_names(app, client, login_as, mssp_setup):
+    login_as("soc_manager")
+    issued = client.post("/api/tokens", json={"name": "Client SIEM export", "scopes": ["cases:read"], "current_password": DEMO_LOGIN_VALUE})
+    assert issued.status_code == 201, issued.json
+    own = client.get("/api/audit", query_string={"resource": "api_token"}).json["items"]
+    assert any(item["details"].get("name") == "Client SIEM export" for item in own)
+    assert _grant(client, app, mssp_setup, role="auditor").status_code == 201
+    _act_in(client, app, mssp_setup, 1)
+    rows = client.get("/api/audit", query_string={"resource": "api_token"}).json["items"]
+    # The token's creation is still in the client's audit, but not its name or scopes.
+    assert rows and all(item["details"] == {} for item in rows)
+    assert "Client SIEM export" not in json.dumps(client.get("/api/audit").json)
+    assert client.get("/api/audit", query_string={"q": "SIEM export"}).json["total"] == 0

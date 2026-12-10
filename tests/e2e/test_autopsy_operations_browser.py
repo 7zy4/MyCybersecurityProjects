@@ -6,7 +6,7 @@ import pytest
 from playwright.sync_api import expect
 
 from socify.security import totp_code
-from tests.e2e.browser_helpers import launch_browser, serve_app, shared_playwright
+from tests.e2e.browser_helpers import launch_browser, row_action, serve_app, shared_playwright
 
 
 @pytest.mark.e2e
@@ -27,13 +27,8 @@ def test_local_intelligence_sigma_library_case_workflow_capsule_and_mfa_browser(
             page.wait_for_url("**/cases")
             page.get_by_role("link", name="مكتبة القواعد", exact=True).click()
             feed = page.locator("section.panel").filter(has=page.get_by_role("heading", name="استيراد إصدار محلي جديد", exact=True))
-            feed.locator("input[type=file]").set_input_files(
-                {
-                    "name": "intel.json",
-                    "mimeType": "application/json",
-                    "buffer": json.dumps([{"type": "ip", "value": "192.0.2.8", "verdict": "suspicious"}]).encode(),
-                }
-            )
+            # A file that is not JSON is refused in a sentence, not in the browser engine's English parser message.
+            feed.locator("input[type=file]").set_input_files({"name": "intel.json", "mimeType": "application/json", "buffer": b"type,value\nip,192.0.2.8\n"})
             for name, value in (
                 ("name", "Browser internal snapshot"),
                 ("version", "1"),
@@ -43,6 +38,15 @@ def test_local_intelligence_sigma_library_case_workflow_capsule_and_mfa_browser(
             ):
                 feed.locator(f"input[name={name}]").fill(value)
             feed.locator("input[name=expires_at]").fill("2030-01-01T12:00")
+            feed.get_by_role("button", name="حفظ", exact=True).click()
+            expect(feed.get_by_role("alert")).to_have_text("الملف ليس JSON صالحًا")
+            feed.locator("input[type=file]").set_input_files(
+                {
+                    "name": "intel.json",
+                    "mimeType": "application/json",
+                    "buffer": json.dumps([{"type": "ip", "value": "192.0.2.8", "verdict": "suspicious"}]).encode(),
+                }
+            )
             feed.get_by_role("button", name="حفظ", exact=True).click()
             page.get_by_role("button", name="تفعيل الإصدار", exact=True).click()
             page.get_by_text("الإصدار المختار", exact=True).wait_for()
@@ -118,7 +122,7 @@ def test_local_intelligence_sigma_library_case_workflow_capsule_and_mfa_browser(
             page.goto(f"http://127.0.0.1:{server.server_port}/cases/{case_id}?tab=analysis&analysis=detection")
             page.get_by_role("heading", name="الإثراء والكشف ومراجعة التنبيهات", exact=True).wait_for()
             assert page.get_by_role("cell", name="تطابق مع المصادر | مشتبه", exact=True).count() == 1
-            page.get_by_role("button", name="تفاصيل ومراجعة", exact=True).first.click()
+            page.get_by_role("button", name=row_action("تفاصيل ومراجعة")).first.click()
             dialog = page.get_by_role("dialog")
             dialog.locator("input[name=verdict]").fill("إيجابي كاذب")
             dialog.locator("input[name=attack_outcome]").fill("فاشل أو محجوب")
@@ -127,7 +131,7 @@ def test_local_intelligence_sigma_library_case_workflow_capsule_and_mfa_browser(
             expect(dialog).not_to_be_visible()
             page.get_by_role("cell", name="إيجابي كاذب | فاشل أو محجوب", exact=True).wait_for()
             page.locator(".case-tabs").get_by_role("link", name="التحقيق", exact=True).click()
-            page.get_by_role("button", name="إضافة الأسباب الجذرية", exact=True).click()
+            page.get_by_role("button", name="إضافة سبب جذري", exact=True).click()
             dialog = page.get_by_role("dialog")
             dialog.locator("input[name=category]").fill("غير معروف")
             dialog.locator("textarea[name=conclusion]").fill("Synthetic evidence does not establish initial access")
@@ -171,9 +175,18 @@ def test_local_intelligence_sigma_library_case_workflow_capsule_and_mfa_browser(
             page.get_by_role("button", name="استعادة كقضية جديدة", exact=True).click()
             page.wait_for_url("**/cases/*?tab=reports")
             assert f"/cases/{case_id}?" not in page.url
-            page.get_by_role("button", name="فحص الأرشيف", exact=True).click()
-            page.get_by_role("dialog").locator("pre").filter(has_text="Browser integrated operations").wait_for()
-            page.get_by_role("dialog").get_by_role("button", name="إغلاق", exact=True).click()
+            # The archive's policy and its sections read as words; the JSON reads left to right, with its page shown.
+            expect(page.get_by_role("cell", name="حزمة الفريق", exact=True)).to_be_visible()
+            page.get_by_role("button", name=row_action("فحص الأرشيف")).click()
+            viewer = page.get_by_role("dialog")
+            viewer.locator("pre").filter(has_text="Browser integrated operations").wait_for()
+            expect(viewer.locator("pre")).to_have_attribute("dir", "ltr")
+            expect(viewer.locator("select[name=section] option[value=autopsy_records]")).to_have_text("سجلات التحليل")
+            expect(viewer.locator("select[name=section] option[value=manifest]")).to_have_text("محتويات الحزمة")
+            expect(viewer.get_by_text("الصفحة 1 من 1", exact=True)).to_be_visible()
+            expect(viewer.get_by_role("button", name="التالي", exact=True)).to_be_disabled()
+            expect(viewer.get_by_role("button", name="السابق", exact=True)).to_be_disabled()
+            viewer.get_by_role("button", name="إغلاق", exact=True).click()
             for width in (360, 390, 768, 1440, 1920):
                 page.set_viewport_size({"width": width, "height": 1000})
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), width
@@ -228,6 +241,51 @@ def test_restricted_batch_browser_retains_case_navigation_without_indirect_discl
             assert page.get_by_role("link", name="التحليل", exact=True).count() == 0
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             assert errors == []
+            browser.close()
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("language", ["ar", "en"])
+def test_a_restore_that_replaced_control_characters_says_how_many_on_the_new_case(autopsy_case, app, client, login_as, language):
+    rows = [{"title": "Colour \u001b[31mcode", "description": "line one\r\nline two\u0007", "source_ip": "192.0.2.41"}]
+    assert client.post(f"/api/cases/{autopsy_case}/imports", json={"filename": "events.json", "content": json.dumps(rows)}).status_code == 201
+    login_as("soc_manager")
+    exported = client.get(f"/api/cases/{autopsy_case}/capsule?profile=team")
+    assert exported.status_code == 200, exported.json
+    app.config.update(WTF_CSRF_ENABLED=True)
+    server = serve_app(app)
+    try:
+        with shared_playwright() as playwright:
+            browser = launch_browser(playwright)
+            page = browser.new_page(locale="ar-SA" if language == "ar" else "en-US", viewport={"width": 1440, "height": 1000})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            base = f"http://127.0.0.1:{server.server_port}"
+            page.goto(base + "/login")
+            page.locator("input[name=email]").fill("manager@socify.local")
+            page.locator("input[name=password]").fill("Demo-Safe-Password-2026!")
+            page.locator("button[type=submit]").click()
+            page.wait_for_url("**/cases")
+            page.goto(base + "/analysis-library")
+            page.get_by_label("حزمة قضية محلية" if language == "ar" else "Local case package", exact=True).set_input_files(
+                {"name": "case.zip", "mimeType": "application/zip", "buffer": exported.data}
+            )
+            page.get_by_role("button", name="استعادة كقضية جديدة" if language == "ar" else "Restore as a new case", exact=True).click()
+            page.wait_for_url("**/cases/*?tab=reports")
+            # The escape and the bell character were replaced (the line break is kept): said once, on the new case.
+            expect(page.locator("#global-status")).to_contain_text(
+                "استُبدل محرفا تحكم في نص السجلات عند استعادة الحزمة"
+                if language == "ar"
+                else "2 control characters in the log text were replaced when the package was restored"
+            )
+            page.reload()
+            expect(
+                page.get_by_role("heading", name="حزم القضية والاستعادة والأرشيف" if language == "ar" else "Case packages, recovery and archive", exact=True)
+            ).to_be_visible()
+            expect(page.locator("#global-status")).not_to_contain_text("استُبدل" if language == "ar" else "control characters")
+            assert not errors, errors
             browser.close()
     finally:
         server.shutdown()

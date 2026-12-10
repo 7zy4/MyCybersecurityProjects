@@ -194,7 +194,7 @@ def test_indicator_types_and_markdown_tables_are_translated():
         assert label in markdown
     assert "| القيمة | النوع | التصنيف | الثقة | المصدر |" in markdown
     english = render_markdown(_payload("nca_notification", "en"))
-    assert "A fixed copy; see the approval record in SOCify." in english and "نسخة ثابتة" not in english
+    assert "A fixed copy of the case at preparation time. Approval of this copy is recorded separately in SOCify." in english and "نسخة ثابتة" not in english
     assert "IP address" in english and "SHA-256 hash" in english
 
 
@@ -265,3 +265,76 @@ def test_arabic_letter_ranges_are_written_as_code_points():
         assert ARABIC_LETTER.search(chr(code)), hex(code)
     for value in (chr(0xFEFF), "A", "7", " ", chr(0x200F)):
         assert not ARABIC_LETTER.search(value), value.encode("unicode_escape")
+
+
+def _detections(document: list[dict]) -> list:
+    """Every detection time a regulatory document prints: the summary and timeline rows and the SAMA field (d)."""
+    labels = {"Detected", "Detection", "وقت الاكتشاف", "الاكتشاف"}
+    field_d = set(reports.SAMA_FIELDS["d"])
+    found = []
+    for section in document:
+        for block in section["blocks"]:
+            found += [row[1] for row in block.get("rows", []) if row and row[0] in labels]
+            if section["title"] in field_d and block.get("kind") == "text":
+                found.append(block["text"])
+    return found
+
+
+@pytest.mark.parametrize("template", ["executive_brief", "nca_notification", "sama_formal"])
+@pytest.mark.parametrize("language", ["ar", "en"])
+@pytest.mark.parametrize(
+    ("clock", "basis", "milestone", "expected"),
+    [
+        # No clock start recorded: the evidenced detection milestone, never the case creation time.
+        (None, "case_created", "2026-11-27T08:00:00Z", "2026-11-27 08:00 UTC"),
+        (None, "case_created", None, None),
+        # A recorded clock start is printed as it is.
+        ("2026-11-27T07:45:00Z", "recorded", "2026-11-27T08:00:00Z", "2026-11-27 07:45 UTC"),
+        ("2026-11-27T07:45:00Z", "recorded", None, "2026-11-27 07:45 UTC"),
+        # A snapshot stored before the basis was kept: a clock equal to the creation time was filled in, not recorded.
+        ("2026-11-27T09:30:00Z", "", "2026-11-27T08:00:00Z", "2026-11-27 08:00 UTC"),
+        ("2026-11-27T09:30:00Z", "", None, None),
+        ("2026-11-27T07:45:00Z", "", None, "2026-11-27 07:45 UTC"),
+    ],
+)
+def test_reports_print_detection_from_the_recorded_clock_then_the_milestone_never_the_creation_time(template, language, clock, basis, milestone, expected):
+    payload = _payload(template, language)
+    payload["case"]["created_at"] = "2026-11-27T09:30:00Z"
+    payload["compliance"]["clock_started_at"] = clock
+    if basis:
+        payload["compliance"]["clock_basis"] = basis
+    payload["metrics"]["milestones"]["detection"] = milestone
+    printed = _detections(reports.document(payload))
+    assert len(printed) == (2 if template == "nca_notification" else 1)
+    missing = "غير مسجل" if language == "ar" else "Not recorded"
+    assert printed == [expected or missing] * len(printed)
+    assert "2026-11-27 09:30 UTC" not in render_markdown(payload)
+
+
+def test_the_markdown_copy_shows_backticks_as_written():
+    # A PowerShell line keeps its escape character, as it does in the HTML, PDF and Word copies.
+    command = 'Write-Host "a``nb"'
+    investigation = {
+        "language": "en",
+        "case": {"title": "رسالة `مريبة`", "title_en": r"Odd `mail` \` case", "reference": "CASE-2026-000001"},
+        "revision": 1,
+        "summary": {"counts": {"evidence": 1}, "classification": "internal", "status_at_preparation": "investigating"},
+        "evidence": [{"id": 1, "title": "Script", "details": command + "\n```\nnot the end", "status": "verified"}],
+    }
+    markdown = render_markdown(investigation)
+    assert "u0060" not in markdown
+    # Markdown's own escapes: a backslash before each backtick, and the written backslash doubled so it stays one.
+    assert r"Odd \`mail\` \\\` case" in markdown
+    # The evidence sits unchanged inside a fence longer than any run of backticks in it, so its own ``` cannot close it.
+    assert command in markdown and "\n````text\n" in markdown and "\n```\nnot the end" in markdown
+    regulatory = _payload("nca_notification", "en")
+    regulatory["records"]["indicator"][0]["payload"]["source"] = "gateway `mx1`"
+    cells = render_markdown(regulatory)
+    assert r"gateway \`mx1\`" in cells and "u0060" not in cells
+
+
+def test_a_regulatory_report_has_one_layout_that_every_format_reads():
+    # The document model is the only layout; a second flattened one used to lose rows that shared a first cell.
+    from socify import autopsy_report_render
+
+    assert not hasattr(reports, "sections") and not hasattr(autopsy_report_render, "regulatory_sections")

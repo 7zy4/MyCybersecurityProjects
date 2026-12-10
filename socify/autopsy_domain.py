@@ -5,6 +5,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import api_contract as contract
 from .audit import record_audit
 from .cases import _case_row
 from .db import get_db
@@ -157,6 +158,57 @@ KINDS: dict[str, dict[str, dict[str, Any]]] = {
 }
 
 
+def _field_schema(spec: dict[str, Any], required: bool) -> contract.Schema:
+    """The published JSON Schema of one record field, read from the same spec validate_record checks it against. A field
+    that is not required may be null or empty: the check skips it."""
+    optional = not required
+    if spec.get("integer"):
+        return contract.integer(spec.get("min", 0), spec["max"], nullable=optional)
+    if spec.get("list"):
+        return contract.array(contract.text(80), max_items=30, nullable=optional)
+    if spec.get("whys"):
+        step = {
+            "question": contract.text(500),
+            "answer": contract.text(2000),
+            "id": contract.text(64, pattern="^[A-Za-z0-9_-]{1,64}$"),
+            "parent_id": contract.text(64, nullable=True),
+            "assessment": contract.text(choices=("unverified", "hypothesis", "supported", "refuted")),
+            "evidence_id": contract.identifier(nullable=True, description="Evidence of this case; needed to mark the cause supported or refuted"),
+        }
+        return contract.array(contract.structure(step, required=("question", "answer")), max_items=10, nullable=optional)
+    if spec.get("timestamp"):
+        return contract.text(format="date-time", nullable=optional, description="With its time zone")
+    references = {
+        "user": "An active member of the case's team",
+        "evidence": "Evidence of this case",
+        "asset": "An asset record of this case",
+        "event": "A log event of this case",
+        "task": "A task of this case",
+        "record_kind": "A root cause record of this case",
+    }
+    for key, description in references.items():
+        if spec.get(key):
+            return contract.identifier(nullable=optional, description=description)
+    return contract.text(spec.get("max", 100), choices=spec.get("choices"), nullable=optional)
+
+
+def _kind_fields(kind: str) -> dict[str, dict[str, Any]]:
+    """Every field a record of this kind takes: its own, and the case evidence any record may cite."""
+    return {**KINDS[kind], "evidence_id": {"evidence": True}}
+
+
+def _record_schema(kind: str) -> contract.Schema:
+    schema = _kind_fields(kind)
+    return contract.structure(
+        {key: _field_schema(spec, bool(spec.get("required"))) for key, spec in schema.items()},
+        required=[key for key, spec in schema.items() if spec.get("required")],
+    )
+
+
+# Each record kind's fields as the API document publishes them (POST /api/cases/<id>/records/<kind> and its updates).
+RECORD_SCHEMAS = {kind: _record_schema(kind) for kind in KINDS}
+
+
 def text_value(value: object, maximum: int, required: bool = False) -> str:
     """Stripped text within the length limit and free of control characters other than newline and tab; anything else raises ValidationError."""
     if not isinstance(value, str):
@@ -178,12 +230,15 @@ def canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def custody(case_id: int, action: str, details: dict[str, Any], actor: int | None = None) -> None:
-    """Append a hash-chained custody entry for the case (each entry's SHA-256 covers the previous one) and mirror it to the audit log."""
+def custody(case_id: int, action: str, details: dict[str, Any], actor: int | None = None, *, system: bool = False) -> None:
+    """Append a hash-chained custody entry for the case (each entry's SHA-256 covers the previous one) and mirror it to the audit log.
+
+    ``actor`` None means the signed-in user; ``system=True`` records no person (socify.audit.record_audit), and the
+    entry's hash then covers a null actor (the audit page shows it as the system)."""
     previous = get_db().execute("SELECT entry_hash FROM autopsy_custody WHERE case_id = ? ORDER BY id DESC LIMIT 1", (case_id,)).fetchone()
     previous_hash = previous[0] if previous else "0" * 64
     now = iso_now()
-    principal = actor if actor is not None else actor_id()
+    principal = None if system else actor if actor is not None else actor_id()
     clean = canonical(details)
     digest = hashlib.sha256(canonical([case_id, principal, action, clean, previous_hash, now]).encode()).hexdigest()
     get_db().execute(
@@ -191,7 +246,7 @@ def custody(case_id: int, action: str, details: dict[str, Any], actor: int | Non
         (case_id, principal, action, clean, previous_hash, digest, now),
     )
     owner = get_db().execute("SELECT workspace_id FROM incident_cases WHERE id = ?", (case_id,)).fetchone()
-    record_audit(get_db(), action, "autopsy_case", case_id, details=details, actor=principal, workspace=owner["workspace_id"])
+    record_audit(get_db(), action, "autopsy_case", case_id, details=details, actor=principal, workspace=owner["workspace_id"], system=system)
 
 
 def member_has_open_work(case_id: int, user_id: int) -> bool:
@@ -218,7 +273,7 @@ def touch_case(case_id: int) -> None:
 def validate_record(case_id: int, kind: str, payload: object) -> dict[str, Any]:
     if kind not in KINDS or not isinstance(payload, dict):
         raise ValidationError("نوع السجل أو بنيته غير صالح")
-    schema = {**KINDS[kind], "evidence_id": {"evidence": True}}
+    schema = _kind_fields(kind)
     if set(payload) - set(schema):
         raise ValidationError("الطلب يحتوي حقولًا غير معروفة")
     result: dict[str, Any] = {}
@@ -377,7 +432,12 @@ def _check_record_rules(case, case_id, kind, result):
 
 def normalize_indicator(kind: str, value: str) -> str:
     if kind == "ip":
-        return str(ipaddress.ip_address(value))
+        address = ipaddress.ip_address(value)
+        # A zone (fe80::1%eth0) names an interface of one machine, not an address anyone can look up; ipaddress keeps
+        # whatever text follows "%", while every check made on the address drops it. Refused as any invalid address is.
+        if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
+            raise ValueError("an address with a zone is not an indicator")
+        return str(address)
     if kind in {"md5", "sha1", "sha256"}:
         if not re.fullmatch(rf"[0-9a-fA-F]{{{ {'md5': 32, 'sha1': 40, 'sha256': 64}[kind] }}}", value):
             raise ValidationError("بصمة الملف غير صالحة")

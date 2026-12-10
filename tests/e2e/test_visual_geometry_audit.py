@@ -13,28 +13,35 @@ It fails on what a reviewer would otherwise have to catch by eye:
    placeholder delegate address, a regulator code glued to a colon, a formatted time outside its own ``<time>``, facts
    joined with " | " in one text run, sideways page overflow, or an axe violation;
 6. runtime: an uncaught error, a console error, a server error (5xx) or a request storm on any page;
-7. a word of a table cell broken letter by letter across lines (only a long hash, URL or key may break inside itself);
+7. a word of a table cell broken letter by letter across lines (only a long hash, URL or key may break inside itself),
+   or a code or identifier in one (SHA-256, CASE-2026-000076, PRC-WS-06) broken anywhere, even at its hyphens;
 8. on a phone, a stacked table (a list of cards) cut by a height cap or trapped in a scroll box of its own;
-9. a role shown by a retired label instead of its SCyWF job title ("محلل L1", "مدير الفريق", "Team manager"...).
+9. a role shown by a retired label instead of its SCyWF job title ("محلل L1", "مدير الفريق", "Team manager"...);
+10. text smaller than 12px, or Arabic text smaller than 13px in the Arabic interface;
+11. a table frame that is a keyboard stop without scrolling, or scrolls without being one.
+12. on the case timeline's activity chart: words on its plot, a pin outside the canvas or on top of another pin, a
+    line for a marker that is not emphasised, the guide across a bar, or anything past the chart's card.
 
 With SOCIFY_GEOMETRY_SHOTS set to a folder, every audited screen is saved there for review.
 """
 
+import contextlib
 import json
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
-from conftest import DEMO_LOGIN_VALUE
+from conftest import DEMO_LOGIN_VALUE, create_team
 
-from scripts.bootstrap_team import create_manager
 from socify import mssp
 from socify.containment import connectors
 from socify.db import get_db
 from socify.security import ROLE_PERMISSIONS
-from tests.e2e.browser_helpers import assert_accessible, keep_request_interception, launch_browser, serve_app, shared_playwright
+from tests.e2e.browser_helpers import assert_accessible, keep_request_interception, launch_browser, next_frames, serve_app, shared_playwright
+from tests.waiting import playwright_pause, wait_until
 
 PROVIDER_PASSWORD = "A-long-unique-pass-2026!"  # noqa: S105  # pragma: allowlist secret - synthetic test credential
 FEED_NAME = "Geometry partner feed"
@@ -190,14 +197,25 @@ AUDIT = r"""
   }
   // 7. Words broken letter by letter in a table cell. Only a long unbroken token (a hash, URL or key, which table()
   //    marks .token-cell) may break inside itself; a word of the interface or a name wraps between words. A line may
-  //    end after a hyphen ("INV-" then "042", "gateway-export-" then "1.json"), an ordinary break opportunity, so each
-  //    part between hyphens is checked on its own: a part split between two of its letters is still reported.
+  //    end after the hyphen of an ordinary word ("gateway-export-" then "1.json"), so each part between hyphens is
+  //    checked on its own: a part split between two of its letters is still reported. A code or identifier (letters
+  //    and digits joined by hyphens, as app.js keeps whole: SHA-256, CASE-2026-000076, PRC-WS-06) is one word: it is
+  //    reported when it lies on more than one line at all.
+  const IDENTIFIER = __IDENTIFIER__;
   for (const cell of [...document.querySelectorAll("td, th")].filter(shown)) {
     if (cell.closest(".token-cell, code, pre, .mono, .raw-log")) continue;
     const cells = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
     let node;
     while ((node = cells.nextNode())) {
       if (!node.parentElement || !shown(node.parentElement) || node.parentElement.closest(".mono, code, pre")) continue;
+      for (const match of node.textContent.matchAll(IDENTIFIER)) {
+        if (match[0].length >= 24) continue;
+        const range = document.createRange();
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + match[0].length);
+        const lines = new Set([...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => Math.round(rect.top)));
+        if (lines.size > 1) problems.push(`identifier split: "${match[0]}" breaks across ${lines.size} lines in ${describe(cell)}`);
+      }
       for (const match of node.textContent.matchAll(/[\p{L}\p{N}][\p{L}\p{N}\p{M}_'’]{3,22}(?![\p{L}\p{N}\p{M}_'’])/gu)) {
         const range = document.createRange();
         range.setStart(node, match.index);
@@ -219,12 +237,66 @@ AUDIT = r"""
     if (text.includes(retired)) problems.push(`retired role label "${retired}" is visible`);
   }
   if (document.documentElement.scrollWidth > window.innerWidth) problems.push(`page overflows sideways: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+  // 10. Text size: no visible text under 12px, and no Arabic text under 13px in the Arabic interface.
+  const arabicPage = document.documentElement.lang === "ar";
+  const measured = new Set();
+  const sizes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let piece;
+  while ((piece = sizes.nextNode())) {
+    const parent = piece.parentElement;
+    const value = piece.textContent.trim();
+    if (!value || !parent || measured.has(parent) || !shown(parent) || parent.closest("script, style, option, .sr-only")) continue;
+    measured.add(parent);
+    const size = parseFloat(getComputedStyle(parent).fontSize);
+    if (size < 11.9 || (arabicPage && /[؀-ۿ]/.test(value) && size < 12.9)) problems.push(`small text: ${size}px "${value.slice(0, 40)}" in ${describe(parent)}`);
+  }
+  // 11. A table frame is a keyboard stop exactly while its table scrolls inside it: never an empty stop, never a
+  //     scrolling table a keyboard cannot reach.
+  //     A frame inside a closed <details> keeps a layout box but is not drawn (checkVisibility() says so): skipped.
+  for (const frame of [...document.querySelectorAll(".table-wrap")].filter(shown).filter((frame) => typeof frame.checkVisibility !== "function" || frame.checkVisibility())) {
+    const scrolls = frame.scrollWidth > frame.clientWidth + 1 || frame.scrollHeight > frame.clientHeight + 1;
+    const stop = frame.getAttribute("tabindex") === "0";
+    if (scrolls !== stop) problems.push(`table frame: ${stop ? "a keyboard stop that does not scroll" : "scrolls but is no keyboard stop"} (${describe(frame)})`);
+    if (stop && (frame.getAttribute("role") !== "region" || !frame.getAttribute("aria-label"))) problems.push(`table frame: a keyboard stop without a named region (${describe(frame)})`);
+  }
+  // 12. The case timeline's activity chart: no words on its plot (only the axes carry any), every pin on the track
+  //     within the canvas (the track runs 6 pixels past each end, a pin's half beyond it), no two pins on top of each
+  //     other, the dashed guide only for the emphasised marker and never across a bar, and nothing of the chart past
+  //     its card.
+  for (const canvas of [...document.querySelectorAll(".activity-canvas")].filter(shown)) {
+    const area = canvas.getBoundingClientRect();
+    const chart = canvas.closest(".activity-chart");
+    if (canvas.textContent.trim()) problems.push(`activity chart: words on the plot "${canvas.textContent.trim().slice(0, 40)}"`);
+    const pins = [...canvas.querySelectorAll(".activity-pin")].filter(shown);
+    pins.forEach((pin, index) => {
+      const box = pin.getBoundingClientRect();
+      if (box.left < area.left - 7 || box.right > area.right + 7) problems.push(`activity chart: a pin of ${describe(pin.parentElement)} leaves the canvas`);
+      for (const other of pins.slice(index + 1)) {
+        if (overlap(box, other.getBoundingClientRect())) problems.push(`activity chart: a pin of ${describe(pin.parentElement)} overlaps a pin of ${describe(other.parentElement)}`);
+      }
+    });
+    if (canvas.querySelector(".activity-marker-line:not(.emphasis)")) problems.push("activity chart: a line for a marker that is not emphasised");
+    const bars = [...canvas.querySelectorAll(".activity-bar")].map((bar) => bar.getBoundingClientRect());
+    for (const line of canvas.querySelectorAll(".activity-marker-line")) {
+      const box = line.getBoundingClientRect();
+      if (bars.some((bar) => overlap(box, bar) || (box.left > bar.left && box.left < bar.right && box.bottom > bar.top + 1))) problems.push("activity chart: the guide runs across a bar");
+    }
+    const card = chart.getBoundingClientRect();
+    for (const element of chart.querySelectorAll("*")) {
+      if (!shown(element) || element.closest(".sr-only, details:not([open]) > :not(summary)")) continue;
+      const box = element.getBoundingClientRect();
+      if (box.left < card.left - 1 || box.right > card.right + 1 || box.top < card.top - 1 || box.bottom > card.bottom + 1) problems.push(`activity chart: ${describe(element)} past its card`);
+    }
+  }
   return problems;
 }
 """
 # Every permission and role by its internal name: the interface shows each by its label.
 INTERNAL_KEYS = sorted((set().union(*ROLE_PERMISSIONS.values()) | set(ROLE_PERMISSIONS)) - {"*"})
 AUDIT = AUDIT.replace("__INTERNAL_KEYS__", json.dumps(INTERNAL_KEYS))
+# The identifier pattern is the one the interface keeps whole (static/app.js), read from there so the two cannot drift.
+INTERFACE_SCRIPT = (Path(__file__).resolve().parents[2] / "static" / "app.js").read_text(encoding="utf-8")
+AUDIT = AUDIT.replace("__IDENTIFIER__", re.search(r"^const IDENTIFIER = (/.+/gu);$", INTERFACE_SCRIPT, re.M)[1])
 
 SIDEBAR = r"""
 () => {
@@ -250,7 +322,8 @@ SIDEBAR = r"""
 
 def _seed(app, client, login_as, user_ids, database):
     """Cases with regulatory deadlines and badges, a pending containment request, an MSSP provider with a grant."""
-    app.config.update(CONTAINMENT_CONNECTORS={"edge-fw": {"kind": "webhook", "actions": list(connectors.ACTIONS)}})
+    # Bound to the client team: once the provider team exists the server has two, and an unbound connector is offered to none.
+    app.config.update(CONTAINMENT_CONNECTORS={"edge-fw": {"kind": "webhook", "actions": list(connectors.ACTIONS), "teams": frozenset({1})}})
     login_as("soc_manager")
     settings = {
         "regulators": ["nca", "sama"],
@@ -308,6 +381,26 @@ def _seed(app, client, login_as, user_ids, database):
         json={"value": "198.51.100.40", "type": "ip", "classification": "observable", "confidence": 80, "source": "Mail gateway"},
     )
     assert indicator.status_code == 201, indicator.json
+    # The investigation tab's activity chart on the audited case: logs with known times over more than two hours and one
+    # without a time, bookmarks with long Arabic and English titles, and a recorded clock start inside the logs' window.
+    rows = [
+        {"title": f"Gateway connection {minute:03d}", "timestamp": f"2026-11-02T{8 + minute // 60:02d}:{minute % 60:02d}:00Z", "hostname": "FIN-WS-07"}
+        for minute in range(0, 150, 3)
+    ]
+    rows.append({"title": "Gateway record without a source time", "hostname": "FIN-WS-07"})
+    imported = client.post(f"/api/cases/{cases[0]}/imports", json={"filename": "geometry-activity.json", "content": json.dumps(rows)})
+    assert imported.status_code == 201, imported.json
+    for moment, title in (
+        ("2026-11-02T08:30:00", "مراجعة الاتصال الخارجي من محطة العمل إلى خدمة التخزين السحابية قبل عزل الجهاز"),
+        ("2026-11-02T09:45:00", "Outbound transfer from FIN-WS-07 to the external storage service flagged for manual review"),
+    ):
+        log = client.get(f"/api/cases/{cases[0]}/timeline", query_string={"start": moment + "Z", "end": moment + ".999999Z", "limit": 1}).json["items"][0]
+        marked = client.post(f"/api/cases/{cases[0]}/records/bookmark", json={"event_id": log["id"], "title": title, "color": "orange", "visibility": "team"})
+        assert marked.status_code == 201, marked.json
+    clock = client.put(
+        f"/api/cases/{cases[0]}/compliance", json={"version": 0, "clock_started_at": "2026-11-02T09:00:00Z", "reason": "Detected by the gateway alert"}
+    )
+    assert clock.status_code == 200, clock.json
     request = client.post(
         f"/api/cases/{cases[0]}/containment",
         json={
@@ -321,7 +414,7 @@ def _seed(app, client, login_as, user_ids, database):
     )
     assert request.status_code == 201, request.json
     # An MSSP provider whose manager holds a grant in this team, so the Clients page has a client to show.
-    provider_manager = create_manager(app, "lead@geometry-mssp.test", "Provider Lead", "Geometry Managed SOC", PROVIDER_PASSWORD)
+    provider_manager = create_team(app, "lead@geometry-mssp.test", "Provider Lead", "Geometry Managed SOC", PROVIDER_PASSWORD)
     connection = sqlite3.connect(str(app.config["DATABASE"]))
     provider = connection.execute("SELECT workspace_id FROM users WHERE id = ?", (provider_manager,)).fetchone()[0]
     connection.close()
@@ -358,6 +451,25 @@ def _watch(page, where, problems):
     return requests
 
 
+# The page has stopped moving: its fonts are in, and no transition or finite animation is still running (a spinner that
+# loops for ever does not count). Waiting on this state replaces fixed pauses, which are too short on a loaded machine.
+SETTLED = (
+    "document.fonts.status === 'loaded' && document.getAnimations().every((animation) => "
+    "animation.playState !== 'running' || animation.effect?.getComputedTiming().iterations === Infinity)"
+)
+
+
+def _settle(page, timeout=20.0):
+    """Wait until SETTLED holds, checking from Python. page.wait_for_function() polls by evaluating its expression with
+    eval() inside the page after its first check, which the page's Content-Security-Policy (no 'unsafe-eval') refuses;
+    page.evaluate() is not subject to it."""
+    deadline = time.monotonic() + timeout
+    while not page.evaluate(SETTLED):
+        if time.monotonic() > deadline:
+            raise AssertionError("the page did not settle: fonts still loading or a finite animation still running")
+        page.wait_for_timeout(50)
+
+
 def _open(page, base, path, where=None, requests=None):
     if where is not None:
         where[0] = path
@@ -366,7 +478,7 @@ def _open(page, base, path, where=None, requests=None):
     page.goto(base + path)
     page.locator('#workspace[aria-busy="false"]').wait_for()
     page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(250)
+    _settle(page)
     if requests is not None and requests["count"] > REQUEST_STORM:
         raise AssertionError(f"{path}: request storm, {requests['count']} API requests for one page load")
 
@@ -406,7 +518,7 @@ def _sidebar(page, where, viewport, problems):
         assert page.evaluate(WORKSPACE_INERT) is False, f"{where}: the workspace is inert before the drawer opens"
         toggle.click()
         page.locator(".sidebar.open").wait_for()
-        page.wait_for_timeout(300)
+        _settle(page)
         # The open drawer is modal: the page behind it is inert, and the drawer passes the audit on its own.
         assert page.evaluate(WORKSPACE_INERT) is True, f"{where}: the workspace stays interactive behind the open drawer"
         problems.extend(f"{where} (drawer open): {problem}" for problem in page.evaluate(AUDIT))
@@ -417,7 +529,7 @@ def _sidebar(page, where, viewport, problems):
         page.wait_for_function("!document.querySelector('.sidebar.open')")
         assert page.evaluate(WORKSPACE_INERT) is False, f"{where}: the workspace stays inert after the drawer closes"
         assert page.evaluate("document.activeElement && document.activeElement.id") == "menu-toggle", f"{where}: Escape did not return focus to the menu button"
-        page.wait_for_timeout(300)
+        _settle(page)
     return result["labels"]
 
 
@@ -482,7 +594,11 @@ def test_every_screen_passes_the_geometry_and_bidi_audit(app, client, login_as, 
             assert page.locator(".case-chooser-bar").is_hidden()
             check("/cases (none chosen)")
             labels = _sidebar(page, "/cases", viewport, problems)
-            expected = ["مساحة العمل", "التحقيق النشط", "الفريق", "الإدارة"] if language == "ar" else ["Workspace", "Active case", "Team", "Administration"]
+            expected = (
+                ["مساحة العمل", "التحقيق النشط", "موارد الفريق", "الإدارة"]
+                if language == "ar"
+                else ["Workspace", "Active case", "Team resources", "Administration"]
+            )
             assert labels == expected, labels
             page.locator(f".case-selection-card input[type=checkbox][value='{cases[0]}']").check()
             bar = page.locator(".case-chooser-bar")
@@ -566,6 +682,11 @@ def test_the_audit_covers_the_reported_defects():
         'joined with " | "',
         "internal key",
         "word split:",
+        "identifier split:",
+        "small text:",
+        "table frame:",
+        "activity chart: words on the plot",
+        "past its card",
     ):
         assert clause in AUDIT + SIDEBAR, clause
     assert re.search(r"scrollHeight > element\.clientHeight \+ 2", AUDIT)
@@ -576,4 +697,131 @@ def test_the_audit_covers_the_reported_defects():
     assert {"/profile", "/my-tasks", "/reports", "/sandbox", "/analysis-library"} <= set(PAGES)
     assert "activity" in CASE_TABS
     assert {"cases.read", "users.read", "instructor", "soc_manager"} <= set(INTERNAL_KEYS)
-    assert "__INTERNAL_KEYS__" not in AUDIT
+    assert "__INTERNAL_KEYS__" not in AUDIT and "__IDENTIFIER__" not in AUDIT
+
+
+def _covered_by_message(page, presses=45):
+    """Tab through the workspace from its heading and return the stops the page-wide message covered when reached."""
+    page.locator("#workspace h1").first.focus()
+    page.evaluate("window.scrollTo(0, 0)")
+    covered = []
+    for _ in range(presses):
+        page.keyboard.press("Tab")
+        found = page.evaluate(
+            """() => {
+              const active = document.activeElement, box = document.getElementById("global-message");
+              if (!active || active === document.body || !document.getElementById("workspace").contains(active) || !active.getClientRects().length) return null;
+              const rect = active.getBoundingClientRect();
+              const hit = document.elementFromPoint(Math.min(Math.max(rect.left + rect.width / 2, 1), innerWidth - 1), Math.min(Math.max(rect.top + rect.height / 2, 1), innerHeight - 1));
+              return hit && box.contains(hit) ? `${active.tagName.toLowerCase()} "${(active.getAttribute("aria-label") || active.textContent || active.name || "").trim().slice(0, 40)}"` : null;
+            }"""
+        )
+        if found:
+            covered.append(found)
+    return covered
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("language", ["ar", "en"])
+def test_focus_stays_clear_of_the_message_list_fields_clear_their_toggle_and_graph_labels_fit(app, client, login_as, language):
+    login_as("soc_manager")
+    case = client.post("/api/cases", json={"title": "Gateway review", "reason": "alert_review", "objective": "Scope the impact from retained evidence"}).json[
+        "id"
+    ]
+    # Entities with long, wide names in both scripts, so the graph has labels to cut.
+    logs = [
+        {
+            "title": "تسجيل دخول مشبوه من شبكة خارجية غير موثوقة إلى بوابة الفرع الرئيسي",
+            "hostname": "WWW-MMM-WWW-MMM-WWW-MMM-WWW-MMM-GATEWAY.EXAMPLE",
+            "username": "مشرف.الشبكات.والأنظمة.المركزية",
+            "source_ip": "203.0.113.77",
+            "timestamp": "2026-11-02T09:00:00Z",
+        },
+        {"title": "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM", "hostname": "شششششششششششششششششششششش.example", "timestamp": "2026-11-02T09:05:00Z"},
+    ]
+    imported = client.post(f"/api/cases/{case}/imports", json={"filename": "wide.json", "content": json.dumps(logs)})
+    assert imported.status_code == 201, imported.json
+    app.config.update(WTF_CSRF_ENABLED=True)
+    server = serve_app(app)
+    try:
+        with shared_playwright() as playwright:
+            browser = launch_browser(playwright)
+            base = f"http://127.0.0.1:{server.server_port}"
+            context, page = _login(browser, base, "manager@socify.local", DEMO_LOGIN_VALUE, language, "mobile", "light")
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+
+            # 1. With an error kept on screen, every stop Tab reaches on a long form stays clear of it on a phone. The
+            #    same walk with the page's room for the message taken away finds stops underneath, so the walk is able
+            #    to see what it checks.
+            _open(page, base, "/team")
+            long_error = "رسالة خطأ طويلة تبقى ظاهرة حتى يغلقها الشخص وتلتف على أكثر من سطر في الهاتف " * 2
+            page.evaluate("text => showMessage(text, 'error')", long_error)
+            page.locator("#global-message").wait_for()
+            assert page.evaluate("document.documentElement.classList.contains('has-global-message')")
+            # (Through the CSS object model: the page's Content-Security-Policy refuses an inline style sheet.)
+            page.evaluate("document.documentElement.style.setProperty('scroll-padding-block-end', '0px', 'important')")
+            assert _covered_by_message(page), "the walk found no stop under the message even without room kept for it"
+            page.evaluate("document.documentElement.style.removeProperty('scroll-padding-block-end')")
+            covered = _covered_by_message(page)
+            assert not covered, covered
+            # The room follows the message's height when the window changes width.
+            page.set_viewport_size({"width": 320, "height": 700})
+            measure = "() => [parseFloat(getComputedStyle(document.documentElement).scrollPaddingBlockEnd), document.getElementById('global-message').getBoundingClientRect().height]"
+            # A resize observer keeps the room; wait for it to follow the taller message, then report the two sizes.
+            with contextlib.suppress(TimeoutError):
+                wait_until(lambda: page.evaluate(f"() => {{ const [room, height] = ({measure})(); return room >= height; }}"), 10, pause=playwright_pause(page))
+            room, height = page.evaluate(measure)
+            assert room >= height, (room, height)
+            page.set_viewport_size(VIEWPORTS["mobile"])
+            page.locator(".global-message-close").click()
+            context.close()
+
+            # 2. Under a finger the list toggle grows to 44px: a choice field's text stops clear of it.
+            touch = browser.new_context(locale="ar-SA" if language == "ar" else "en-US", viewport=VIEWPORTS["mobile"], has_touch=True, is_mobile=True)
+            touch.add_init_script(f"try{{localStorage.setItem('socify-interface-language','{language}')}}catch(e){{}}")
+            phone = touch.new_page()
+            phone.set_default_timeout(20000)
+            phone.goto(base + "/login")
+            phone.locator("#email").fill("manager@socify.local")
+            phone.locator("#password").fill(DEMO_LOGIN_VALUE)
+            phone.locator("button[type=submit]").click()
+            phone.wait_for_url("**/cases")
+            _open(phone, base, "/team")
+            assert phone.evaluate("matchMedia('(pointer: coarse)').matches")
+            overlaps = phone.evaluate(
+                """() => [...document.querySelectorAll(".choice-control")].filter((control) => control.getClientRects().length).map((control) => {
+                  const input = control.querySelector(".search-choice"), toggle = control.querySelector(".choice-toggle");
+                  const field = input.getBoundingClientRect(), style = getComputedStyle(input), button = toggle.getBoundingClientRect();
+                  const start = field.left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth);
+                  const end = field.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
+                  return Math.min(end, button.right) - Math.max(start, button.left);
+                })"""
+            )
+            assert overlaps and max(overlaps) <= 0, overlaps
+            touch.close()
+
+            # 3. Graph labels are cut to the room the type leaves, measured in the font the page draws: a label never
+            #    runs into its type or out of its box.
+            context, page = _login(browser, base, "manager@socify.local", DEMO_LOGIN_VALUE, language, "desktop", "light")
+            _open(page, base, f"/cases/{case}?tab=investigation")
+            page.locator(".graph-node").first.wait_for()
+            # The page fits the labels in the frame after its fonts arrive; two frames on, it has.
+            page.evaluate("document.fonts.ready.then(() => true)")
+            next_frames(page)
+            problems = page.evaluate(
+                """() => [...document.querySelectorAll(".graph-node")].flatMap((group) => {
+                  const rect = group.querySelector("rect").getBBox(), kind = group.querySelector(".graph-kind").getBBox(), label = group.querySelector(".graph-label").getBBox();
+                  const issues = [];
+                  if (Math.min(kind.x + kind.width, label.x + label.width) - Math.max(kind.x, label.x) > 0) issues.push(`overlap: ${group.querySelector(".graph-label").textContent}`);
+                  for (const box of [kind, label]) if (box.x < rect.x - 0.5 || box.x + box.width > rect.x + rect.width + 0.5) issues.push(`outside: ${group.querySelector(".graph-label").textContent}`);
+                  return issues;
+                })"""
+            )
+            assert not problems, problems
+            assert page.locator(".graph-label").evaluate_all("labels => labels.some(label => label.textContent.endsWith('…'))")
+            assert not errors, errors
+            context.close()
+            browser.close()
+    finally:
+        server.shutdown()

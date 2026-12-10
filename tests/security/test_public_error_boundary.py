@@ -78,7 +78,8 @@ def test_record_validation_still_identifies_the_missing_field(autopsy_case, clie
 
 
 @pytest.mark.parametrize("error_type", [URLError, OSError, TimeoutError, ValueError])
-def test_remote_source_failure_keeps_connection_details_private(autopsy_case, client, monkeypatch, error_type):
+def test_remote_source_failure_keeps_connection_details_private(autopsy_case, client, login_as, monkeypatch, error_type):
+    login_as("soc_manager")
     monkeypatch.setenv("SOCIFY_SOURCE_ALLOWLIST", "siem.corp.example")
     monkeypatch.setattr("socify.sources.safe_external_endpoint", lambda *_: (True, "ok"))
     created = client.post(
@@ -98,5 +99,5 @@ def test_remote_source_failure_keeps_connection_details_private(autopsy_case, cl
 def test_timestamp_errors_are_deliberate_validation_messages(value):
     with pytest.raises(ValidationError) as error:
         parse_timestamp(value)
-    assert "timestamp" in error.value.public_message
+    assert error.value.public_message.startswith("الوقت ")
     assert PRIVATE_DETAIL not in error.value.public_message

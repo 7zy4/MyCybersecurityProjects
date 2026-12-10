@@ -24,7 +24,7 @@ def prepare(j):
 
 def pdf_link(j):
     label = "تنزيل PDF" if j.page.evaluate("SOCifyLocale.language") == "ar" else "Download PDF"
-    return j.page.locator(".report-revision").first.get_by_role("link", name=label, exact=True)
+    return j.page.locator(".report-revision").first.get_by_role("link", name=j.row_action(label))
 
 
 def approve(manager):
@@ -58,8 +58,8 @@ def test_closed_investigation_can_publish_actual_corrective_followup_and_preserv
         choose(j, dialog, "root_cause_id", "Retained approval explains the observed activity")
         j.click("button", "حفظ", dialog)
         j.transition("awaiting_review")
-        while j.page.get_by_role("button", name=j.text("إكمال المهمة"), exact=True).count():
-            j.page.get_by_role("button", name=j.text("إكمال المهمة"), exact=True).first.click()
+        while j.page.get_by_role("button", name=j.row_action("إكمال المهمة")).count():
+            j.page.get_by_role("button", name=j.row_action("إكمال المهمة")).first.click()
             j.settle()
         assert all(task["status"] in {"completed", "reviewed"} for task in j.state()["tasks"] if task["required"])
         original_path = prepare(j)

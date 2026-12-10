@@ -5,6 +5,7 @@ import sqlite3
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, array, integer, request_body, structure, text
 from .audit import record_audit
 from .autopsy_domain import canonical, text_value
 from .autopsy_worker import compute_artifacts
@@ -26,8 +27,24 @@ def migrate(connection):
         )
 
 
+_FIXTURES = array(text(87384, description="A synthetic sample in base64, at most 64 KiB decoded"), min_items=1, max_items=10)
+# A YARA package to publish: validate_input requires exactly these fields, and the API publishes them.
+YARA_PACK = {
+    "name": text(120, min_length=1),
+    "version": integer(1, 1000000),
+    "source": text(65536, min_length=1, description="The YARA rules, at most 64 KiB in UTF-8"),
+    "license": text(500, min_length=1),
+    "origin": text(1000, min_length=1),
+    "fixtures": structure(
+        {"positive": _FIXTURES, "negative": _FIXTURES},
+        required=("positive", "negative"),
+        description="Samples the rules must match, and samples they must not (512 KiB decoded in all)",
+    ),
+}
+
+
 def validate_input(data):
-    if not isinstance(data, dict) or set(data) != {"name", "version", "source", "license", "origin", "fixtures"}:
+    if not isinstance(data, dict) or set(data) != YARA_PACK.keys():
         raise ValidationError("حدد اسم الحزمة وإصدارها ومصدرها ورخصتها و fixtures")
     if type(data["version"]) is not int or not 1 <= data["version"] <= 1000000:
         raise ValidationError("الإصدار عدد صحيح موجب")
@@ -57,6 +74,7 @@ def validate_input(data):
 
 
 @autopsy_yara_api.get("/api/autopsy/yara")
+@answers(200)
 @require_permission("cases.read")
 def list_packs():
     rows = (
@@ -71,7 +89,9 @@ def list_packs():
 
 
 @autopsy_yara_api.post("/api/autopsy/yara")
+@answers(201, 409, 422, 503)
 @require_permission("rules.manage")
+@request_body(YARA_PACK, required=YARA_PACK.keys())
 def publish_pack():
     try:
         data = validate_input(request.get_json(silent=True))

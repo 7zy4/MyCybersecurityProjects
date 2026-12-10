@@ -3,6 +3,7 @@ import json
 from flask import Blueprint, jsonify, request
 
 from . import playbook_pack
+from .api_contract import answers, array, boolean, identifier, integer, request_body, structure, text
 from .autopsy_api import insert_record, manager, record_view
 from .autopsy_domain import canonical, custody, text_value, touch_case
 from .cases import _case_row
@@ -18,7 +19,26 @@ PHASES = {"triage", "analysis", "containment", "eradication", "recovery", "valid
 STEP_ROLES = {"any", "l1", "l2", "investigator", "reviewer", "manager"}
 
 
-STEP_FIELDS = {"title", "title_en", "description", "description_en", "phase", "role", "required", "approval_required", "evidence", "containment"}
+# A checklist item (evidence to collect, a reason to escalate): Arabic text, with English beside it.
+CHECKLIST_ITEM = structure({"ar": text(300, min_length=1), "en": text(300)}, required=("ar",))
+# One step of a procedure template, as validate_steps checks it.
+STEP = structure(
+    {
+        "title": text(255, min_length=1),
+        "title_en": text(255),
+        "description": text(2000),
+        "description_en": text(2000),
+        "phase": text(choices=PHASES, description="analysis when left out"),
+        "role": text(choices=STEP_ROLES, description="any when left out"),
+        "required": boolean(description="Completing it needs evidence; true when left out"),
+        "approval_required": boolean(description="A manager approves its completion; false when left out"),
+        "evidence": array(CHECKLIST_ITEM, max_items=10, nullable=True),
+        "containment": text(choices=CONTAINMENT_ACTIONS.keys(), nullable=True, description="The containment action the step leads to"),
+    },
+    required=("title",),
+)
+STEP_FIELDS = frozenset(STEP["properties"])
+STEP_STATUSES = ("pending", "in_progress", "completed", "failed", "not_applicable")
 
 
 def _evidence(value):
@@ -96,6 +116,7 @@ def validate_steps(value):
 
 
 @autopsy_procedures_api.get("/api/autopsy/procedures")
+@answers(200)
 @require_permission("cases.read")
 def templates_list():
     scope = "" if manager() else " AND state = 'published'"
@@ -112,11 +133,37 @@ def templates_list():
 
 
 @autopsy_procedures_api.post("/api/autopsy/procedures")
+@answers(201, 422)
 @require_permission("playbooks.manage")
+@request_body(
+    {
+        "name": text(160, min_length=1),
+        "name_en": text(160),
+        "steps": array(STEP, min_items=1, max_items=30),
+        "details": structure(
+            {
+                "summary": structure({"ar": text(1000), "en": text(1000)}, nullable=True),
+                "escalate": array(CHECKLIST_ITEM, max_items=10, nullable=True, description="When to escalate"),
+                "match": structure(
+                    {
+                        "techniques": array(
+                            text(pattern=f"^{TECHNIQUE.pattern}$"), max_items=20, nullable=True, description="ATT&CK techniques the template suits"
+                        ),
+                        "keywords": array(text(60, min_length=2), max_items=20, nullable=True),
+                    },
+                    nullable=True,
+                ),
+            },
+            nullable=True,
+            description="Shown with the template and used to recommend it",
+        ),
+    },
+    required=("name", "steps"),
+)
 def template_create():
     data = request.get_json(silent=True)
     try:
-        if not isinstance(data, dict) or not {"name", "steps"} <= set(data) or set(data) - {"name", "name_en", "steps", "details"}:
+        if not isinstance(data, dict) or not {"name", "steps"} <= set(data):
             raise ValidationError("أرسل اسم القالب وخطواته فقط")
         name, steps = text_value(data["name"], 160, True), validate_steps(data["steps"])
         name_en, extra = text_value(data.get("name_en", ""), 160) or None, validate_details(data.get("details"))
@@ -138,6 +185,7 @@ def template_create():
 
 
 @autopsy_procedures_api.post("/api/autopsy/procedures/<int:template_id>/publish")
+@answers(200, 404, 409)
 @require_permission("playbooks.manage")
 def template_publish(template_id: int):
     with transaction():
@@ -157,6 +205,7 @@ def template_publish(template_id: int):
 
 
 @autopsy_procedures_api.post("/api/autopsy/procedures/seed")
+@answers(200, 403)
 @require_permission("playbooks.manage")
 def seed_templates():
     """Add the SOCify playbook pack: new playbooks published, changed pack playbooks as drafts for review."""
@@ -171,6 +220,7 @@ def seed_templates():
 
 
 @autopsy_procedures_api.get("/api/cases/<int:case_id>/procedures/recommendations")
+@answers(200, 404)
 @require_permission("cases.read")
 def case_recommendations(case_id: int):
     """Published playbooks whose match rules fit this case, with the reasons; those already on the case are left out."""
@@ -191,10 +241,12 @@ def case_recommendations(case_id: int):
 
 
 @autopsy_procedures_api.post("/api/cases/<int:case_id>/procedures")
+@answers(200, 201, 404, 409, 422)
 @require_permission("playbooks.request")
+@request_body({"template_id": identifier(description="A published template of the team")}, required=("template_id",))
 def apply_template(case_id: int):
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or set(data) != {"template_id"} or type(data["template_id"]) is not int:
+    if not isinstance(data, dict) or type(data.get("template_id")) is not int:
         return error_response("INVALID_PROCEDURE", "حدد القالب المنشور", 422)
     with transaction():
         case = _case_row(case_id)
@@ -234,16 +286,20 @@ def apply_template(case_id: int):
 
 
 @autopsy_procedures_api.patch("/api/cases/<int:case_id>/procedures/<int:record_id>/steps/<int:step_id>")
+@answers(200, 403, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "version": integer(1, description="The procedure record version the change was made on"),
+        "status": text(choices=STEP_STATUSES),
+        "evidence_id": identifier(nullable=True, description="Evidence of this case; needed to complete a required step"),
+        "notes": text(2000, description="Why the step failed or does not apply (3 characters at least)"),
+    },
+    required=("version", "status"),
+)
 def update_step(case_id: int, record_id: int, step_id: int):
     data = request.get_json(silent=True)
-    if (
-        not isinstance(data, dict)
-        or set(data) - {"version", "status", "evidence_id", "notes"}
-        or type(data.get("version")) is not int
-        or not isinstance(data.get("status"), str)
-        or data.get("status") not in {"pending", "in_progress", "completed", "failed", "not_applicable"}
-    ):
+    if not isinstance(data, dict) or type(data.get("version")) is not int or not isinstance(data.get("status"), str) or data.get("status") not in STEP_STATUSES:
         return error_response("INVALID_PROCEDURE_STEP", "حدد الإصدار والحالة والدليل والملاحظة", 422)
     with transaction():
         case = _case_row(case_id)
@@ -283,11 +339,23 @@ def update_step(case_id: int, record_id: int, step_id: int):
         except ValueError as exc:
             return error_response("INVALID_PROCEDURE_STEP", public_error_message(exc, "خطوة الإجراء غير صالحة"), 422)
         target = "awaiting_approval" if data["status"] == "completed" and step["approval_required"] and not manager() else data["status"]
-        step.update(status=target, evidence_id=evidence, notes=notes, updated_by=actor_id(), updated_at=iso_now())
-        for key in ("completed_by", "completed_at", "approved_by"):
-            step.pop(key, None)
-        if target in {"completed", "not_applicable"}:
-            step.update(completed_by=actor_id(), completed_at=iso_now(), approved_by=actor_id() if manager() else None)
+        previous, now = step["status"], iso_now()
+        step.update(status=target, evidence_id=evidence, notes=notes, updated_by=actor_id(), updated_at=now)
+        # Who did the work and when stays with the step: recorded when it is completed (also when it then waits for
+        # approval), kept when a manager approves it, and cleared only when the step is reopened.
+        if previous == "awaiting_approval" and target == "completed" and step.get("completed_by") is not None:
+            step.update(approved_by=actor_id(), approved_at=now)
+        elif target in {"awaiting_approval", "completed", "not_applicable"}:
+            for key in ("approved_by", "approved_at"):
+                step.pop(key, None)
+            step.update(completed_by=actor_id(), completed_at=now)
+            if target != "awaiting_approval":
+                step["approved_by"] = actor_id() if manager() else None
+                if manager():
+                    step["approved_at"] = now
+        else:
+            for key in ("completed_by", "completed_at", "approved_by", "approved_at"):
+                step.pop(key, None)
         version, serialized = row["version"] + 1, canonical(payload)
         get_db().execute(
             "UPDATE autopsy_records SET payload = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?",

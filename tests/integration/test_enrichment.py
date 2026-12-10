@@ -61,8 +61,6 @@ def _settings(transport_answers):
         webhook_secrets={},
         max_attempts=3,
         smtp={},
-        relay_token=None,
-        relay_port=8081,
         enrichment_keys={"virustotal": "vt-key", "abuseipdb": "ab-key"},  # pragma: allowlist secret - synthetic keys
     )
 
@@ -173,6 +171,60 @@ def test_a_failed_lookup_is_recorded_and_can_be_requested_again(enrichment, clie
     assert client.post(f"/api/cases/{autopsy_case}/enrichment", json={"all": True}).json["queued"] == 1
 
 
+def test_a_request_past_the_teams_pending_lookups_is_refused_whole_and_other_teams_do_not_count(
+    enrichment, client, login_as, autopsy_case, monkeypatch, database
+):
+    from socify import enrichment as module
+    from socify.timeutils import iso_now
+
+    monkeypatch.setattr(module, "MAX_PENDING_LOOKUPS", 6)
+    enrichment.config.update(EGRESS_ENABLED=True)
+    login_as("soc_manager")
+    client.put("/api/enrichment/settings", json={"providers": ["virustotal", "abuseipdb"], "internal_domains": ["corp.example.sa"]})
+    login_as("analyst")
+    # "All" asks for four lookups: the public address at both providers, the domain and the hash at VirusTotal.
+    _indicators(client, autopsy_case)
+    other = database.execute("INSERT INTO workspaces(public_id, name, created_at) VALUES ('other-soc', 'Other SOC', '2026-11-01T00:00:00Z')").lastrowid
+
+    def waiting(workspace, count):
+        for number in range(count):
+            database.execute(
+                "INSERT INTO enrichment_results(workspace_id, provider, indicator_type, indicator_value, state, requested_at) "
+                "VALUES (?, 'virustotal', 'domain', ?, 'pending', ?)",
+                (workspace, f"queued-{number}.example", iso_now()),
+            )
+
+    def pending(workspace):
+        return database.execute("SELECT COUNT(*) FROM enrichment_results WHERE workspace_id = ? AND state = 'pending'", (workspace,)).fetchone()[0]
+
+    def messages():
+        outbox = connect_outbox(enrichment.config["OUTBOX_DATABASE"])
+        try:
+            return outbox.execute("SELECT COUNT(*) FROM outbox_messages").fetchone()[0]
+        finally:
+            outbox.close()
+
+    waiting(other, 50)
+    waiting(1, 3)
+    refused = client.post(f"/api/cases/{autopsy_case}/enrichment", json={"all": True})
+    assert (refused.status_code, refused.json["error"]["code"]) == (429, "ENRICHMENT_QUEUE_FULL")
+    assert (pending(1), messages()) == (3, 0)
+    # Under the cap (two waiting and four asked for), the whole request queues; the other team's fifty never counted.
+    database.execute("DELETE FROM enrichment_results WHERE workspace_id = 1 AND indicator_value = 'queued-0.example'")
+    queued = client.post(f"/api/cases/{autopsy_case}/enrichment", json={"all": True})
+    assert (queued.status_code, queued.json["queued"]) == (202, 4)
+    assert (pending(1), pending(other), messages()) == (6, 50, 4)
+
+
+def test_the_pending_lookup_cap_holds_every_indicator_of_one_case():
+    from socify.enrichment import MAX_PENDING_LOOKUPS
+    from socify.enrichment.providers import PROVIDERS
+
+    # case_values offers at most 200 values of a case; the widest type is asked of this many providers.
+    widest = max(sum(kind in spec["types"] for spec in PROVIDERS.values()) for kind in ("ip", "domain", "sha256"))
+    assert 200 * widest <= MAX_PENDING_LOOKUPS
+
+
 def test_the_kev_catalogue_comes_from_an_upload_or_through_egress_and_marks_case_cves(enrichment, client, login_as, autopsy_case, monkeypatch):
     login_as("analyst")
     client.post(
@@ -246,3 +298,53 @@ def test_a_finished_kev_sync_read_by_two_requests_is_stored_and_audited_once(enr
     assert nested == [1]
     assert database.execute("SELECT COUNT(*) FROM security_audit_logs WHERE action = 'kev_updated'").fetchone()[0] == 1
     assert database.execute("SELECT state, entry_count FROM kev_catalogs WHERE workspace_id = 1").fetchone()[:] == ("ready", 1)
+
+
+ZONED = "2001:4860:4860::8888%customer Acme breach"
+
+
+def test_an_address_with_a_zone_is_never_an_indicator_and_never_leaves(enrichment, app, client, database, login_as, autopsy_case):
+    from socify.enrichment import normalize, skip_reason
+    from socify.enrichment.providers import sendable
+
+    # The zone is free text a case member typed: the address alone is global, the whole value is not an address to send.
+    assert normalize("ip", ZONED) is None and normalize("ip", "2001:4860:4860::8888") == ("ip", "2001:4860:4860::8888")
+    assert skip_reason("ip", ZONED, []) == "invalid_value" and skip_reason("ip", "2001:4860:4860::8888", []) is None
+    assert not sendable("ip", ZONED) and sendable("ip", "2001:4860:4860::8888")
+    with pytest.raises(ValueError):
+        validate_message("enrichment", "virustotal", {"provider": "virustotal", "indicator_type": "ip", "indicator_value": ZONED})
+    refused = client.post(
+        f"/api/cases/{autopsy_case}/records/indicator", json={"type": "ip", "value": ZONED, "classification": "observable", "source": "Proxy log"}
+    )
+    assert refused.status_code == 422, refused.json
+    assert database.execute("SELECT COUNT(*) FROM autopsy_records WHERE case_id = ? AND kind = 'indicator'", (autopsy_case,)).fetchone()[0] == 0
+    # A log naming the address with its zone keeps it in the event, and no observable is made of it.
+    imported = client.post(
+        f"/api/cases/{autopsy_case}/imports", json={"filename": "zoned.json", "content": json.dumps([{"title": "Zoned", "source_ip": "fe80::1%eth0"}])}
+    )
+    assert imported.status_code == 201, imported.json
+    assert [row["value"] for row in client.get(f"/api/cases/{autopsy_case}/observables").json["items"] if row["type"] == "ip"] == []
+    # One kept with its zone by an earlier version is refused when enriched, not answered with a server error.
+    event_id = database.execute("SELECT id FROM security_events WHERE owner_case_id = ?", (autopsy_case,)).fetchone()[0]
+    database.execute(
+        "INSERT INTO autopsy_observables(case_id, type, value, occurrences, first_event_id, enrichment) VALUES (?, 'ip', ?, 1, ?, '{}')",
+        (autopsy_case, ZONED, event_id),
+    )
+    database.commit()
+    legacy = database.execute("SELECT id FROM autopsy_observables WHERE value = ?", (ZONED,)).fetchone()[0]
+    answer = client.post(f"/api/cases/{autopsy_case}/observables/{legacy}/enrich")
+    assert answer.status_code == 422 and answer.json["error"]["code"] == "INVALID_OBSERVABLE"
+
+
+def test_a_synced_catalogue_the_database_cannot_store_leaves_the_team_s_copy_as_it_was(enrichment, client, login_as, database, monkeypatch):
+    login_as("soc_manager")
+    upload = {"file": (io.BytesIO(json.dumps(KEV).encode()), "known_exploited_vulnerabilities.json")}
+    assert client.post("/api/enrichment/kev", data=upload, content_type="multipart/form-data").status_code == 201
+    enrichment.config.update(EGRESS_ENABLED=True)
+    assert client.post("/api/enrichment/kev/sync").json["kev"]["state"] == "pending"
+    # A catalogue whose JSON carries half of a surrogate pair: read, checked and handed back, but no text column takes it.
+    entry = {**KEV["vulnerabilities"][0], "cveID": "CVE-2025-0282", "vendorProject": "Ivanti " + chr(0xD83D)}
+    _deliver(enrichment, monkeypatch, lambda url: (200, {**KEV, "catalogVersion": "2026.11.27", "vulnerabilities": [entry]}))
+    kev = client.get("/api/enrichment/settings").json["kev"]
+    assert (kev["state"], kev["error_code"], kev["source"], kev["entry_count"]) == ("failed", "KEV_INVALID", "upload", 1)
+    assert [row[0] for row in database.execute("SELECT cve_id FROM kev_entries WHERE workspace_id = 1")] == ["CVE-2024-3400"]

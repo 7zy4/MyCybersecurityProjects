@@ -6,6 +6,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any
 
+from scripts.run_autopsy_worker import PeriodicDuties
 from socify import create_app
 from socify.ai_triage import run_once as run_ai_triage_once
 from socify.autopsy_worker import run_autopsy_worker_once
@@ -17,9 +18,13 @@ def worker_loop(configuration: dict[str, Any], stop, parent: int, kind: str) -> 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     application = create_app(configuration)
     identity = f"local-{kind}-{uuid.uuid4().hex}"
+    # The case worker's deadline checks and containment read-back, as the Compose case worker runs them.
+    duties = PeriodicDuties() if kind == "autopsy" else None
     with application.app_context():
         while not stop.is_set() and os.getppid() == parent:
             try:
+                if duties is not None:
+                    duties.run()
                 if kind == "import":
                     job = run_import_worker_once(get_db(), identity, 120)
                 elif kind == "ai":

@@ -94,7 +94,7 @@ def test_every_refusal_after_an_idle_end_says_why_until_the_next_sign_in(client,
     signed_in_again = client.post("/api/auth/login", json={"email": "analyst@socify.local", "password": DEMO_LOGIN_VALUE})
     assert signed_in_again.status_code == 200, signed_in_again.json
     assert client.get("/api/auth/me").status_code == 200
-    assert client.post("/api/auth/logout", json={}).status_code in (200, 204)
+    assert client.post("/api/auth/logout", json={}).status_code == 200
     refused = client.get("/api/auth/me")
     assert refused.status_code == 401 and "details" not in refused.json["error"]
 

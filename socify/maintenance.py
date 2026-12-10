@@ -4,7 +4,7 @@ import sqlite3
 from datetime import datetime, timedelta
 
 from .db import database_is_busy
-from .timeutils import utc_now
+from .timeutils import iso_stamp, utc_now
 
 LOGIN_ATTEMPT_DAYS = 7
 ENDED_SESSION_DAYS = 30
@@ -13,7 +13,7 @@ MARKER = "maintenance_pruned_at"
 
 
 def _stamp(moment: datetime) -> str:
-    return moment.isoformat().replace("+00:00", "Z")
+    return iso_stamp(moment)
 
 
 def prune(connection: sqlite3.Connection, now: datetime | None = None) -> dict[str, int]:

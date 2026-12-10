@@ -7,22 +7,32 @@ from datetime import timedelta
 
 from flask import Blueprint, current_app, jsonify, request
 
-from .autopsy_pipeline import full_case_scope_sql
+from .api_contract import answers, integer, query, text
+from .autopsy_pipeline import CASE_ALERT_SQL, CASE_EVENT_SQL, case_alert_links, full_case_scope_sql
 from .autopsy_workflow import factual_metrics, sla_status
 from .case_counts import consistent_read
 from .case_states import NO_NEW_WORK
 from .case_titles import localized_case_title
+from .chronology_time import sql_utc_key
 from .db import contains, get_db
 from .operational import case_scope
 from .security import actor_id, current_user, error_response, require_permission, workspace_id
 from .task_titles import task_view
-from .timeutils import iso_now, parse_timestamp, utc_now
+from .timeutils import iso_now, iso_stamp, parse_timestamp, utc_now
 from .validation import public_error_message
 
 soc_insights_api = Blueprint("autopsy_insights", __name__)
 
 
 @soc_insights_api.get("/api/cases/<int:case_id>/network-insights")
+@answers(200, 404, 422)
+@query(
+    {
+        "page": integer(1, 1000000, default=1),
+        "q": text(200, description="Text in an address, protocol or port"),
+        "pair": text(24, description="One conversation pair of the snapshot"),
+    }
+)
 @require_permission("cases.read")
 @consistent_read
 def network_insights(case_id):
@@ -56,6 +66,14 @@ def network_insights(case_id):
 
 
 @soc_insights_api.get("/api/cases/<int:case_id>/endpoint-queries")
+@answers(200, 404, 422)
+@query(
+    {
+        "page": integer(1, 1000000, default=1),
+        "host": text(512, description="An exact host name"),
+        "action": text(choices=("", "added", "removed", "snapshot", "unchanged")),
+    }
+)
 @require_permission("cases.read")
 @consistent_read
 def endpoint_queries(case_id):
@@ -95,6 +113,8 @@ def endpoint_queries(case_id):
 
 
 @soc_insights_api.get("/api/cases/<int:case_id>/content-inspection")
+@answers(200, 404, 422)
+@query({"page": integer(1, 1000000, default=1)})
 @require_permission("cases.read")
 @consistent_read
 def content_inspection(case_id):
@@ -125,6 +145,14 @@ def content_inspection(case_id):
 
 
 @soc_insights_api.get("/api/cases/<int:case_id>/observed-hosts")
+@answers(200, 404, 422)
+@query(
+    {
+        "q": text(200, description="Text in a host name"),
+        "host": text(512, description="An exact host name, whose latest 50 events are returned"),
+        "page": integer(1, 1000000, default=1),
+    }
+)
 @require_permission("cases.read")
 @consistent_read
 def observed_hosts(case_id):
@@ -199,7 +227,26 @@ def measured_percentage(numerator, denominator):
     return ratio if 0 < ratio < 1 or 99 < ratio < 100 else round(ratio, 1)
 
 
+# Cases the all-time performance view reads at most; a period reads only the cases it concerns, at most
+# PERFORMANCE_PERIOD_CASES of them, so history alone never blocks a short period while one request stays bounded.
+PERFORMANCE_CASES = 2000
+PERFORMANCE_PERIOD_CASES = 10000
+# The backlog keeps a false positive until it is closed or reopened (the verdict is in, the case is not yet done), so of
+# the states with no new work (socify.case_states) it leaves out the other two only.
+BACKLOG_ENDED = NO_NEW_WORK - {"false_positive"}
+SQL_BACKLOG_ENDED = "(" + ", ".join(f"'{state}'" for state in sorted(BACKLOG_ENDED)) + ")"
+
+
 @soc_insights_api.get("/api/soc/performance")
+@answers(200, 403, 404, 413, 422)
+@query(
+    {
+        "days": text(choices=("7", "30", "90", "all"), default="30"),
+        "member": text(description="me, team, or an authorized workspace member ID; team for a manager and me for anyone else when absent"),
+        "queue": text(choices=("open", "closed", "awaiting_review"), default="open"),
+        "page": integer(1, 1000000, default=1),
+    }
+)
 @require_permission("cases.read")
 @consistent_read
 def performance():
@@ -229,28 +276,49 @@ def performance():
         args.extend([member_id, member_id])
     now = utc_now()
     cutoff = None if days == "all" else now - timedelta(days=int(days))
-    # Backlog is current; completed work and trend use the selected period.
-    cases = [dict(row) for row in get_db().execute(f"SELECT c.* FROM incident_cases c WHERE {where} ORDER BY c.id DESC LIMIT 2001", args)]
-    if len(cases) > 2000:
-        return error_response("PERFORMANCE_SCOPE_TOO_LARGE", "حدد عضوًا أو نطاق تحقيق أصغر لعرض الأداء", 422)
+    # Backlog is current; completed work and trend use the selected period. A period reads its cases in SQL: the open
+    # backlog and the cases opened, closed or worked on inside it, so a large history never blocks a short period.
+    if cutoff is None:
+        cases = [
+            dict(row) for row in get_db().execute(f"SELECT c.* FROM incident_cases c WHERE {where} ORDER BY c.id DESC LIMIT ?", (*args, PERFORMANCE_CASES + 1))
+        ]
+        if len(cases) > PERFORMANCE_CASES:
+            # A limit of this server, not a fault in the request: the same answer the log export gives.
+            return error_response("PERFORMANCE_SCOPE_TOO_LARGE", "حدد عضوًا أو نطاق تحقيق أصغر لعرض الأداء", 413)
+    else:
+        since = iso_stamp(cutoff)
+        cases = [
+            dict(row)
+            for row in get_db().execute(
+                f"SELECT c.* FROM incident_cases c WHERE {where} AND (c.status NOT IN {SQL_BACKLOG_ENDED} OR c.created_at >= ? OR c.closed_at >= ? "
+                "OR c.updated_at >= ?) ORDER BY c.id DESC LIMIT ?",
+                (*args, since, since, since, PERFORMANCE_PERIOD_CASES + 1),
+            )
+        ]
+        if len(cases) > PERFORMANCE_PERIOD_CASES:
+            return error_response("PERFORMANCE_SCOPE_TOO_LARGE", "حدد عضوًا أو فترة أقصر لعرض الأداء", 413)
     ids = [case["id"] for case in cases]
     case_by_id = {case["id"]: case for case in cases}
-    marks = ",".join("?" for _ in ids) or "NULL"
+    # The ids travel as one JSON value, so no number of cases runs into SQLite's limit on bound values.
+    marks, ids_json = "SELECT value FROM json_each(?)", json.dumps(ids)
     records: dict[int, dict[str, list]] = defaultdict(lambda: defaultdict(list))
     for row in get_db().execute(
         f"SELECT case_id,kind,payload FROM autopsy_records WHERE case_id IN ({marks}) AND kind IN ('response','foothold','workflow_sla','workflow_sla_action') AND COALESCE(json_extract(payload,'$.visibility'),'team')!='private' ORDER BY id",
-        ids,
+        (ids_json,),
     ):
         records[row["case_id"]][row["kind"]].append(json.loads(row["payload"]))
-    tasks = [task_view(row) for row in get_db().execute(f"SELECT * FROM case_tasks WHERE case_id IN ({marks})", ids)]
+    tasks = [task_view(row) for row in get_db().execute(f"SELECT * FROM case_tasks WHERE case_id IN ({marks})", (ids_json,))]
     awaiting_decision = {
-        row["case_id"] for row in get_db().execute(f"SELECT case_id FROM case_quick_reports WHERE case_id IN ({marks}) AND status='escalated'", ids)
+        row["case_id"] for row in get_db().execute(f"SELECT case_id FROM case_quick_reports WHERE case_id IN ({marks}) AND status='escalated'", (ids_json,))
     }
+    # Every alert of each case, owned or linked, with that case's own review.
+    links, link_args = case_alert_links(workspace_id())
     alerts = [
         dict(row)
         for row in get_db().execute(
-            f"SELECT a.owner_case_id AS case_id,a.severity,r.payload FROM alerts a LEFT JOIN autopsy_alert_reviews r ON r.alert_id=a.id WHERE a.owner_case_id IN ({marks}) AND a.workspace_id=?",
-            (*ids, workspace_id()),
+            f"SELECT link.case_id,a.severity,r.payload FROM {links} JOIN alerts a ON a.id=link.alert_id "
+            f"LEFT JOIN autopsy_alert_reviews r ON r.alert_id=a.id AND r.case_id=link.case_id WHERE link.case_id IN ({marks})",
+            (*link_args, ids_json),
         )
     ]
     members = {
@@ -276,7 +344,7 @@ def performance():
 
     for case in cases:
         # Pending until closed: a false positive still awaits its closure, so only closed and cancelled cases end the count.
-        active = case["status"] not in NO_NEW_WORK - {"false_positive"}
+        active = case["status"] not in BACKLOG_ENDED
         created, closed = moment(case["created_at"]), moment(case["closed_at"])
         valid_closure = created is not None and closed is not None and created <= closed <= now
         if case["status"] != "cancelled" and in_period(case["created_at"]):
@@ -411,6 +479,7 @@ def _ai_measures(cutoff, now):
 
 
 @soc_insights_api.get("/api/cases/<int:case_id>/alerts/<int:alert_id>/dossier")
+@answers(200, 404)
 @require_permission("cases.read")
 @consistent_read
 def alert_dossier(case_id, alert_id):
@@ -421,8 +490,8 @@ def alert_dossier(case_id, alert_id):
     alert = (
         get_db()
         .execute(
-            "SELECT a.*,r.name AS rule_name,v.payload AS review,v.changed_at,v.changed_by FROM alerts a LEFT JOIN rules r ON r.id=a.rule_id LEFT JOIN autopsy_alert_reviews v ON v.alert_id=a.id WHERE a.id=? AND a.owner_case_id=? AND a.workspace_id=?",
-            (alert_id, case_id, workspace_id()),
+            f"SELECT a.*,r.name AS rule_name,v.payload AS review,v.changed_at,v.changed_by FROM alerts a LEFT JOIN rules r ON r.id=a.rule_id LEFT JOIN autopsy_alert_reviews v ON v.alert_id=a.id AND v.case_id=? WHERE a.id=? AND {CASE_ALERT_SQL} AND a.workspace_id=?",
+            (case_id, alert_id, case_id, case_id, workspace_id()),
         )
         .fetchone()
     )
@@ -431,8 +500,8 @@ def alert_dossier(case_id, alert_id):
     events = [
         dict(row)
         for row in get_db().execute(
-            "SELECT e.id,e.event_time,e.source_ip,e.destination_ip,e.hostname,e.username,e.normalized_fields,e.raw_data,e.autopsy_active FROM alert_events ae JOIN security_events e ON e.id=ae.event_id WHERE ae.alert_id=? AND e.owner_case_id=? ORDER BY e.event_time,e.id LIMIT 51",
-            (alert_id, case_id),
+            f"SELECT e.id,e.event_time,e.source_ip,e.destination_ip,e.hostname,e.username,e.normalized_fields,e.raw_data,e.autopsy_active FROM alert_events ae JOIN security_events e ON e.id=ae.event_id WHERE ae.alert_id=? AND {CASE_EVENT_SQL} ORDER BY {sql_utc_key('e.event_time')},e.id LIMIT 51",
+            (alert_id, case_id, case_id),
         )
     ]
     for event in events:
@@ -457,10 +526,13 @@ def alert_dossier(case_id, alert_id):
             "SELECT technique_id,assessment,reason,event_id FROM case_technique_annotations WHERE case_id=? ORDER BY id LIMIT 100", (case_id,)
         )
     ]
+    from .watchlist import match_view
+
     return jsonify(
         {
             "alert": {
-                key: alert[key] for key in ("id", "alert_id", "rule_name", "rule_version", "severity", "reason", "detected_at", "changed_at", "changed_by")
+                **{key: alert[key] for key in ("id", "alert_id", "rule_name", "rule_version", "severity", "reason", "detected_at", "changed_at", "changed_by")},
+                "watchlist_match": match_view(alert["trace"]),
             },
             "review": json.loads(alert["review"]) if alert["review"] else None,
             "case": {key: case[key] for key in ("id", "reference", "status", "closed_at", "created_at", "sla_due_at")},

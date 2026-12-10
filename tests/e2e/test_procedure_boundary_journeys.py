@@ -129,7 +129,7 @@ def test_response_requirements_remain_actionable_during_review(app, language, sc
             after = manager.page.evaluate("path => api(path)", path)
             assert after["payload"] == report["payload"]
             assert after["source_version"] < manager.state()["version"]
-            expect(manager.page.get_by_role("button", name=manager.text("مراجعة واعتماد النسخة"), exact=True)).to_have_count(0)
+            expect(manager.page.get_by_role("button", name=manager.row_action("مراجعة واعتماد النسخة"))).to_have_count(0)
             result["outcomes"] = [
                 "reopened required step restored its closure barrier",
                 "previous report snapshot unchanged and outdated",
@@ -174,7 +174,7 @@ def test_response_requirements_remain_actionable_during_review(app, language, sc
             ]
 
         elif scenario == "procedure-role-boundary":
-            expect(j.page.locator(".procedure-step").get_by_role("button", name=j.text("تحديث الخطوة"), exact=True)).to_have_count(0)
+            expect(j.page.locator(".procedure-step").get_by_role("button", name=j.row_action("تحديث الخطوة"))).to_have_count(0)
             assert procedure(j)["payload"]["steps"][0]["status"] == "pending"
             update(manager, "completed", "Authorized manager completed the assigned review", evidence=True)
             requirements(manager, False)
@@ -226,7 +226,7 @@ def test_response_requirements_remain_actionable_during_review(app, language, sc
             j.page.reload()
             j.settle()
             expect(j.page.locator(".procedure-step")).to_contain_text(note)
-            expect(j.page.locator(".procedure-step").get_by_role("button", name=j.text("تحديث الخطوة"), exact=True)).to_have_count(0)
+            expect(j.page.locator(".procedure-step").get_by_role("button", name=j.row_action("تحديث الخطوة"))).to_have_count(0)
             result["outcomes"] = [
                 "reviewer read the recorded result and evidence without entering an edit form",
                 "completed step did not offer unauthorized reopening to the analyst",

@@ -1,0 +1,46 @@
+name: Image vulnerability scan
+description: Report the fixable HIGH and CRITICAL findings in the three images docker-compose.yml builds; never fails the job
+# Report only: the base images are pinned by digest and bumped by hand (Dockerfile), and the Python packages are gated
+# by pip-audit, so a finding is a reason to bump the base image, not to turn every unrelated change red.
+runs:
+  using: composite
+  steps:
+    - name: Scan the images
+      shell: bash
+      run: |
+        set -u
+        # The scanner is pinned to the multi-platform index digest; tag and digest are reviewed and updated together by hand.
+        scanner='aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36'
+        archives="${RUNNER_TEMP}/image-scan"
+        reports="${RUNNER_TEMP}/image-scan-reports"
+        cache="${RUNNER_TEMP}/image-scan-cache"
+        mkdir -p "$archives" "$reports" "$cache"
+        ran=true
+        for name in socify-runtime socify-analysis socify-ingress; do
+          # The scanner reads a saved archive, mounted read-only; it is never given the Docker socket.
+          if ! docker save --output "${archives}/${name}.tar" "${name}:local"; then
+            ran=false
+            break
+          fi
+          if ! docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --volume "${archives}:/scan:ro" --volume "${reports}:/out" --volume "${cache}:/cache" \
+            "$scanner" image --cache-dir /cache --input "/scan/${name}.tar" --scanners vuln --severity HIGH,CRITICAL \
+            --ignore-unfixed --exit-code 0 --format json --output "/out/${name}.json"; then
+            ran=false
+            break
+          fi
+          rm -f "${archives}/${name}.tar"
+        done
+        rm -rf "$archives"
+        if [ "$ran" != true ]; then
+          # The registry or the vulnerability database could not be reached: say so, and leave the job to its own result.
+          echo "::warning::image scan did not run"
+        fi
+    - name: Summarise the findings
+      shell: bash
+      run: python3 "${GITHUB_ACTION_PATH}/summarise.py" "${RUNNER_TEMP}/image-scan-reports" >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: image-scan
+        path: ${{ runner.temp }}/image-scan-reports/*.json
+        if-no-files-found: ignore

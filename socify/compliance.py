@@ -17,7 +17,7 @@ analyst or manager confirms, adds or removes controls.
 import json
 import re
 import sqlite3
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, array, form, integer, number, request_body, structure, text, upload
 from .audit import record_audit
 from .case_states import NO_NEW_WORK, SQL_NO_NEW_WORK
 from .db import get_db, transaction
@@ -54,14 +55,21 @@ GATES: dict[str, dict[str, Any]] = {
     "sama_closure_report": {"regulator": "sama", "kind": "done"},
     "sama_media_no_objection": {"regulator": "sama", "kind": "choice", "choices": ("not_needed", "requested", "granted", "refused")},
 }
+# The steps a closed case still takes: a closure report reaches the regulator after the incident is closed, often days
+# later. Every other step, and every step of a cancelled or false-positive case, is refused (record_gate).
+CLOSURE_GATES = frozenset(DEADLINE_GATES[regulator]["closure"] for regulator in REGULATORS)
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,63}")
 CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9-]{2,62}")
 CONTROL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,31}")
 MAX_MINUTES = 60 * 24 * 365
+# How far before the case's clock start a regulatory step may be dated: the same five minutes of clock skew a step or a
+# clock start may run ahead of now. A step dated earlier than that would show as met on time against a clock that had
+# not started; when detection really was earlier, the clock start is corrected first.
+STEP_BEFORE_CLOCK_TOLERANCE = timedelta(minutes=5)
 
 # SOCify's suggestion of the ECC subdomains or controls an ATT&CK technique bears on; reviewed by the analyst.
 TECHNIQUE_CONTROLS: dict[str, tuple[str, ...]] = {
-    "T1566": ("2-4",), "T1534": ("2-4",), "T1114": ("2-4", "2-7"), "T1656": ("2-4",),
+    "T1566": ("2-4",), "T1534": ("2-4",), "T1114": ("2-4", "2-7"), "T1684": ("2-4",),
     "T1078": ("2-2",), "T1110": ("2-2",), "T1621": ("2-2",), "T1098": ("2-2",), "T1556": ("2-2",),
     "T1528": ("2-2",), "T1550": ("2-2",), "T1539": ("2-2",), "T1003": ("2-2", "2-3"),
     "T1190": ("2-15", "2-10"), "T1505": ("2-15",), "T1595": ("2-5",),
@@ -70,7 +78,7 @@ TECHNIQUE_CONTROLS: dict[str, tuple[str, ...]] = {
     "T1021": ("2-5", "2-2"), "T1570": ("2-5",), "T1105": ("2-5",), "T1557": ("2-5", "2-8"),
     "T1204": ("2-3",), "T1059": ("2-3",), "T1547": ("2-3",), "T1053": ("2-3",), "T1543": ("2-3",), "T1546": ("2-3",),
     "T1047": ("2-3",), "T1218": ("2-3",), "T1569": ("2-3",),
-    "T1070": ("2-12-3-4",), "T1562": ("2-12-3-4", "2-3"),
+    "T1070": ("2-12-3-4",), "T1685": ("2-12-3-4", "2-3"), "T1686": ("2-12-3-4", "2-3"),
 }  # fmt: skip
 # Every incident handled in SOCify touches incident handling itself.
 BASELINE = {
@@ -356,13 +364,21 @@ def _state(case_id: int) -> sqlite3.Row | None:
 
 
 AUTO_SEVERITIES = {"high", "critical"}
+SQL_AUTO_SEVERITIES = "(" + ", ".join(f"'{severity}'" for severity in sorted(AUTO_SEVERITIES)) + ")"
+# Cases the deadline view reads at most.
+DEADLINE_CASES = 300
+
+
+def _default_regulators(case, team: dict[str, Any]) -> list[str]:
+    """The regulators a case has before anyone edits its compliance: the team's, for a high or critical case."""
+    return team["regulators"] if case["severity"] in AUTO_SEVERITIES else []
 
 
 def _virtual(case) -> dict[str, Any]:
     """The compliance a case has before anyone edits it: the team's regulators for high and critical cases, and
     SOCify's suggested controls. Nothing is stored until the first change, so later team settings still apply."""
     team = settings(int(case["workspace_id"]))
-    regulators = team["regulators"] if case["severity"] in AUTO_SEVERITIES else []
+    regulators = _default_regulators(case, team)
     controls = [
         {"catalog": item["catalog"], "id": item["id"], "source": "suggested", "reason": item["reason"]}
         for item in suggestions(case["id"], regulators, team["cloud_role"])
@@ -389,9 +405,34 @@ def _ensure(case) -> sqlite3.Row:
     initial = _virtual(case)
     get_db().execute(
         "INSERT INTO case_compliance(case_id, workspace_id, regulators, controls, clock_started_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT(case_id) DO NOTHING",
-        (case["id"], case["workspace_id"], initial["regulators"], initial["controls"], case["created_at"], iso_now()),
+        (case["id"], case["workspace_id"], initial["regulators"], initial["controls"], None, iso_now()),
     )
     return _state(case["id"])  # type: ignore[return-value]
+
+
+def recorded_clock(case, state: Any) -> str | None:
+    """The clock start a person recorded, or None. Records stored before the start was kept empty hold the case's
+    creation time, copied in when the record was first written: that copy is read as not recorded, since it was never
+    anyone's statement of when the incident was detected."""
+    value = state["clock_started_at"]
+    return None if not value or value == case["created_at"] else str(value)
+
+
+def case_clocks(case) -> tuple[str | None, list[str]]:
+    """The clock start a person recorded for the case (None while none is) and the regulators that apply to it, read from
+    its stored compliance or, before anyone edits it, from the team's settings, without building suggested controls."""
+    state = _state(case["id"])
+    if state is None:
+        return None, _default_regulators(case, settings(int(case["workspace_id"])))
+    return recorded_clock(case, state), json.loads(state["regulators"] or "[]")
+
+
+def clock_start(case, state: Any) -> tuple[str, str]:
+    """The start the deadlines run from and its basis: the recorded clock start ("recorded"), or, while none is
+    recorded, the case's creation time ("case_created"), an assumption shown as one and never reported as the
+    detection time."""
+    recorded = recorded_clock(case, state)
+    return (recorded, "recorded") if recorded else (str(case["created_at"]), "case_created")
 
 
 def gate_history(case_id: int) -> dict[str, list[dict[str, Any]]]:
@@ -418,7 +459,7 @@ def deadlines(case, state: Any, history: dict[str, list[dict[str, Any]]], now=No
     """Each configured deadline for the case's regulators: due time, whether it was met, and how much time is left."""
     now = now or utc_now()
     team = settings(int(case["workspace_id"]))
-    start = parse_timestamp(state["clock_started_at"] or case["created_at"])
+    start = parse_timestamp(clock_start(case, state)[0])
     items = []
     for regulator in json.loads(state["regulators"]):
         if regulator not in REGULATORS:
@@ -476,26 +517,45 @@ def case_view(case, state: Any) -> dict[str, Any]:
     controls = []
     for item in json.loads(state["controls"]):
         control = indexes.get(item["catalog"], {}).get(item["id"])
+        catalog = known.get(item["catalog"], {})
         if control is None:
+            # A control the case kept whose entry a later import of its catalogue dropped: shown with what the case
+            # recorded and marked, never skipped, so an assessment the team made is not lost without a word.
+            controls.append(
+                {
+                    **item,
+                    "code": catalog.get("code", item["catalog"]),
+                    "authority": catalog.get("authority"),
+                    "name": None,
+                    "text": None,
+                    "level": None,
+                    "in_catalog": False,
+                }
+            )
             continue
         parent = indexes[item["catalog"]].get(control.get("parent", "")) if control.get("parent") else None
         controls.append(
             {
                 **item,
-                "code": known[item["catalog"]]["code"],
-                "authority": known[item["catalog"]]["authority"],
+                "code": catalog["code"],
+                "authority": catalog["authority"],
                 "name": control.get("name") or (parent or {}).get("name"),
                 "text": control.get("text"),
                 "level": control["level"],
+                "in_catalog": True,
             }
         )
     history = gate_history(case["id"])
     team = settings(workspace)
+    effective, basis = clock_start(case, state)
     return {
         "regulators": json.loads(state["regulators"]),
         "controls": controls,
         "dismissed": json.loads(state["dismissed"]),
-        "clock_started_at": state["clock_started_at"] or case["created_at"],
+        # The recorded start (empty while nobody has set it), the start the deadlines use, and which of the two that is.
+        "clock_started_at": recorded_clock(case, state),
+        "clock_effective_at": effective,
+        "clock_basis": basis,
         "figures": json.loads(state["figures"]),
         "version": state["version"],
         "gates": {gate: (entries[-1] if entries else None) for gate, entries in history.items()},
@@ -509,7 +569,10 @@ def case_view(case, state: Any) -> dict[str, Any]:
 def _response(case, state: Any) -> dict[str, Any]:
     """The case view with what this person may do and the suggestions not yet kept or dismissed."""
     view = case_view(case, state)
-    view["can_update"] = has_permission(current_user() or {}, "cases.update") and case["status"] not in NO_NEW_WORK
+    may_update = has_permission(current_user() or {}, "cases.update")
+    view["can_update"] = may_update and case["status"] not in NO_NEW_WORK
+    # A closed case takes only its closure-report steps (CLOSURE_GATES); everything else on it stays locked.
+    view["can_record_closure"] = may_update and case["status"] == "closed"
     current = {(item["catalog"], item["id"]) for item in view["controls"]}
     dismissed = {(item["catalog"], item["id"]) for item in view["dismissed"]}
     view["suggested"] = [
@@ -519,6 +582,7 @@ def _response(case, state: Any) -> dict[str, Any]:
 
 
 @compliance_api.get("/api/cases/<int:case_id>/compliance")
+@answers(200, 404)
 @require_permission("cases.read")
 def case_compliance(case_id: int):
     case = _case(case_id)
@@ -528,6 +592,14 @@ def case_compliance(case_id: int):
 
 
 FIGURES = {"customers_impacted": int, "estimated_cost": float, "corrective_cost": float, "currency": str, "impact": str}
+_FIGURE_SCHEMAS = {int: integer(0, 10**9, nullable=True), float: number(0, 10**13, nullable=True)}
+# The impact figures as _figures checks them: every one optional, empty or null for none.
+FIGURES_SCHEMA = structure(
+    {
+        key: _FIGURE_SCHEMAS.get(kind) or text(3 if key == "currency" else 2000, nullable=True, description="ISO 4217 code" if key == "currency" else None)
+        for key, kind in FIGURES.items()
+    }
+)
 
 
 def _figures(value: Any) -> dict[str, Any]:
@@ -550,8 +622,53 @@ def _figures(value: Any) -> dict[str, Any]:
     return clean
 
 
+def _earliest_step(case_id: int) -> datetime | None:
+    """The time of the earliest regulatory step recorded on the case, or None. Compared as times, not as text: a stored
+    time with fractions of a second sorts after one without in the same second."""
+    moments = [parse_timestamp(row[0]) for row in get_db().execute("SELECT occurred_at FROM regulatory_gates WHERE case_id = ?", (case_id,))]
+    return min(moments, default=None)
+
+
 @compliance_api.put("/api/cases/<int:case_id>/compliance")
+@answers(200, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "version": integer(0, description="The compliance record version the change was made on; 0 for a case whose compliance was never changed"),
+        "regulators": array(text(choices=REGULATORS)),
+        "controls": array(
+            structure(
+                {
+                    "catalog": text(),
+                    "id": text(),
+                    "source": text(description="suggested, or manual for anything else"),
+                    "reason": text(description="Kept to 40 characters"),
+                },
+                required=("catalog", "id"),
+            ),
+            max_items=300,
+            description="The controls kept, each from a known catalog and once; replaces the list",
+        ),
+        "dismissed": array(
+            {
+                "type": "object",
+                "properties": {"catalog": text(), "id": text()},
+                "description": "A suggested control set aside; one not in a known catalog is dropped",
+            },
+            max_items=300,
+        ),
+        "removed_controls": array(
+            structure({"catalog": text(), "id": text()}, required=("catalog", "id")),
+            max_items=300,
+            description="Controls the case kept that are no longer in their catalog, to take off the case. Such a control "
+            "is kept by the server on every other change, whether or not controls names it",
+        ),
+        "clock_started_at": text(format="date-time", description="When the regulatory clock started; not in the future, and needs a reason of 5 characters"),
+        "figures": FIGURES_SCHEMA,
+        "reason": text(1000, nullable=True, description="Recorded in custody and the audit log"),
+    },
+    required=("version",),
+)
 def update_case_compliance(case_id: int):
     """Regulators that apply, the controls kept (suggested or added), the clock start and the impact figures."""
     case = _case(case_id)
@@ -560,8 +677,7 @@ def update_case_compliance(case_id: int):
     if case["status"] in NO_NEW_WORK:
         return error_response("CASE_CLOSED", "القضية مغلقة", 409)
     data = request.get_json(silent=True)
-    allowed = {"version", "regulators", "controls", "dismissed", "clock_started_at", "figures", "reason"}
-    if not isinstance(data, dict) or set(data) - allowed or type(data.get("version")) is not int:
+    if not isinstance(data, dict) or type(data.get("version")) is not int:
         return error_response("INVALID_CASE_COMPLIANCE", "حدد الإصدار والحقول المسموحة فقط", 422)
     with transaction():
         # Read again where the record is written: a case closed or archived a moment ago is not changed.
@@ -578,16 +694,33 @@ def update_case_compliance(case_id: int):
             regulators = data.get("regulators", json.loads(state["regulators"]))
             if not isinstance(regulators, list) or not all(isinstance(item, str) for item in regulators) or not set(regulators) <= set(REGULATORS):
                 raise ValidationError("الجهات التنظيمية NCA و SAMA فقط")
+            # Stored once each, as the team settings are: a regulator named twice would list each of its deadlines twice.
+            regulators = sorted(set(regulators))
             controls = json.loads(state["controls"])
             dismissed = json.loads(state["dismissed"])
+            # Controls the case kept whose entry a later catalogue import dropped. The interface cannot send them back
+            # (it knows only the catalogue), so the server carries them on every change until one is removed by name in
+            # removed_controls; no case can take one on anew.
+            orphans = {(item["catalog"], item["id"]): item for item in controls if item["id"] not in known.get(item["catalog"], {})}
+            if "removed_controls" in data:
+                removed = data["removed_controls"]
+                if (
+                    not isinstance(removed, list)
+                    or len(removed) > 300
+                    or any(not isinstance(item, dict) or set(item) != {"catalog", "id"} or (item["catalog"], item["id"]) not in orphans for item in removed)
+                ):
+                    raise ValidationError("حدد لإزالتها ضوابط القضية التي لم تعد في الكتالوج فقط")
+                for item in removed:
+                    orphans.pop((item["catalog"], item["id"]), None)
             if "controls" in data:
                 controls = []
                 for item in data["controls"] if isinstance(data["controls"], list) else [None]:
-                    if (
-                        not isinstance(item, dict)
-                        or set(item) - {"catalog", "id", "source", "reason"}
-                        or item.get("id") not in known.get(str(item.get("catalog")), {})
-                    ):
+                    if not isinstance(item, dict) or set(item) - {"catalog", "id", "source", "reason"}:
+                        raise ValidationError("ضابط غير موجود في الكتالوجات")
+                    if (str(item.get("catalog")), item.get("id")) in orphans:
+                        # Sent back by a client that had it: kept as recorded, below.
+                        continue
+                    if item.get("id") not in known.get(str(item.get("catalog")), {}):
                         raise ValidationError("ضابط غير موجود في الكتالوجات")
                     controls.append(
                         {
@@ -597,8 +730,11 @@ def update_case_compliance(case_id: int):
                             "reason": str(item.get("reason", ""))[:40],
                         }
                     )
-                if len(controls) > 300 or len({(item["catalog"], item["id"]) for item in controls}) != len(controls):
-                    raise ValidationError("ضوابط مكررة أو أكثر من 300")
+                controls.extend(orphans.values())
+            else:
+                controls = [item for item in controls if item["id"] in known.get(item["catalog"], {}) or (item["catalog"], item["id"]) in orphans]
+            if len(controls) > 300 or len({(item["catalog"], item["id"]) for item in controls}) != len(controls):
+                raise ValidationError("ضوابط مكررة أو أكثر من 300")
             if "dismissed" in data:
                 if not isinstance(data["dismissed"], list) or len(data["dismissed"]) > 300:
                     raise ValidationError("قائمة المستبعد غير صالحة")
@@ -613,6 +749,9 @@ def update_case_compliance(case_id: int):
             if reason is not None and (not isinstance(reason, str) or len(reason) > 1000):
                 raise ValidationError("السبب نص حتى 1000 محرف")
             reason = reason.strip() if isinstance(reason, str) else None
+            # The stored clock start is written back as it is unless the request sets it: the reading of an old copy of
+            # the creation time as "not recorded" belongs to the view (recorded_clock), and an edit of anything else
+            # must not erase it.
             clock = state["clock_started_at"]
             if "clock_started_at" in data:
                 moment = parse_timestamp(data["clock_started_at"]) if isinstance(data["clock_started_at"], str) else None
@@ -620,6 +759,11 @@ def update_case_compliance(case_id: int):
                     raise ValidationError("وقت بدء العد لا يكون في المستقبل")
                 if not reason or len(reason) < 5:
                     raise ValidationError("اكتب سبب تغيير وقت بدء العد")
+                # A step recorded earlier was checked against the clock of its time (record_gate); a start moved past
+                # it would leave that step before the clock and its deadline shown as met.
+                earliest = _earliest_step(case_id)
+                if earliest is not None and moment > earliest + STEP_BEFORE_CLOCK_TOLERANCE:
+                    raise ValidationError("وقت بدء العد بعد خطوة تنظيمية مسجلة؛ صحّح وقت تلك الخطوة أو اختر بدءًا لا يتجاوزها")
                 clock = moment.isoformat().replace("+00:00", "Z")
             figures = _figures(data["figures"]) if "figures" in data else json.loads(state["figures"])
         except (ValidationError, ValueError, TypeError, KeyError) as error:
@@ -635,14 +779,26 @@ def update_case_compliance(case_id: int):
 
 
 @compliance_api.post("/api/cases/<int:case_id>/compliance/gates")
+@answers(201, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "gate": text(choices=GATES.keys()),
+        "value": text(
+            nullable=True, description="A reference (letters and digits, 64 at most) or one of the step's choices; null for a step that records its time only"
+        ),
+        "occurred_at": text(format="date-time", nullable=True, description="With its time zone, not in the future; now when left out"),
+        "note": text(1000, nullable=True),
+    },
+    required=("gate",),
+)
 def record_gate(case_id: int):
     """Record a regulatory step: done (with its time), a reference such as the Haseen portal number, or a status."""
     case = _case(case_id)
     if case is None:
         return error_response("CASE_NOT_FOUND", "القضية غير متاحة", 404)
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or set(data) - {"gate", "value", "occurred_at", "note"} or not isinstance(data.get("gate"), str) or data["gate"] not in GATES:
+    if not isinstance(data, dict) or not isinstance(data.get("gate"), str) or data["gate"] not in GATES:
         return error_response("INVALID_REGULATORY_GATE", "حدد خطوة تنظيمية معروفة", 422)
     spec = GATES[data["gate"]]
     try:
@@ -674,9 +830,14 @@ def record_gate(case_id: int):
         case = _case(case_id)
         if case is None:
             return error_response("CASE_NOT_FOUND", "القضية غير متاحة", 404)
+        # Read here, where the step is written: a case closed a moment ago takes only its closure reports.
+        if case["status"] in NO_NEW_WORK and not (case["status"] == "closed" and data["gate"] in CLOSURE_GATES):
+            return error_response("CASE_CLOSED", "القضية مغلقة", 409)
         state = _ensure(case)
         if spec["regulator"] not in json.loads(state["regulators"]):
             return error_response("REGULATOR_NOT_APPLIED", "هذه الجهة التنظيمية غير مطبقة على القضية", 409)
+        if moment < parse_timestamp(clock_start(case, state)[0]) - STEP_BEFORE_CLOCK_TOLERANCE:
+            return error_response("INVALID_REGULATORY_GATE", "وقت الخطوة قبل بدء العد؛ إن كان الاكتشاف أبكر فصحّح وقت بدء العد أولًا", 422)
         get_db().execute(
             "INSERT INTO regulatory_gates(case_id, workspace_id, gate, value, occurred_at, note, recorded_by, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -705,6 +866,7 @@ def _trail(case_id: int, event: str, details: dict[str, Any]) -> None:
 
 
 @compliance_api.get("/api/compliance/settings")
+@answers(200)
 @require_permission("cases.read")
 def settings_view():
     workspace = workspace_id()
@@ -730,13 +892,25 @@ def settings_view():
 
 
 @compliance_api.put("/api/compliance/settings")
+@answers(200, 403, 422)
 @require_permission("cases.assign")
+@request_body(
+    {
+        "regulators": array(text(choices=REGULATORS)),
+        "cloud_role": text(choices=("none", "provider", "tenant", "both")),
+        "deadlines": structure(
+            {regulator: structure({step: integer(0, MAX_MINUTES, nullable=True) for step in DEADLINE_STEPS}, nullable=True) for regulator in REGULATORS},
+            description="Minutes allowed for each step, per regulator; null for none",
+        ),
+    },
+    required=("regulators", "cloud_role", "deadlines"),
+)
 def settings_update():
     if not _manager(current_user() or {}):
         return error_response("PERMISSION_DENIED", "إعدادات الامتثال لمدير الأمن السيبراني", 403)
     data = request.get_json(silent=True)
     try:
-        if not isinstance(data, dict) or set(data) != {"regulators", "cloud_role", "deadlines"}:
+        if not isinstance(data, dict) or not {"regulators", "cloud_role", "deadlines"} <= data.keys():
             raise ValidationError("أرسل الجهات والدور السحابي والمهل")
         if (
             not isinstance(data["regulators"], list)
@@ -780,6 +954,7 @@ def settings_update():
 
 
 @compliance_api.get("/api/compliance/catalogs/<catalog_id>")
+@answers(200, 404)
 @require_permission("cases.read")
 def catalog_view(catalog_id: str):
     catalog = catalogs(workspace_id()).get(catalog_id)
@@ -789,7 +964,9 @@ def catalog_view(catalog_id: str):
 
 
 @compliance_api.post("/api/compliance/catalogs")
+@answers(201, 403, 409, 422)
 @require_permission("cases.assign")
+@request_body(form({"file": upload("The catalog as JSON, at most 2 MiB, written from the framework's official text")}, required=("file",)))
 def catalog_import():
     """Import a framework the team follows (for example CSCC or an internal standard), written from its official text."""
     if not _manager(current_user() or {}):
@@ -814,11 +991,33 @@ def catalog_import():
             "ON CONFLICT(workspace_id, catalog_id) DO UPDATE SET catalog = excluded.catalog, imported_by = excluded.imported_by, imported_at = excluded.imported_at",
             (workspace_id(), catalog["id"], json.dumps(catalog, ensure_ascii=False), actor_id(), iso_now()),
         )
-        record_audit(get_db(), "import", "compliance_catalog", None, details={"catalog": catalog["id"], "controls": len(catalog["controls"])})
-    return jsonify({"id": catalog["id"], "controls": len(catalog["controls"])}), 201
+        cases_affected, controls_removed = _catalog_orphans(catalog)
+        record_audit(
+            get_db(),
+            "import",
+            "compliance_catalog",
+            None,
+            details={"catalog": catalog["id"], "controls": len(catalog["controls"]), "cases_affected": cases_affected, "controls_removed": controls_removed},
+        )
+    return jsonify({"id": catalog["id"], "controls": len(catalog["controls"]), "cases_affected": cases_affected, "controls_removed": controls_removed}), 201
+
+
+def _catalog_orphans(catalog: dict[str, Any]) -> tuple[int, int]:
+    """(cases, controls): how many of the team's cases keep a control of this catalogue that the imported edition no longer
+    has, and how many such controls there are. A new edition of a framework does drop controls; the cases keep them
+    (case_view marks them), and the manager is told how many."""
+    present = {item["id"] for item in catalog["controls"]}
+    cases, controls = set(), set()
+    for row in get_db().execute("SELECT case_id, controls FROM case_compliance WHERE workspace_id = ?", (workspace_id(),)):
+        for item in json.loads(row["controls"]):
+            if item.get("catalog") == catalog["id"] and item.get("id") not in present:
+                cases.add(row["case_id"])
+                controls.add(item.get("id"))
+    return len(cases), len(controls)
 
 
 @compliance_api.get("/api/compliance/deadlines")
+@answers(200)
 @require_permission("cases.read")
 def open_deadlines():
     """Open cases this person sees with their nearest regulatory deadline, for the case list and the dashboard."""
@@ -828,16 +1027,24 @@ def open_deadlines():
     user = current_user() or {}
     scope, args = case_scope(user)
     restricted, more = full_case_scope_sql(user)
+    team = settings(workspace_id())
+    # Only cases that can have a deadline: their own compliance record names a regulator, or (when the team names
+    # regulators) they have none and their severity starts the team's deadlines by itself. Oldest first, since the
+    # oldest are the likeliest to be overdue; a cut at the limit is said in the answer.
+    eligible = "EXISTS (SELECT 1 FROM case_compliance cc WHERE cc.case_id = c.id AND cc.regulators != '[]')"
+    if team["regulators"]:
+        eligible += f" OR (NOT EXISTS (SELECT 1 FROM case_compliance cc WHERE cc.case_id = c.id) AND c.severity IN {SQL_AUTO_SEVERITIES})"
     rows = (
         get_db()
         .execute(
             f"SELECT c.* FROM incident_cases c WHERE c.workspace_id = ? AND c.archived_at IS NULL "  # nosec B608  # scope fragments are fixed SQL with bound values
-            f"AND c.status NOT IN {SQL_NO_NEW_WORK}{scope}{restricted} ORDER BY c.id DESC LIMIT 300",
-            (workspace_id(), *args, *more),
+            f"AND c.status NOT IN {SQL_NO_NEW_WORK}{scope}{restricted} AND ({eligible}) ORDER BY c.id LIMIT ?",
+            (workspace_id(), *args, *more, DEADLINE_CASES + 1),
         )
         .fetchall()
     )
-    team = settings(workspace_id())
+    truncated = len(rows) > DEADLINE_CASES
+    rows = rows[:DEADLINE_CASES]
     items = []
     for case in rows:
         state: Any = _state(case["id"])
@@ -851,46 +1058,69 @@ def open_deadlines():
             nearest = min(pending, key=lambda item: item["due_at"])
             items.append({"case_id": case["id"], "reference": case["reference"], "title": case["title"], "title_en": case["title_en"], **nearest})
     items.sort(key=lambda item: item["due_at"])
-    return jsonify({"items": items, "now": iso_now()})
+    return jsonify({"items": items, "now": iso_now(), "truncated": truncated})
 
 
 def check_regulatory_deadlines(now=None) -> int:
     """Bell notifications for regulatory deadlines of open cases: once when a step is due soon and once when it is
     overdue, to the case's people and the team's managers. The deadline's due time is part of the once-only key, so a
     moved clock or a changed team deadline notifies again for the new time."""
-    from .notifications import case_people, managers, notify
+    from .autopsy_workspace import approved_cases_sql
+    from .notifications import deadline_sweep_failed
 
     now = now or utc_now()
     sent = 0
-    rows = get_db().execute(f"SELECT * FROM incident_cases WHERE archived_at IS NULL AND status NOT IN {SQL_NO_NEW_WORK} ORDER BY id").fetchall()  # nosec B608  # fixed SQL list
+    # A case still waiting for approval (or refused it) is not being worked: its deadlines send no reminders yet.
+    rows = (
+        get_db()
+        .execute(
+            f"SELECT * FROM incident_cases WHERE archived_at IS NULL AND status NOT IN {SQL_NO_NEW_WORK} AND {approved_cases_sql('incident_cases')} ORDER BY id"  # nosec B608  # fixed SQL fragments
+        )
+        .fetchall()
+    )
     teams: dict[int, dict[str, Any]] = {}
     for case in rows:
-        workspace = int(case["workspace_id"])
-        team = teams.setdefault(workspace, settings(workspace))
-        state: Any = _state(case["id"])
-        if state is None and (not team["regulators"] or case["severity"] not in AUTO_SEVERITIES):
+        try:
+            sent += _regulatory_notify(case, now, teams)
+        except Exception as exc:
+            # One case whose deadlines cannot be computed (a clock or a deadline past the last date) must not stop the
+            # sweep for every other case, nor the worker that runs it before its jobs. Each notification is written in
+            # its own transaction, so none is left half-written; the next sweep tries the case again.
+            deadline_sweep_failed(case["id"], exc)
+    return sent
+
+
+def _regulatory_notify(case: sqlite3.Row, now, teams: dict[int, dict[str, Any]]) -> int:
+    """One case's regulatory deadline notifications, each in its own transaction."""
+    from .notifications import case_people, managers, notify
+
+    sent = 0
+    workspace = int(case["workspace_id"])
+    team = teams.setdefault(workspace, settings(workspace))
+    state: Any = _state(case["id"])
+    if state is None and (not team["regulators"] or case["severity"] not in AUTO_SEVERITIES):
+        return 0
+    state = state or _virtual(case)
+    if state["regulators"] == "[]":
+        return 0
+    for item in deadlines(case, state, gate_history(case["id"]), now):
+        kind = {"due_soon": "regulatory_due_soon", "overdue": "regulatory_overdue"}.get(item["status"])
+        if kind is None:
             continue
-        state = state or _virtual(case)
-        if state["regulators"] == "[]":
-            continue
-        for item in deadlines(case, state, gate_history(case["id"]), now):
-            kind = {"due_soon": "regulatory_due_soon", "overdue": "regulatory_overdue"}.get(item["status"])
-            if kind is None:
-                continue
-            key = f"{kind}:{case['id']}:{item['regulator']}:{item['step']}:{item['due_at']}"
-            with transaction():
-                sent += notify(
-                    case_people(int(case["id"])) + managers(workspace),
-                    kind,
-                    workspace=workspace,
-                    case_id=int(case["id"]),
-                    dedup_key=key,
-                    detail={"regulator": item["regulator"], "step": item["step"], "due_at": item["due_at"]},
-                )
+        key = f"{kind}:{case['id']}:{item['regulator']}:{item['step']}:{item['due_at']}"
+        with transaction():
+            sent += notify(
+                case_people(int(case["id"])) + managers(workspace),
+                kind,
+                workspace=workspace,
+                case_id=int(case["id"]),
+                dedup_key=key,
+                detail={"regulator": item["regulator"], "step": item["step"], "due_at": item["due_at"]},
+            )
     return sent
 
 
 def report_view(case) -> dict[str, Any]:
     """The compliance part of a report snapshot, as the case shows it now."""
     view = case_view(case, _current(case))
-    return {key: view[key] for key in ("regulators", "controls", "clock_started_at", "figures", "gates", "deadlines")}
+    return {key: view[key] for key in ("regulators", "controls", "clock_started_at", "clock_basis", "figures", "gates", "deadlines")}

@@ -10,7 +10,7 @@ import pytest
 from playwright.sync_api import expect
 
 from socify import autopsy_workflow
-from tests.e2e.browser_helpers import assert_accessible
+from tests.e2e.browser_helpers import STATE_TIMEOUT, assert_accessible
 from tests.e2e.test_review_workflow import ARTIFACTS, review_session
 
 SCENARIOS = [
@@ -38,7 +38,7 @@ def choose(journey, scope, key, value):
 
 
 def record_dialog(journey, kind):
-    label = journey.page.evaluate("k => SOCifyLocale.template`إضافة ${autopsyLabel(k)}`", kind)
+    label = journey.page.evaluate("k => autopsyRecordAction(k)", kind)
     journey.page.get_by_role("button", name=label, exact=True).click()
     return journey.page.get_by_role("dialog")
 
@@ -84,12 +84,15 @@ def test_case_continuity_from_the_user_interface(app, language, scenario):
                     form.locator("input[name=start_hour]").fill("9")
                     form.locator("input[name=end_hour]").fill("17")
             j.click("button", "حفظ", form)
+            # The page draws the running clock once the save has answered and the case has been read again. The stored
+            # policy is read after that, not on the strength of a quiet network, which a busy machine can report before
+            # the save has even been seen.
+            summary = page.locator(".sla-summary")
+            expect(summary).to_contain_text(j.text("المهلة جارية"), timeout=STATE_TIMEOUT)
             data = workflow(j)["sla"]
             assert data["configured"] and data["policy"]["minutes"] == 120
-            summary = page.locator(".sla-summary")
             expect(summary).to_contain_text(j.text("الوقت المتبقي"))
             expect(summary).to_contain_text(j.text("الموعد المتوقع"))
-            expect(summary).to_contain_text(j.text("المهلة جارية"))
             page.locator(".sla-settings summary").click()
             expect(form.locator("input[name=minutes]")).to_have_value("120")
             page.locator(".sla-settings summary").click()
@@ -108,8 +111,9 @@ def test_case_continuity_from_the_user_interface(app, language, scenario):
                     dialog = page.get_by_role("dialog")
                     dialog.locator("input[name=reason]").fill("Waiting for retained evidence" if state == "paused" else "Evidence is available for review")
                     j.click("button", "حفظ", dialog)
+                    # The clock shown changes only after the change is stored: wait for it, then read what was stored.
+                    expect(page.locator(".sla-summary")).to_contain_text(j.text("المهلة معلقة" if state == "paused" else "المهلة جارية"), timeout=STATE_TIMEOUT)
                     assert workflow(j)["sla"]["status"] == state
-                    expect(page.locator(".sla-summary")).to_contain_text(j.text("المهلة معلقة" if state == "paused" else "المهلة جارية"))
                     if state == "paused":
                         first = workflow(j)["sla"]["elapsed_work_seconds"]
                         # An hour passes on the server's clock while the SLA is paused; no work time may accrue.
@@ -117,6 +121,9 @@ def test_case_continuity_from_the_user_interface(app, language, scenario):
                             assert abs(workflow(j)["sla"]["elapsed_work_seconds"] - first) < 0.01
             if scenario == "sla-analyst-permissions":
                 analyst.click("link", "الاستجابة")
+                # The analyst's tab has drawn the running clock before the absent controls are counted: a count of zero
+                # read before the tab is drawn proves nothing.
+                expect(analyst.page.locator(".sla-summary")).to_contain_text(analyst.text("المهلة جارية"), timeout=STATE_TIMEOUT)
                 expect(analyst.page.locator("input[name=minutes]")).to_have_count(0)
                 expect(analyst.page.get_by_role("button", name=analyst.text("إيقاف مهلة الاستجابة مؤقتًا"), exact=True)).to_have_count(0)
                 assert workflow(analyst)["sla"]["configured"]

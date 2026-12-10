@@ -196,3 +196,16 @@ def test_report_styles_keep_the_outline_columns_level_and_the_digest_inside_its_
     digest = re.search(r"^\.report-digest \{([^}]*)\}", css, re.M)[1]
     for declaration in ("text-align: start", "border: 0.75pt solid", "padding:", "font-size: 9pt", "overflow-wrap: anywhere"):
         assert declaration in digest, declaration
+
+
+def test_a_collections_sources_are_named_in_the_report_in_both_languages():
+    """A documented collection lists the sources it holds and the ones it lacks by their names, as the screen does; any
+    other list keeps its values as recorded."""
+    collection = {"artifacts": ["security_evtx", "collection_manifest"], "missing_artifacts": ["pcap_or_pcapng"], "tags": ["security_evtx"]}
+    arabic = [text for _, text in lines(collection)]
+    english = [text for _, text in lines(collection, language="en")]
+    assert any("سجل الأمان (EVTX)، بيان الجمع" in text for text in arabic), arabic
+    assert any("Security event log (EVTX), Collection manifest" in text for text in english), english
+    assert any(text.endswith(": Packet capture (PCAP or PCAPNG)") for text in english), english
+    assert any(text.endswith(": security_evtx") for text in arabic), arabic
+    assert not any("collection_manifest" in text or "pcap_or_pcapng" in text for text in arabic + english)

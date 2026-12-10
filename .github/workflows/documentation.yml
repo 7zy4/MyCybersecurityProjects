@@ -1,0 +1,35 @@
+name: Documentation
+
+# A push that changes only documentation skips the full gates (enterprise-quality.yml ignores those paths); this light
+# job still runs what documentation can break: every test marked `documentation` (the links, the release the README and
+# the changelog name, and the sentences other tests read from the guides) and the OpenAPI contract it publishes.
+on:
+  push:
+    branches:
+      - final
+    paths:
+      - '**.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  documentation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install --require-hashes -r requirements-dev.txt
+      - run: python -m pytest -q -m documentation tests
+      - run: python -m tools.generate_openapi
+      - run: git diff --exit-code docs/api/openapi.yaml

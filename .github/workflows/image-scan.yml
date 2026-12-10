@@ -1,0 +1,38 @@
+name: Image Scan
+
+# The main workflow runs on pushes and pull requests only, so a quiet repository would never hear of a finding published
+# after its last change; this builds the three images every week and runs the same report-only scan. GitHub stops a
+# scheduled workflow after 60 days without repository activity until it is enabled again.
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # Compose refuses to read the stack without the two keys; these exist only for this build and are never used.
+      - name: Generate throwaway keys for the build
+        run: |
+          python3 - <<'PY'
+          import os
+          import secrets
+
+          with open(os.environ["GITHUB_ENV"], "a") as environment:
+              for name in ("SOCIFY_SECRET_KEY", "SOCIFY_CREDENTIAL_KEY"):
+                  value = secrets.token_urlsafe(48)
+                  print(f"::add-mask::{value}")
+                  environment.write(f"{name}={value}\n")
+          PY
+      - run: docker compose build
+      - uses: ./.github/actions/image-scan

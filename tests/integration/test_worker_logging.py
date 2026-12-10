@@ -91,3 +91,40 @@ def test_failed_analysis_job_logs_the_error_code_not_the_exception_text(autopsy_
     assert len(lines) == 1, lines
     assert lines[0].startswith(f"autopsy_job_finished job_id={job_id} kind=sample case_id={autopsy_case} state=failed error_code=LOCAL_RENDER_FAILED attempt=1")
     _assert_private_values_absent(caplog)
+
+
+def test_a_failing_deadline_sweep_never_keeps_the_worker_from_its_jobs(autopsy_case, app, client, caplog, monkeypatch):
+    from scripts import run_autopsy_worker
+
+    job_id = _queue_sample_analysis(client, autopsy_case)
+    monkeypatch.setattr(autopsy_worker, "compute_sample", lambda payload: {"sha256": payload["sha256"], "execution": "never executed", "verdict": "clean"})
+
+    def broken_sweep():
+        raise RuntimeError(EXCEPTION_TEXT)
+
+    monkeypatch.setattr(run_autopsy_worker, "check_sla_deadlines", broken_sweep)
+    monkeypatch.setattr(run_autopsy_worker, "SLA_CHECK_SECONDS", 0)
+    with caplog.at_level(logging.INFO):
+        run_autopsy_worker.serve(app, "sweep-failure-test", 0.1, once=True)
+    lines = _worker_lines(caplog)
+    assert lines[0] == "deadline_sweep_failed error_type=RuntimeError", lines
+    assert lines[1].startswith(f"autopsy_job_finished job_id={job_id} kind=sample case_id={autopsy_case} state=completed"), lines
+    _assert_private_values_absent(caplog)
+
+
+def test_a_failing_containment_sync_never_keeps_the_worker_from_its_jobs(autopsy_case, app, client, caplog, monkeypatch):
+    from scripts import run_autopsy_worker
+
+    job_id = _queue_sample_analysis(client, autopsy_case)
+    monkeypatch.setattr(autopsy_worker, "compute_sample", lambda payload: {"sha256": payload["sha256"], "execution": "never executed", "verdict": "clean"})
+
+    def broken_sync():
+        raise RuntimeError(EXCEPTION_TEXT)
+
+    monkeypatch.setattr(run_autopsy_worker, "sync_all_teams", broken_sync)
+    with caplog.at_level(logging.INFO):
+        run_autopsy_worker.serve(app, "containment-sync-failure-test", 0.1, once=True)
+    lines = _worker_lines(caplog)
+    assert "containment_sync_failed error_type=RuntimeError" in lines, lines
+    assert lines[-1].startswith(f"autopsy_job_finished job_id={job_id} kind=sample case_id={autopsy_case} state=completed"), lines
+    _assert_private_values_absent(caplog)

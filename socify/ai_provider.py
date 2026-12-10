@@ -36,11 +36,15 @@ class ProviderError(Exception):
 
 
 def status(config: dict[str, Any]) -> dict[str, Any]:
-    """What the team can see about the provider: its kind and model, and the endpoint host only."""
+    """What the team can see about the provider: its kind and model, the endpoint host only, and whether the operator
+    allows an endpoint outside the internal network (SOCIFY_AI_ALLOW_REMOTE). Whether the configured address is in fact
+    remote is known only when a run resolves it; the setting is what decides whether evidence may leave, so the panel
+    calls the model local only while the setting is off."""
     provider = config.get("AI_PROVIDER", "off")
     host = urlsplit(str(config.get("AI_ENDPOINT") or "")).hostname if provider == "local" else None
     model = (config.get("AI_MODEL") or None) if provider == "local" else None
-    return {"provider": provider, "model": model, "endpoint_host": host, "available": provider != "off"}
+    remote_allowed = provider == "local" and bool(config.get("AI_ALLOW_REMOTE"))
+    return {"provider": provider, "model": model, "endpoint_host": host, "available": provider != "off", "remote_allowed": remote_allowed}
 
 
 def run(config: dict[str, Any], pack: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -167,7 +171,7 @@ def _local(config: dict[str, Any], pack: dict[str, Any]) -> dict[str, Any]:
     try:
         content = json.loads(payload)["choices"][0]["message"]["content"]
         return parse_json_object(content)
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError) as exc:  # RecursionError: nesting too deep to parse
         raise ProviderError("AI_RESPONSE_INVALID") from exc
 
 
@@ -206,7 +210,7 @@ PATTERN_NAMES = {
     "ransomware_sabotage": ("فدية أو تخريب", "ransomware or sabotage"),
     "phishing_bec": ("تصيد أو انتحال بريد", "phishing or email compromise"),
     "data_exfiltration": ("تسريب بيانات أو اتصال تحكم", "data exfiltration or command and control"),
-    "unauthorized_access": ("وصول غير مصرح أو تخمين كلمات مرور", "unauthorised access or password guessing"),
+    "unauthorized_access": ("وصول غير مصرح أو تخمين كلمات مرور", "unauthorized access or password guessing"),
     "web_application_attack": ("هجوم على تطبيق ويب", "web application attack"),
     "malware_execution": ("تشغيل برمجية خبيثة", "malware execution"),
     "policy_violation_recon": ("استطلاع أو مخالفة سياسة", "reconnaissance or policy violation"),
@@ -300,7 +304,7 @@ def offline_triage(pack: dict[str, Any]) -> dict[str, Any]:
         findings.append(
             {
                 "ar": "يذكر التنبيه نشاطًا مصرحًا أو مجدولًا؛ تحقق من السجل المرجعي.",
-                "en": "The alert mentions authorised or scheduled activity; check the reference record.",
+                "en": "The alert mentions authorized or scheduled activity; check the reference record.",
                 "citations": benign[:4],
             }
         )

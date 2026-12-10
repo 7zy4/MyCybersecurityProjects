@@ -43,6 +43,24 @@ def _overview(client, app, setup):
 # Command view ---------------------------------------------------------------------------------------------------------
 
 
+def test_a_manager_grant_held_without_the_required_mfa_shows_nothing_of_the_client(app, client, mssp_setup, database, user_ids):
+    # The provider member's own role manages nothing, so their session is not held; the grant is a manager's.
+    assert _grant(client, app, mssp_setup, role="soc_manager").status_code == 201
+    _case(database, "CASE-HELD-GRANT", "critical", user_ids["analyst"])
+    app.config.update(REQUIRE_MFA_FOR_MANAGERS=True)
+    item = _overview(client, app, mssp_setup)
+    assert item == {"workspace_id": 1, "name": item["name"], "role": "soc_manager", "case_access": "none", "restriction": "mfa_enrolment"}
+    assert "CASE-HELD-GRANT" not in json.dumps(item)
+    # No read happened, so the client team is not told of one.
+    assert not database.execute("SELECT 1 FROM security_audit_logs WHERE action = 'overview' AND workspace_id = 1").fetchone()
+    # Once the home account has MFA, the overview opens as the switch does.
+    database.execute(
+        "INSERT INTO mfa_enrollments(user_id, secret_ciphertext, enabled, updated_at) VALUES (?, 'x', 1, '2026-11-22T00:00:00Z')", (mssp_setup["analyst"],)
+    )
+    opened = _overview(client, app, mssp_setup)
+    assert opened["case_access"] != "none" and opened["open_cases"] >= 1 and "restriction" not in opened
+
+
 @pytest.mark.parametrize("role", ["l1_analyst", "l2_responder", "investigator"])
 def test_a_scoped_delegate_counts_only_the_client_cases_it_is_a_member_of(app, client, mssp_setup, database, user_ids, role):
     assert _grant(client, app, mssp_setup, role=role).status_code == 201
@@ -79,9 +97,33 @@ def test_a_delegated_manager_sees_every_open_client_case(app, client, mssp_setup
         "SELECT COUNT(*) FROM incident_cases WHERE workspace_id = 1 AND archived_at IS NULL AND status NOT IN ('closed', 'cancelled', 'false_positive')"
     ).fetchone()[0]
     item = _overview(client, app, mssp_setup)
-    assert item["case_access"] == "team" and item["open_cases"] == min(open_cases, 500)
+    assert item["case_access"] == "team" and item["open_cases"] == open_cases
     # Newest first: the case just opened leads the critical and high list.
     assert item["top_cases"][0]["reference"] == "CASE-TEAM-1"
+
+
+def test_the_command_view_counts_every_open_case_and_never_a_paused_clock_as_overdue(app, client, mssp_setup, database, user_ids):
+    assert _grant(client, app, mssp_setup, role="soc_manager").status_code == 201
+    paused = _case(database, "CASE-PAUSED", "high", user_ids["analyst"])
+    late = _case(database, "CASE-LATE", "high", user_ids["analyst"])
+    database.execute("UPDATE incident_cases SET sla_due_at = '2026-01-01T00:00:00Z', sla_paused_at = '2025-12-31T00:00:00Z' WHERE id = ?", (paused,))
+    database.execute("UPDATE incident_cases SET sla_due_at = '2026-01-01T00:00:00Z', sla_paused_at = NULL WHERE id = ?", (late,))
+    database.execute("UPDATE incident_cases SET sla_due_at = '2999-01-01T00:00:00Z' WHERE workspace_id = 1 AND id NOT IN (?, ?)", (paused, late))
+    item = _overview(client, app, mssp_setup)
+    assert item["response_overdue"] == 1 and item["truncated"] is False
+    # More open cases than the 500 read for the regulatory deadlines: the counts still cover all of them, and say so.
+    database.execute(
+        """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+        INSERT INTO incident_cases(reference, workspace_id, title, title_en, case_type, severity, priority, status, creator, assignee, created_at, updated_at, version)
+        SELECT 'CASE-BULK-' || i, 1, 'قضية', 'Case', 'incident', 'low', 'low', 'open', ?, ?, '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z', 1 FROM n""",
+        (user_ids["analyst"], user_ids["analyst"]),
+    )
+    open_cases = database.execute(
+        "SELECT COUNT(*) FROM incident_cases WHERE workspace_id = 1 AND archived_at IS NULL AND status NOT IN ('closed', 'cancelled', 'false_positive')"
+    ).fetchone()[0]
+    item = _overview(client, app, mssp_setup)
+    assert open_cases > 500 and item["open_cases"] == open_cases and item["truncated"] is True
+    assert item["high_cases"] >= 2 and item["response_overdue"] == 1
 
 
 # Step-up for a linked manager -------------------------------------------------------------------------------------------
@@ -89,7 +131,9 @@ def test_a_delegated_manager_sees_every_open_client_case(app, client, mssp_setup
 
 @pytest.fixture
 def connectors_on(app, tmp_path):
-    app.config.update(CONTAINMENT_CONNECTORS={"edge-fw": {"kind": "webhook", "actions": ALL_ACTIONS}}, OUTBOX_DATABASE=str(tmp_path / "outbox.db"))
+    # Bound to the client team: with the provider's team the server has two, and an unbound connector is offered to none.
+    connector = {"kind": "webhook", "actions": ALL_ACTIONS, "teams": frozenset({1})}
+    app.config.update(CONTAINMENT_CONNECTORS={"edge-fw": connector}, OUTBOX_DATABASE=str(tmp_path / "outbox.db"))
     return app
 
 
@@ -119,7 +163,7 @@ def test_a_linked_manager_approves_a_critical_action_with_their_home_password(ap
     _sign_in(client, app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
     assert client.post("/api/mssp/switch", json={"workspace_id": 1}).status_code == 200
     wrong = client.post(f"/api/containment/{action_id}/decision", json={"decision": "approve", "current_password": "Not-the-password-2026!"})
-    assert wrong.status_code == 403 and wrong.json["error"]["code"] == "REAUTHENTICATION_REQUIRED"
+    assert wrong.status_code == 403 and wrong.json["error"]["code"] == "REAUTHENTICATION_FAILED"
     # The failure counts against the home account, the one whose password was tried; the session goes on.
     with app.test_request_context():
         from socify.auth import _account_failures, _reauthentication_identity
@@ -209,3 +253,17 @@ def test_a_job_queued_through_a_linked_account_stops_when_its_owner_or_grant_end
         assert job_authorized(job) is True and mssp.grant_active(delegate, mssp_setup["analyst"])
         get_db().execute("UPDATE tenant_grants SET revoked_at = '2026-11-30T00:00:00Z' WHERE delegate_user_id = ?", (delegate,))
         assert job_authorized(job) is False and not mssp.grant_active(delegate, mssp_setup["analyst"])
+
+
+def test_a_linked_manager_cannot_change_the_teams_connectors(app, client, login_as, connectors_on, mssp_setup, database):
+    login_as("soc_manager")
+    assert client.put("/api/containment/connectors/edge-fw", json={"enabled": True, "dry_run": True}).status_code == 200
+    assert _grant(client, app, mssp_setup, role="soc_manager").status_code == 201
+    _sign_in(client, app, mssp_setup["analyst"], mssp_setup["provider"], "l2_responder")
+    assert client.post("/api/mssp/switch", json={"workspace_id": 1}).status_code == 200
+    # A connector setting outlives the grant: switching it off, or live with the right home password, is the team's own call.
+    for settings in ({"enabled": False, "dry_run": True}, {"enabled": True, "dry_run": False, "current_password": PASSWORD}):
+        refused = client.put("/api/containment/connectors/edge-fw", json=settings)
+        assert refused.status_code == 403 and refused.json["error"]["code"] == "DELEGATE_ACCOUNT_MANAGED", settings
+    row = database.execute("SELECT enabled, dry_run FROM containment_settings WHERE workspace_id = 1 AND connector = 'edge-fw'").fetchone()
+    assert tuple(row) == (1, 1)

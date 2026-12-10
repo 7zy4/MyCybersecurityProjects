@@ -1,0 +1,14 @@
+# The test images built behind a proxy that re-signs TLS: the twin of docker-compose.build-ca.yml for
+# docker-compose.test.yml. scripts/run_tests_docker.sh and .ps1 add it themselves when SOCIFY_BUILD_CA names the CA
+# bundle, and leave it out when it is unset; it is not meant to be named by hand.
+services:
+  analysis:
+    build:
+      secrets: [build_ca]
+  tests:
+    build:
+      secrets: [build_ca]
+
+secrets:
+  build_ca:
+    file: ${SOCIFY_BUILD_CA:?set SOCIFY_BUILD_CA to the path of the CA bundle}

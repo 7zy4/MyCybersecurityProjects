@@ -2,7 +2,7 @@ import sqlite3
 
 import pytest
 
-from tests.conftest import issue_session
+from tests.conftest import issue_session, refusal
 
 
 def test_case_first_context_membership_and_routes(autopsy_case, app, client, database, login_as):
@@ -10,41 +10,71 @@ def test_case_first_context_membership_and_routes(autopsy_case, app, client, dat
     assert case["context"]["objective"] == "Establish impact from retained evidence"
     assert case["members"][0]["user_id"] == case["creator"]
     assert client.get("/api/cases").json["total"] >= 1
+    # Retired routes are unknown to the router: its 404, the JSON error under /api and the page elsewhere.
     for path in ["/api/events", "/api/dashboard", "/dashboard", "/events"]:
         assert client.get(path).status_code == 404
     assert client.get("/health/ready").status_code == 200
     assert "SOCify" in client.get("/cases").text
-    assert (
-        client.post("/api/auth/register", json={"name": "Public User", "email": "public@example.test", "password": "Demo-Safe-Password-2026!"}).status_code
-        == 403
+    assert refusal(client.post("/api/auth/register", json={"name": "Public User", "email": "public@example.test", "password": "Demo-Safe-Password-2026!"})) == (
+        403,
+        "REGISTRATION_DISABLED",
     )
-    assert client.post("/api/auth/register", json={"invitation_token": "", "email": "empty@example.test"}).status_code == 403
+    assert refusal(client.post("/api/auth/register", json={"invitation_token": "", "email": "empty@example.test"})) == (403, "REGISTRATION_DISABLED")
     login_as("auditor")
-    assert client.get(f"/api/cases/{autopsy_case}").status_code == 404
+    assert refusal(client.get(f"/api/cases/{autopsy_case}")) == (404, "CASE_NOT_FOUND")
     assert client.get(f"/cases/{autopsy_case}").status_code == 404
     assert not any(row["id"] == autopsy_case for row in client.get("/api/incidents").json["items"])
     login_as("soc_manager")
     assert client.get(f"/api/cases/{autopsy_case}").status_code == 200
 
 
-@pytest.mark.parametrize("change", [{"objective": ""}, {"reason": []}, {"classification": []}, {"title": "\ud800"}, {"unknown": 1}, {"is_admin": True}])
-def test_case_creation_rejects_invalid_or_unknown_fields(autopsy_case, client, change):
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({"objective": ""}, "CASE_PURPOSE_REQUIRED"),
+        ({"reason": []}, "CASE_PURPOSE_REQUIRED"),
+        ({"classification": []}, "INVALID_CLASSIFICATION"),
+        ({"title": "\ud800"}, "INVALID_TEXT_ENCODING"),
+        ({"unknown": 1}, "UNKNOWN_FIELDS"),
+        ({"is_admin": True}, "UNKNOWN_FIELDS"),
+    ],
+)
+def test_case_creation_rejects_invalid_or_unknown_fields(autopsy_case, client, change, code):
     body = {"title": "Valid case title", "reason": "alert_review", "objective": "Verify incident impact", **change}
-    assert client.post("/api/cases", json=body).status_code == 422
+    assert refusal(client.post("/api/cases", json=body)) == (422, code)
 
 
 def test_case_context_optimistic_version_and_legal_hold(autopsy_case, client, database, login_as):
     path = f"/api/cases/{autopsy_case}"
     version = client.get(path).json["version"]
     assert client.patch(path + "/context", json={"version": version, "attack_outcome": "blocked"}).status_code == 200
-    assert client.patch(path + "/context", json={"version": version, "attack_outcome": "successful"}).status_code == 409
+    assert refusal(client.patch(path + "/context", json={"version": version, "attack_outcome": "successful"})) == (409, "CASE_VERSION_CONFLICT")
     current = client.get(path).json
     assert current["context"]["attack_outcome"] == "blocked"
-    assert client.patch(path + "/context", json={"version": current["version"], "legal_hold": True}).status_code == 422
+    assert refusal(client.patch(path + "/context", json={"version": current["version"], "legal_hold": True})) == (422, "INVALID_CASE_CONTEXT")
     login_as("soc_manager")
     assert client.patch(path + "/context", json={"version": current["version"], "legal_hold": True}).status_code == 200
     assert database.execute("SELECT legal_hold FROM autopsy_case_context WHERE case_id = ?", (autopsy_case,)).fetchone()[0] == 1
-    assert client.patch(path + "/context", json={"unknown": "ignored"}).status_code == 422
+    assert refusal(client.patch(path + "/context", json={"unknown": "ignored"})) == (422, "UNKNOWN_FIELDS")
+
+
+def test_only_a_manager_lifts_the_restricted_classification(autopsy_case, client, database, login_as):
+    path = f"/api/cases/{autopsy_case}"
+
+    def classify(value):
+        return client.patch(path + "/context", json={"version": client.get(path).json["version"], "classification": value})
+
+    # A member may tighten the classification, and change anything else while it stays restricted.
+    assert classify("restricted").status_code == 200
+    assert client.patch(path + "/context", json={"version": client.get(path).json["version"], "attack_outcome": "blocked"}).status_code == 200
+    for lower in ("confidential", "internal"):
+        refused = classify(lower)
+        assert refused.status_code == 422 and refused.json["error"]["code"] == "INVALID_CASE_CONTEXT"
+    assert database.execute("SELECT classification FROM autopsy_case_context WHERE case_id = ?", (autopsy_case,)).fetchone()[0] == "restricted"
+    login_as("soc_manager")
+    assert classify("confidential").status_code == 200
+    login_as("analyst")
+    assert classify("internal").status_code == 200
 
 
 @pytest.mark.parametrize(
@@ -83,7 +113,7 @@ def test_structured_records_are_versioned_and_traceable(autopsy_case, client, da
     listed = client.get(path + f"?kind={kind}").json["items"]
     assert listed[0]["id"] == item["id"]
     assert client.patch(path + f"/{item['id']}", json={"version": 1, "payload": payload}).status_code == 200
-    assert client.patch(path + f"/{item['id']}", json={"version": 1, "payload": payload}).status_code == 409
+    assert refusal(client.patch(path + f"/{item['id']}", json={"version": 1, "payload": payload})) == (409, "RECORD_VERSION_CONFLICT")
     assert database.execute("SELECT COUNT(*) FROM autopsy_record_revisions WHERE record_id = ?", (item["id"],)).fetchone()[0] == 2
     custody = client.get(f"/api/cases/{autopsy_case}/custody").json
     assert custody["integrity_valid"] is True
@@ -93,25 +123,29 @@ def test_structured_records_are_versioned_and_traceable(autopsy_case, client, da
 
 
 @pytest.mark.parametrize(
-    "kind,payload",
+    ("kind", "payload", "code"),
     [
-        ("indicator", {"type": "ip", "value": "not-an-ip", "classification": "observable", "source": "test"}),
-        ("indicator", {"type": "sha256", "value": "bad", "classification": "observable", "source": "test"}),
-        ("indicator", {"type": "domain", "value": "bad..domain", "classification": "observable", "source": "test"}),
-        ("indicator", {"type": "url", "value": "file:///etc/passwd", "classification": "observable", "source": "test"}),
-        ("indicator", {"type": "email", "value": "invalid", "classification": "observable", "source": "test"}),
-        ("indicator", {"type": "ip", "value": "192.0.2.1", "classification": "ioc", "source": "test"}),
-        ("timeline", {"title": "No zone", "event_time": "2026-10-24T12:00:00", "category": "observed", "source": "test"}),
-        ("response", {"title": "Unsupported success", "phase": "containment", "status": "succeeded", "details": "No evidence"}),
-        ("asset", {"name": "x", "type": "workstation", "role": "defender", "is_admin": True}),
-        ("root_cause", {"category": "unknown", "conclusion": "Unknown", "whys": [{"question": "Why?", "answer": "Unknown", "execute": "denied"}]}),
-        ("hypothesis", {"title": "Invalid confidence", "statement": "test", "assessment": "open", "confidence": True}),
-        ("unknown", {}),
+        ("indicator", {"type": "ip", "value": "not-an-ip", "classification": "observable", "source": "test"}, "INVALID_RECORD"),
+        ("indicator", {"type": "sha256", "value": "bad", "classification": "observable", "source": "test"}, "INVALID_RECORD"),
+        ("indicator", {"type": "domain", "value": "bad..domain", "classification": "observable", "source": "test"}, "INVALID_RECORD"),
+        ("indicator", {"type": "url", "value": "file:///etc/passwd", "classification": "observable", "source": "test"}, "INVALID_RECORD"),
+        ("indicator", {"type": "email", "value": "invalid", "classification": "observable", "source": "test"}, "INVALID_RECORD"),
+        ("indicator", {"type": "ip", "value": "192.0.2.1", "classification": "ioc", "source": "test"}, "INVALID_RECORD"),
+        ("timeline", {"title": "No zone", "event_time": "2026-10-24T12:00:00", "category": "observed", "source": "test"}, "INVALID_RECORD"),
+        ("response", {"title": "Unsupported success", "phase": "containment", "status": "succeeded", "details": "No evidence"}, "INVALID_RECORD"),
+        ("asset", {"name": "x", "type": "workstation", "role": "defender", "is_admin": True}, "UNKNOWN_FIELDS"),
+        (
+            "root_cause",
+            {"category": "unknown", "conclusion": "Unknown", "whys": [{"question": "Why?", "answer": "Unknown", "execute": "denied"}]},
+            "INVALID_RECORD",
+        ),
+        ("hypothesis", {"title": "Invalid confidence", "statement": "test", "assessment": "open", "confidence": True}, "INVALID_RECORD"),
+        ("unknown", {}, "INVALID_RECORD"),
     ],
 )
-def test_structured_input_validation(autopsy_case, client, kind, payload):
+def test_structured_input_validation(autopsy_case, client, kind, payload, code):
     response = client.post(f"/api/cases/{autopsy_case}/records/{kind}", json=payload)
-    assert response.status_code == 422, response.json
+    assert refusal(response) == (422, code), response.json
 
 
 def test_private_record_and_case_membership(autopsy_case, client, login_as, user_ids):
@@ -124,7 +158,7 @@ def test_private_record_and_case_membership(autopsy_case, client, login_as, user
     login_as("auditor")
     assert client.get(f"/api/cases/{autopsy_case}").status_code == 200
     assert client.get(f"/api/cases/{autopsy_case}/records?kind=war_room").json["items"] == []
-    assert client.post(f"/api/cases/{autopsy_case}/records/asset", json={}).status_code == 403
+    assert refusal(client.post(f"/api/cases/{autopsy_case}/records/asset", json={})) == (403, "PERMISSION_DENIED")
 
 
 def test_recipient_acknowledges_escalation_with_separate_response(autopsy_case, client, database, user_ids):
@@ -136,7 +170,7 @@ def test_recipient_acknowledges_escalation_with_separate_response(autopsy_case, 
     created = client.post(f"/api/cases/{autopsy_case}/records/escalation", json=body)
     assert created.status_code == 201
     path = f"/api/cases/{autopsy_case}/records/{created.json['id']}"
-    assert client.patch(path, json={"version": 1, "payload": {**body, "status": "acknowledged"}}).status_code == 403
+    assert refusal(client.patch(path, json={"version": 1, "payload": {**body, "status": "acknowledged"}})) == (403, "PERMISSION_DENIED")
     with client.session_transaction() as state:
         state["user_id"] = recipient
         state["session_id"] = issue_session(client.application, recipient)

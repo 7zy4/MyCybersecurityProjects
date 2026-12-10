@@ -200,3 +200,33 @@ def test_a_capsule_member_is_read_within_its_declared_size_and_the_archive_budge
         entry.file_size = 1024
         with pytest.raises((ValidationError, zipfile.BadZipFile)):
             autopsy_capsules._read_bounded(archive, entry, [len(payload)])
+
+
+def _damaged_deflate(content):
+    """The capsule written again with data.json compressed, and the first byte of its compressed stream changed to a
+    block type deflate reserves: reading it raises zlib.error, which zipfile does not turn into one of its own errors."""
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as archive:
+        for path, value in files.items():
+            archive.writestr(path, value, zipfile.ZIP_DEFLATED if path == "data.json" else zipfile.ZIP_STORED)
+    rebuilt = bytearray(output.getvalue())
+    with zipfile.ZipFile(io.BytesIO(bytes(rebuilt))) as archive:
+        offset = archive.getinfo("data.json").header_offset
+    name_size, extra_size = struct.unpack_from("<2H", rebuilt, offset + 26)
+    rebuilt[offset + 30 + name_size + extra_size] = 0b111  # final block, block type 3 (reserved)
+    return bytes(rebuilt)
+
+
+def test_a_capsule_whose_compressed_member_is_damaged_is_refused_as_damaged(autopsy_case, client, login_as, database):
+    login_as("soc_manager")
+    damaged = _damaged_deflate(client.get(f"/api/cases/{autopsy_case}/capsule").data)
+    before = database.execute("SELECT COUNT(*) FROM incident_cases").fetchone()[0]
+    response = client.post("/api/cases/import-capsule", data={"file": (io.BytesIO(damaged), "damaged.zip")})
+    assert response.status_code == 422 and response.json["error"]["code"] == "INVALID_CAPSULE", response.get_data(as_text=True)
+    assert response.json["error"]["message"] == "حزمة ZIP غير صالحة أو تالفة"
+    assert database.execute("SELECT COUNT(*) FROM incident_cases").fetchone()[0] == before
+    # The stored copy of an imported archive is read one member at a time, with the same refusal.
+    with pytest.raises(ValueError, match="حزمة ZIP غير صالحة أو تالفة"):
+        autopsy_capsules._stored_member(damaged, "data.json")

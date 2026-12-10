@@ -18,3 +18,17 @@ function receiveInvitation() {
 }
 receiveInvitation();
 window.addEventListener("hashchange", receiveInvitation);
+
+// The rule's upper bound is the hash function's 72 bytes (72 Latin letters, 36 Arabic ones), not the field's 128
+// characters: the field takes 128 so a pasted password is never cut short (the sign-in field takes as much). Past 72 bytes
+// the browser says so at once, in the server's own words, and the form is not sent.
+const passwordField = document.getElementById("password");
+if (passwordField) {
+  passwordField.addEventListener("input", () => {
+    const over = new TextEncoder().encode(passwordField.value).length > 72;
+    const wasOver = passwordField.getAttribute("aria-invalid") === "true";
+    passwordField.setCustomValidity(over ? SOCifyLocale.text("يجب ألا تتجاوز كلمة المرور 72 بايت بترميز UTF-8") : "");
+    if (over) passwordField.setAttribute("aria-invalid", "true"); else passwordField.removeAttribute("aria-invalid");
+    if (over && !wasOver) passwordField.reportValidity();
+  });
+}

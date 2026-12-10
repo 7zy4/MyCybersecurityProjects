@@ -117,13 +117,16 @@ def test_parser_resource_budgets_and_auto_detection(app):
     assert _depth(nested) > 20
     with app.app_context():
         for filename, content, fmt, error in [
-            ("large.json", b"x" * (app.config["MAX_CONTENT_LENGTH"] + 1), "json", "limit"),
-            ("nested.json", json.dumps(nested).encode(), "json", "nesting"),
+            ("large.json", b"x" * (app.config["MAX_CONTENT_LENGTH"] + 1), "json", "حد الرفع"),
             ("line.jsonl", b"x" * 1048577, "jsonl", "1 MiB"),
         ]:
             with pytest.raises(ValueError, match=error):
                 _, records = parse_records(filename, content, fmt, "lab")
                 list(records)
+        # A record nested past the limit is one rejected row, not the end of the file.
+        _, records = parse_records("nested.json", json.dumps(nested).encode(), "json", "lab")
+        (refused,) = list(records)
+        assert "تداخل JSON" in refused["__parse_error"]
     assert _detect_format("events.evtx", b"ElfFile\x00") == "evtx"
     assert _detect_format("events.evtx", b'{"event_type":"test"}') == "json"
     assert _detect_format("unknown", b"") == "syslog"

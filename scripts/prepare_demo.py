@@ -8,8 +8,11 @@ import io
 import json
 import os
 import secrets
+import time
+from collections.abc import Callable
 from datetime import timedelta
 from email.message import EmailMessage
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -21,14 +24,33 @@ from socify.seeding import _seed_rules, _user
 from socify.timeutils import iso_now, utc_now
 
 # Each demo account carries an Arabic and an English display name; the interface shows the one for its language.
-# Each name carries the person's job title from the Saudi Cybersecurity Workforce Framework (socify.roles).
+# Each name carries the person's job title from the Saudi Cybersecurity Workforce Framework (socify.roles). The team
+# administrator is there so the demo shows team administration (members, roles, invitations, MFA unlock and reset),
+# which no other role may use; the manager stays a manager, as the role switch is there to show.
 TEAM = [
+    ("admin", "خالد - أخصائي البنية التحتية للأمن السيبراني", "Khalid - Cybersecurity Infrastructure Specialist", "admin"),
     ("manager", "نورة - مديرة الأمن السيبراني", "Noura - Cybersecurity Manager", "soc_manager"),
     ("analyst", "عمر - محلل دفاع الأمن السيبراني", "Omar - Cybersecurity Defense Analyst", "l1_analyst"),
     ("responder", "ريم - أخصائية استجابة للحوادث السيبرانية", "Reem - Cybersecurity Incident Responder", "l2_responder"),
     ("reviewer", "سلمان - أخصائي الالتزام في الأمن السيبراني", "Salman - Cybersecurity Compliance Officer", "reviewer"),
 ]
 MARKER = b"SOCIFY-DEMO-INVOICE\nInert synthetic evidence, never executable.\nhttps://invoice-update.test/review\n198.51.100.42\n"
+# How long one job may take to finish, retries included, before the demo is declared not ready.
+JOB_BUDGET_SECONDS = 300
+FINISHED = frozenset({"completed", "failed", "cancelled"})
+
+
+def finish_job(run_once: Callable[[], object], state: Callable[[], str], budget: float = JOB_BUDGET_SECONDS, sleep=time.sleep) -> str:
+    """Run the case worker until the job is finished and return its last state. The isolated analysis service answers
+    one request at a time: a job that finds it busy is queued again a few seconds later (socify.autopsy_worker), so
+    one pass of the worker is not always enough on a busy machine."""
+    deadline = time.monotonic() + budget
+    while True:
+        run_once()
+        current = state()
+        if current in FINISHED or time.monotonic() >= deadline:
+            return current
+        sleep(1.0)
 
 
 def provision(directory: Path):
@@ -46,6 +68,9 @@ def provision(directory: Path):
             "DATABASE": str(directory / "socify.db"),
             "ENV_NAME": "development",
             "DEMO_MODE": True,
+            # The synthetic demo's accounts sign in with the passwords saved in accounts.json; the server-wide MFA requirement is
+            # for real deployments and stays off in this development-only demo whatever the environment says.
+            "REQUIRE_MFA_FOR_MANAGERS": False,
             # The demo includes an intake awaiting manager approval.
             "REQUIRE_CASE_APPROVAL": True,
             "SECRET_KEY": keys["SOCIFY_SECRET_KEY"],
@@ -62,7 +87,10 @@ def provision(directory: Path):
             identifier = _user(db, email, name, role, "مركز العمليات الأمنية", password, name_en=name_en, team_en="Security Operations Center")
             db.execute("INSERT INTO demo_accounts(user_id) VALUES (?)", (identifier,))
             users.append({"id": identifier, "email": email, "name": name, "role": role, "password": password})
-        _seed_rules(db, users[0]["id"])
+        # Each account by its handle: the steps below act as the administrator, the manager and the analyst.
+        people = {handle: user for (handle, *_rest), user in zip(TEAM, users, strict=True)}
+        administrator, manager, analyst, responder, reviewer = (people[handle] for handle in ("admin", "manager", "analyst", "responder", "reviewer"))
+        _seed_rules(db, manager["id"])
     credentials = directory / "accounts.json"
     credentials.write_text(json.dumps(users, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     credentials.chmod(0o600)
@@ -76,7 +104,17 @@ def provision(directory: Path):
             raise RuntimeError(f"Synthetic setup failed at {method} {path}: {response.status_code} {error.get('code')}: {error.get('message')}")
         return response.json
 
-    call("/api/auth/login", "POST", {"email": users[0]["email"], "password": users[0]["password"]})
+    def worker_pass(identity):
+        with app.app_context():
+            run_autopsy_worker_once(identity)
+
+    def job_state(job_id) -> str:
+        return call(base + f"/jobs/{job_id}")["state"]
+
+    def sign_in(person):
+        call("/api/auth/login", "POST", {"email": person["email"], "password": person["password"]})
+
+    sign_in(manager)
     expires = (utc_now() + timedelta(days=365)).isoformat().replace("+00:00", "Z")
     feed = call(
         "/api/autopsy/intelligence",
@@ -126,6 +164,9 @@ def provision(directory: Path):
         ("مراجعة نسخ احتياطي مستقلة - نطاق المدير", "Independent backup review - manager scope"),
     ]
     for index, (title, title_en) in enumerate(titles):
+        # The mail gateway request comes from the analyst who found it, and waits for the manager's decision.
+        if index == 2:
+            sign_in(analyst)
         case = call(
             "/api/cases",
             "POST",
@@ -135,21 +176,32 @@ def provision(directory: Path):
                 "reason": "user_report" if index == 0 else "alert_review",
                 "objective": "ربط البريد وسجلات الشبكة والجهاز وتحديد الأثر والاستجابة اعتمادًا على الأدلة المحفوظة",
                 "severity": "high" if index < 2 else "low",
-                "assignee": users[1]["id"] if index < 3 else users[0]["id"],
+                "assignee": analyst["id"] if index < 3 else manager["id"],
                 "classification": "confidential",
             },
         )
         cases.append(case["id"])
         if index == 2:
+            sign_in(manager)
+    # Nobody approves their own request while the team has another manager or administrator (socify.autopsy_workspace):
+    # the team administrator approves the manager's three.
+    sign_in(administrator)
+    for index, case_id in enumerate(cases):
+        if index != 2:
+            call(f"/api/cases/{case_id}/approval", "POST", {"decision": "approved", "version": 1, "reason": "النطاق معتمد؛ يمكن بدء التحقيق"})
+    sign_in(manager)
+    for index, case_id in enumerate(cases):
+        if index == 2:
             continue
-        call(f"/api/cases/{case['id']}/approval", "POST", {"decision": "approved", "version": 1, "reason": "النطاق معتمد؛ يمكن بدء التحقيق"})
-        call("/api/investigation-selection", "POST", {"case_ids": [case["id"]]})
+        call("/api/investigation-selection", "POST", {"case_ids": [case_id]})
         if index < 2:
-            for user in users[1:]:
+            # The analyst the case is assigned to already holds it as its owner; the responder and the reviewer join it.
+            # Giving the owner another responsibility is refused until the case is handed to someone else.
+            for user in (responder, reviewer):
                 call(
-                    f"/api/cases/{case['id']}/members",
+                    f"/api/cases/{case_id}/members",
                     "POST",
-                    {"user_id": user["id"], "responsibility": "reviewer" if user["role"] == "reviewer" else "l2" if user["role"] == "l2_responder" else "l1"},
+                    {"user_id": user["id"], "responsibility": "reviewer" if user["role"] == "reviewer" else "l2"},
                 )
     call(
         f"/api/cases/{cases[0]}/relationships",
@@ -247,7 +299,7 @@ def provision(directory: Path):
         {
             "job_id": import_jobs[0],
             "case_id": cases[0],
-            "assignee": users[1]["id"],
+            "assignee": analyst["id"],
             "instructions": "ابحث عن 198.51.100.42 والرابط invoice-update.test واربط النتائج بالبريد",
         },
     )
@@ -357,6 +409,19 @@ def provision(directory: Path):
             "reason": "رسالة تصيد مدعومة بسجل البوابة المحفوظ",
         },
     )
+    # The log the investigation turns on, bookmarked for the team: the case timeline's chart marks it above its minute.
+    call(
+        base + "/records/bookmark",
+        "POST",
+        {
+            "event_id": event_ids[events[1]["title"]],
+            "title": "فتح رابط الفاتورة من رسالة التصيد",
+            "color": "orange",
+            "tags": ["INV-042"],
+            "notes": "أول تفاعل للمستخدم مع الرسالة؛ يسبق الاستعلام عن النطاق والاتصال المحجوب",
+            "visibility": "team",
+        },
+    )
     cause = call(
         base + "/records/root_cause",
         "POST",
@@ -388,7 +453,7 @@ def provision(directory: Path):
         "POST",
         {
             "title": "مراجعة سياسة DMARC والتحقق من فعاليتها",
-            "owner_id": users[2]["id"],
+            "owner_id": responder["id"],
             "due_at": (utc_now() + timedelta(days=3)).isoformat(),
             "status": "open",
             "root_cause_id": cause["id"],
@@ -402,7 +467,7 @@ def provision(directory: Path):
             "title": "قرار احتواء موثق",
             "phase": "containment",
             "status": "planned",
-            "performed_by": users[2]["id"],
+            "performed_by": responder["id"],
             "details": "مراجعة المنع في الجدار وتوثيق أثره، دون إرسال أوامر حية",
         },
     )
@@ -421,7 +486,7 @@ def provision(directory: Path):
         base + "/records/escalation",
         "POST",
         {
-            "to_user": users[2]["id"],
+            "to_user": responder["id"],
             "from_level": "l1",
             "to_level": "l2",
             "reason": "فحص الاتصال الخارجي وربطه بنشاط الحساب",
@@ -429,17 +494,15 @@ def provision(directory: Path):
             "status": "raised",
         },
     )
-    call(f"/api/incidents/{cases[0]}/tasks", "POST", {"title": "ربط رأس البريد بنتائج بحث IP", "assignee": users[1]["id"], "required": True})
-    call(f"/api/incidents/{cases[0]}/tasks", "POST", {"title": "التحقق من الاحتواء وإرفاق القرار", "assignee": users[2]["id"], "required": True})
+    call(f"/api/incidents/{cases[0]}/tasks", "POST", {"title": "ربط رأس البريد بنتائج بحث IP", "assignee": analyst["id"], "required": True})
+    call(f"/api/incidents/{cases[0]}/tasks", "POST", {"title": "التحقق من الاحتواء وإرفاق القرار", "assignee": responder["id"], "required": True})
     call("/api/autopsy/procedures/seed", "POST", {})
     templates = call("/api/autopsy/procedures")["items"]
     phishing = next(item for item in templates if item.get("pack_key") == "phishing_bec" and item["state"] == "published")
     call(base + "/procedures", "POST", {"template_id": phishing["id"]})
     sample = call(base + "/samples", "POST", data={"file": (io.BytesIO(MARKER), "invoice-marker.txt")})
     job = call(base + f"/samples/{sample['id']}/analyze", "POST", {"yara_pack_id": yara["id"]})
-    with app.app_context():
-        run_autopsy_worker_once("demo-analysis")
-    if call(base + f"/jobs/{job['id']}")["state"] != "completed":
+    if finish_job(lambda: worker_pass("demo-analysis"), partial(job_state, job["id"])) != "completed":
         raise RuntimeError("Real isolated sample analysis did not complete; demo is not ready")
     results = call(base + "/records?kind=analysis")["items"]
     if not any(any(match["rule"] == "SOCify_Demo_Invoice" for match in item["payload"].get("yara_matches", [])) for item in results):
@@ -451,18 +514,14 @@ def provision(directory: Path):
     for mode, after in [("anomaly", baseline_after_id), ("rules", 0)]:
         current = call(base)
         detection = call(base + "/detection", "POST", {"version": current["version"], "mode": mode, "after_id": after})
-        with app.app_context():
-            run_autopsy_worker_once("demo-detection")
-        if call(base + f"/jobs/{detection['id']}")["state"] != "completed":
+        if finish_job(lambda: worker_pass("demo-detection"), partial(job_state, detection["id"])) != "completed":
             raise RuntimeError("Synthetic detection did not complete")
         detection_jobs.append(detection["id"])
     current = call(base)
     call(base + "/transitions", "POST", {"status": "investigating", "version": current["version"], "reason": "بدء التحقيق بعد اعتماد المدير"})
     current = call(base)
     report = call(base + "/reports", "POST", {"version": current["version"], "profile": "full"})
-    with app.app_context():
-        run_autopsy_worker_once("demo-report")
-    if call(base + f"/jobs/{report['job_id']}")["state"] != "completed":
+    if finish_job(lambda: worker_pass("demo-report"), partial(job_state, report["job_id"])) != "completed":
         raise RuntimeError("Real isolated report generation did not complete; demo is not ready")
     call("/api/auth/logout", "POST", {})
     manifest = {
@@ -484,7 +543,9 @@ def provision(directory: Path):
     (directory / "README.txt").write_text(
         "Private synthetic demonstration. Keep runtime.env with socify.db to preserve encrypted evidence.\nFrom the checkout run: python -m scripts.run_demo --directory <this directory>\nRequires the isolated analysis service for new analyses and report exports; existing analysis and generated report files are retained.\nCredentials: accounts.json. Do not upload this directory to Git.\n"
     )
-    print(f"Synthetic demo ready: {directory}; 4 accounts, 4 compact cases, real analysis and report. Credentials saved privately, not printed.")
+    print(
+        f"Synthetic demo ready: {directory}; {len(users)} accounts, {len(cases)} compact cases, real analysis and report. Credentials saved privately, not printed."
+    )
     return manifest
 
 

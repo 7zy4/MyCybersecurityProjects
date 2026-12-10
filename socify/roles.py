@@ -4,7 +4,9 @@ The slugs are stable: they are stored in ``users.role`` and ``workspace_membersh
 checked by ``socify.security.ROLE_PERMISSIONS``, so no database, token or integration changes when a title does. The
 titles follow the Saudi Cybersecurity Workforce Framework (SCyWF 1.5:2026, National Cybersecurity Authority): each
 role carries the framework's job role ID and its official Arabic and English title. IDs come from the framework's
-job role tables (English main document, tables 4 to 6), Arabic titles from the Arabic edition.
+job role tables (English main document, tables 4 to 6), Arabic titles from the Arabic edition. One title is not the
+framework's as written: ``l1_analyst`` shares ``PD-D-001`` with ``analyst``, and its title is that official title
+with the product's own level added ("L1", «من المستوى الأول»), so the two roles read differently.
 
 ``static/autopsy.js`` (``socifyRoles``) and ``static/localization.js`` mirror this table for the interface;
 ``tests/unit/test_role_catalog.py`` keeps the three identical.
@@ -35,8 +37,8 @@ ROLES: tuple[Role, ...] = (
     Role("instructor", "LWD-WD-003", "مدرب الأمن السيبراني", "Cybersecurity Instructor", active=False),
 )
 BY_SLUG = {role.slug: role for role in ROLES}
-# Roles an account may be given: on the administration page every active role, on the team page every active role a
-# team manager may hand out (the platform administrator role is granted on the administration page only).
+# Roles an account may be given: through the administration API every active role, on the team page every active role
+# a team manager may hand out (so the team administrator role is granted through the administration API only).
 ACTIVE_ROLES = frozenset(role.slug for role in ROLES if role.active)
 TEAM_ROLES = ACTIVE_ROLES - {"admin"}
 

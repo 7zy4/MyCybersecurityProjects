@@ -11,13 +11,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, array, identifier, integer, request_body, structure, text
 from .autopsy_api import insert_record, manager, record_view
 from .autopsy_domain import canonical, custody, text_value, touch_case
+from .case_states import NO_NEW_WORK
 from .cases import _case_row
 from .db import get_db, transaction
 from .operational import case_scope
 from .security import actor_id, current_user, error_response, has_permission, require_permission, workspace_id
-from .timeutils import iso_now, parse_timestamp, utc_now
+from .timeutils import iso_now, iso_stamp, iso_timestamp, parse_timestamp, utc_now
 from .validation import ValidationError, public_error_message
 
 autopsy_workflow_api = Blueprint("autopsy_workflow", __name__)
@@ -51,16 +53,34 @@ RECIPES = {
 }
 
 
-def _body(allowed, required=()):
+def _body(*required):
+    """The JSON object with every field in ``required``; the view's body declaration has refused any field it does not name."""
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or set(data) - set(allowed) or not set(required) <= set(data):
+    if not isinstance(data, dict) or not set(required) <= set(data):
         raise ValidationError("الطلب يحتوي حقولًا مفقودة أو غير معروفة")
     return data
 
 
+class CaseVersionConflict(Exception):
+    """A case version that was right once and is stale now: the client refreshes and retries (409), unlike a missing or
+    malformed version, which is a bad request (422)."""
+
+    def __init__(self, current_version):
+        super().__init__("case version changed")
+        self.current_version = current_version
+
+
 def _case_version(case, version):
-    if type(version) is not int or version != case["version"]:
+    if type(version) is not int:
         raise ValidationError("تغير إصدار القضية؛ حدّث البيانات قبل الحفظ")
+    if version != case["version"]:
+        raise CaseVersionConflict(case["version"])
+
+
+@autopsy_workflow_api.errorhandler(CaseVersionConflict)
+def _stale_case_version(error):
+    # The same answer every other case endpoint gives for a stale version; the transaction has rolled back.
+    return error_response("CASE_VERSION_CONFLICT", "تغير إصدار القضية؛ حدّث البيانات قبل الحفظ", 409, {"current_version": error.current_version})
 
 
 def _active_member(case_id, user_id):
@@ -93,6 +113,20 @@ def _revise(row, payload):
     )
     touch_case(row["case_id"])
     return {"id": row["id"], "version": version, "payload": payload}
+
+
+# A response calendar, as validate_calendar checks it (a case's SLA and the team's SLA policy).
+CALENDAR = structure(
+    {
+        "mode": text(choices=("24x7", "business")),
+        "timezone": text(100, description="An IANA time zone; UTC when left out"),
+        "weekdays": array(integer(0, 6), min_items=1, max_items=7, unique=True, description="Business days, Monday 0 to Sunday 6; business mode only"),
+        "start_hour": integer(0, 23, description="Business mode only"),
+        "end_hour": integer(1, 24, description="After start_hour; business mode only"),
+        "holidays": array(text(format="date"), max_items=100, description="Days off, as YYYY-MM-DD; business mode only"),
+    },
+    required=("mode",),
+)
 
 
 def validate_calendar(value):
@@ -227,15 +261,43 @@ def business_seconds(start, end, calendar):
     return total
 
 
+# How far ahead a due date is looked for: the windows are read one working day at a time until the budget is used up,
+# so a year's budget on a short working week (a few hours a day) is still found. A budget that does not fit in ten years
+# of the calendar has no projected date (due_no_earlier_than gives the date stored for it).
+PROJECTION_DAYS = 3650
+
+
 def _project_due(now, remaining, calendar):
+    """The moment ``remaining`` working seconds run out on ``calendar``, as a stored stamp (six fraction digits, so it
+    compares with every other stamp as text), or None beyond the projection."""
     if remaining <= 0:
-        return now.isoformat().replace("+00:00", "Z")
-    for left, right in _windows(now, now + timedelta(days=366), calendar):
+        return iso_stamp(now)
+    for left, right in _windows(now, now + timedelta(days=PROJECTION_DAYS), calendar):
         length = (right - left).total_seconds()
         if remaining <= length:
-            return (left + timedelta(seconds=remaining)).isoformat().replace("+00:00", "Z")
+            return iso_stamp(left + timedelta(seconds=remaining))
         remaining -= length
     return None
+
+
+def due_no_earlier_than(now, remaining, calendar):
+    """The due date to store for a case with ``remaining`` working seconds on ``calendar``: the projected moment, or the
+    end of the projection when the budget runs out beyond it. Never a shorter date (the fixed one by priority the case
+    was opened with), which would show the case overdue while its response time still runs."""
+    return _project_due(now, remaining, calendar) or iso_stamp(now + timedelta(days=PROJECTION_DAYS))
+
+
+def _work_stopped_at(case_id):
+    """When the case stopped taking new work, from its history: its move into a state of NO_NEW_WORK from an open one
+    (a later move between such states keeps the first moment); None when no such move is recorded."""
+    since = None
+    for row in get_db().execute("SELECT new_value, created_at FROM case_history WHERE case_id = ? AND action = 'status_changed' ORDER BY id", (case_id,)):
+        try:
+            state = json.loads(row["new_value"]) if row["new_value"] else None
+        except ValueError:
+            state = None
+        since = (since or row["created_at"]) if state in NO_NEW_WORK else None
+    return parse_timestamp(since) if since else None
 
 
 def sla_status(case, now=None, *, retained_records=None):
@@ -254,6 +316,11 @@ def sla_status(case, now=None, *, retained_records=None):
     if policy is None:
         return {"configured": False, "status": "not_configured", "notification": "لم يحدد المدير سياسة مهلة الاستجابة لهذه القضية"}
     start, end = parse_timestamp(case["created_at"]), min(now, parse_timestamp(case["closed_at"])) if case["closed_at"] else now
+    if not case["closed_at"] and case["status"] in NO_NEW_WORK and retained_records is None:
+        # A cancelled case, or one given the false-positive verdict, keeps no closing time; its response time stopped
+        # when it moved there, so the time counted stays what it was then instead of growing with every reading.
+        stopped_at = _work_stopped_at(case["id"])
+        end = min(now, stopped_at) if stopped_at else end
     paused, total_paused = None, 0.0
     for action in actions:
         moment = min(end, parse_timestamp(action["at"]))
@@ -266,7 +333,10 @@ def sla_status(case, now=None, *, retained_records=None):
         total_paused += business_seconds(paused, end, policy["calendar"])
     elapsed = max(0, business_seconds(start, end, policy["calendar"]) - total_paused)
     remaining = policy["minutes"] * 60 - elapsed
-    status = "closed" if case["status"] == "closed" else "paused" if paused is not None else "breached" if remaining < 0 else "running"
+    # A case that takes no new work (closed, cancelled, or given the false-positive verdict) has no response time running:
+    # it is never shown as breached (socify.case_states.NO_NEW_WORK).
+    stopped = case["status"] in NO_NEW_WORK
+    status = "closed" if stopped else "paused" if paused is not None else "breached" if remaining < 0 else "running"
     return {
         "configured": True,
         "status": status,
@@ -274,17 +344,27 @@ def sla_status(case, now=None, *, retained_records=None):
         "elapsed_work_seconds": elapsed,
         "paused_work_seconds": total_paused,
         "remaining_work_seconds": remaining,
-        "projected_due_at": None if paused is not None or status == "closed" or remaining <= 0 else _project_due(now, remaining, policy["calendar"]),
-        "notification": "تجاوزت القضية مهلة الاستجابة" if remaining < 0 else None,
+        "projected_due_at": None if paused is not None or stopped or remaining <= 0 else _project_due(now, remaining, policy["calendar"]),
+        "notification": "تجاوزت القضية مهلة الاستجابة" if remaining < 0 and not stopped else None,
         "basis": "الوقت المحتسب وفق تقويم القضية؛ توقفات المدير موثقة. الطي الزمني يحتسب أول بداية وآخر نهاية محليتين، ولا يرسل تنبيهًا خارجيًا.",
     }
 
 
 @autopsy_workflow_api.post("/api/cases/<int:case_id>/sla")
+@answers(201, 404, 409, 422)
 @require_permission("cases.assign")
+@request_body(
+    {
+        "version": integer(1, description="The case version the change was made on"),
+        "minutes": integer(1, 525600, description="Minutes allowed for the response, counted on the calendar"),
+        "calendar": CALENDAR,
+        "reason": text(1000, min_length=1),
+    },
+    required=("version", "minutes", "calendar", "reason"),
+)
 def configure_sla(case_id: int):
     try:
-        data = _body({"version", "minutes", "calendar", "reason"}, {"version", "minutes", "calendar", "reason"})
+        data = _body("version", "minutes", "calendar", "reason")
         if type(data["minutes"]) is not int or not 1 <= data["minutes"] <= 525600:
             raise ValidationError("مهلة الاستجابة من دقيقة إلى سنة")
         calendar, reason = validate_calendar(data["calendar"]), text_value(data["reason"], 1000, True)
@@ -315,12 +395,16 @@ def configure_sla(case_id: int):
 
 
 @autopsy_workflow_api.post("/api/cases/<int:case_id>/sla/<action>")
+@answers(201, 404, 409, 422)
 @require_permission("cases.assign")
+@request_body(
+    {"version": integer(1, description="The case version the change was made on"), "reason": text(1000, min_length=1)}, required=("version", "reason")
+)
 def sla_action(case_id: int, action: str):
     if action not in {"pause", "resume"}:
         return error_response("SLA_ACTION_NOT_FOUND", "الإجراء غير متاح", 404)
     try:
-        data = _body({"version", "reason"}, {"version", "reason"})
+        data = _body("version", "reason")
         reason = text_value(data["reason"], 1000, True)
         with transaction():
             case = _case_row(case_id)
@@ -328,7 +412,8 @@ def sla_action(case_id: int, action: str):
                 return error_response("CASE_NOT_FOUND", "القضية غير متاحة", 404)
             _case_version(case, data["version"])
             status = sla_status(case)
-            if case["status"] == "closed" or not status["configured"] or (action == "pause") == (status["status"] == "paused"):
+            # A case that takes no new work (closed, cancelled, a false positive) has no response time to pause or resume.
+            if case["status"] in NO_NEW_WORK or not status["configured"] or (action == "pause") == (status["status"] == "paused"):
                 return error_response("SLA_STATE_CONFLICT", "تغيرت حالة مهلة الاستجابة أو لا تنطبق العملية", 409)
             identifier = insert_record(case_id, "workflow_sla_action", {"action": action, "reason": reason, "at": iso_now(), "actor_id": actor_id()})
             from .team_sla import sync_due_date
@@ -391,9 +476,10 @@ def factual_metrics(case, records, now=None):
     }
     return {
         **metrics,
+        # Written as every other time of the snapshot and the API is, with the Z suffix (isoformat() ends with +00:00).
         "milestones": {
-            "first_evidenced_activity": first.isoformat() if first else None,
-            **{key: value.isoformat() if value else None for key, value in moments.items()},
+            "first_evidenced_activity": iso_timestamp(first) if first else None,
+            **{key: iso_timestamp(value) if value else None for key, value in moments.items()},
         },
         "issues": issues,
         "basis": "فروق أوقات ناجحة موثقة بدليل فقط. أقدم نشاط مثبت ليس بالضرورة بداية الهجوم. يستبعد المستقبل والفروق السالبة؛ لا تستخدم أوقات رفع الملفات كرصد فعلي.",
@@ -412,6 +498,7 @@ def workflow_snapshot(case):
 
 
 @autopsy_workflow_api.get("/api/cases/<int:case_id>/workflow")
+@answers(200, 404)
 @require_permission("cases.read")
 def workflow_view(case_id: int):
     case = _case_row(case_id)
@@ -431,6 +518,7 @@ def workflow_view(case_id: int):
 
 
 @autopsy_workflow_api.get("/api/workflow/metrics")
+@answers(200)
 @require_permission("cases.read")
 def team_metrics():
     from .autopsy_pipeline import case_full_access
@@ -476,10 +564,12 @@ def team_metrics():
 
 
 @autopsy_workflow_api.post("/api/cases/<int:case_id>/postmortems")
+@answers(201, 404, 409, 422)
 @require_permission("cases.update")
+@request_body({"version": integer(1, description="The case version the change was made on")}, required=("version",))
 def create_postmortem(case_id: int):
     try:
-        data = _body({"version"}, {"version"})
+        data = _body("version")
         with transaction():
             case = _case_row(case_id)
             if not case:
@@ -529,13 +619,22 @@ def create_postmortem(case_id: int):
 
 
 @autopsy_workflow_api.post("/api/cases/<int:case_id>/postmortems/<int:record_id>/review")
+@answers(200, 403, 404, 409, 422)
 @require_permission("reports.approve")
+@request_body(
+    {
+        "version": integer(1, description="The draft review's version"),
+        "case_version": integer(1, description="The case version the change was made on"),
+        "executive_summary": text(5000, min_length=1),
+        "lessons": text(5000, min_length=1),
+        "limitations": text(5000, min_length=1),
+        "override_reason": text(1000, description="Why a manager approves a review they drafted themselves (10 characters at least)"),
+    },
+    required=("version", "case_version", "executive_summary", "lessons", "limitations"),
+)
 def review_postmortem(case_id: int, record_id: int):
     try:
-        data = _body(
-            {"version", "case_version", "executive_summary", "lessons", "limitations", "override_reason"},
-            {"version", "case_version", "executive_summary", "lessons", "limitations"},
-        )
+        data = _body("version", "case_version", "executive_summary", "lessons", "limitations")
         summary, lessons, limitations = (text_value(data[name], 5000, True) for name in ("executive_summary", "lessons", "limitations"))
         override = text_value(data.get("override_reason", ""), 1000)
         with transaction():
@@ -572,10 +671,20 @@ def review_postmortem(case_id: int, record_id: int):
 
 
 @autopsy_workflow_api.post("/api/cases/<int:case_id>/collections")
+@answers(201, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "version": integer(1, description="The case version the change was made on"),
+        "recipe_id": text(choices=RECIPES.keys(), description="A local collection recipe"),
+        "collector_id": identifier(description="An active member of the case who will collect"),
+        "reason": text(2000, min_length=1),
+    },
+    required=("version", "recipe_id", "collector_id", "reason"),
+)
 def request_collection(case_id: int):
     try:
-        data = _body({"version", "recipe_id", "collector_id", "reason"}, {"version", "recipe_id", "collector_id", "reason"})
+        data = _body("version", "recipe_id", "collector_id", "reason")
         if not isinstance(data["recipe_id"], str) or data["recipe_id"] not in RECIPES:
             raise ValidationError("اختر وصفة جمع محلية معروفة")
         reason = text_value(data["reason"], 2000, True)
@@ -606,12 +715,26 @@ def request_collection(case_id: int):
 
 
 @autopsy_workflow_api.post("/api/cases/<int:case_id>/collections/<int:record_id>/<action>")
+@answers(200, 403, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "version": integer(1, description="The collection request's version"),
+        "case_version": integer(1, description="The case version the change was made on"),
+        "reason": text(1000, min_length=1, description="Required to approve or reject"),
+        "evidence_id": identifier(description="Evidence of this case holding what was collected; required to document"),
+        "tool": text(255, min_length=1, description="Required to document"),
+        "collected_at": text(format="date-time", description="With its time zone, not in the future; required to document"),
+        "source": text(500, min_length=1, description="Required to document"),
+        "artifacts": array(text(), min_items=1, unique=True, description="The recipe's artifacts actually collected; required to document"),
+    },
+    required=("version", "case_version"),
+)
 def update_collection(case_id: int, record_id: int, action: str):
     if action not in {"approve", "reject", "document"}:
         return error_response("COLLECTION_ACTION_NOT_FOUND", "الإجراء غير متاح", 404)
     try:
-        data = _body({"version", "case_version", "reason", "evidence_id", "tool", "collected_at", "source", "artifacts"}, {"version", "case_version"})
+        data = _body("version", "case_version")
         with transaction():
             case = _case_row(case_id)
             if not case:

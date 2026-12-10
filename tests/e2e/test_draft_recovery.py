@@ -55,7 +55,7 @@ def test_user_can_recover_drafts_without_silent_loss(app, language, scenario):
         note = "Correlate identity records before reaching a final assessment."
         if scenario == "root-cause-branch":
             j.click("link", "التحقيق")
-            label = page.evaluate("() => SOCifyLocale.template`إضافة ${autopsyLabel('root_cause')}`")
+            label = page.evaluate("() => autopsyRecordAction('root_cause')")
             page.get_by_role("button", name=label, exact=True).click()
             j.settle()
             dialog = page.get_by_role("dialog")
@@ -103,7 +103,7 @@ def test_user_can_recover_drafts_without_silent_loss(app, language, scenario):
             assert seen == []
             j.click("button", "حفظ إجابات التقرير")
             expect(field).to_have_value(note)
-            assert not page.get_by_role("button", name=j.text("إلغاء المعالجة"), exact=True).count()
+            assert not page.get_by_role("button", name=j.row_action("إلغاء المعالجة")).count()
             expect(page.locator(".report-status")).to_contain_text(j.text("أُلغيت المعالجة"))
             result["outcomes"] = [
                 "teammate cancelled a queued report",

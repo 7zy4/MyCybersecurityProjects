@@ -33,7 +33,7 @@ def _wrong_code(secret: str) -> str:
 
 def test_signing_out_records_why_the_session_ended(client, login_as, database, user_ids):
     login_as("analyst")
-    assert client.post("/api/auth/logout").status_code in {200, 204}
+    assert client.post("/api/auth/logout").status_code == 200
     reasons = {
         row[0] for row in database.execute("SELECT revoked_reason FROM auth_sessions WHERE user_id = ? AND revoked_at IS NOT NULL", (user_ids["analyst"],))
     }
@@ -69,7 +69,7 @@ def test_a_manager_invitation_needs_the_managers_password(client, login_as, data
     assert refused.status_code == 403 and refused.json["error"]["code"] == "REAUTHENTICATION_REQUIRED"
     before = _attempts(database)
     wrong = client.post("/api/team/invitations", json={**body, "current_password": "not-the-password"})
-    assert wrong.status_code == 403
+    assert wrong.status_code == 403 and wrong.json["error"]["code"] == "REAUTHENTICATION_FAILED"
     # One wrong password is one counted attempt, not two.
     assert _attempts(database) == before + 1
     assert client.post("/api/team/invitations", json={**body, "current_password": DEMO_LOGIN_VALUE}).status_code == 201
@@ -100,8 +100,11 @@ def test_a_wrong_enrollment_code_is_counted_once(client, login_as, database):
 def test_adding_a_watched_value_again_is_audited(client, login_as, database):
     login_as("analyst")
     body = {"indicator_type": "domain", "value": "watched.example", "severity": "medium"}
-    assert client.post("/api/watchlist", json=body).status_code in {200, 201}
-    assert client.post("/api/watchlist", json={**body, "severity": "critical"}).status_code in {200, 201}
+    # The first request adds the value; the second finds it watched and updates it.
+    added = client.post("/api/watchlist", json=body)
+    assert (added.status_code, added.json.get("duplicate")) == (201, None), added.json
+    again = client.post("/api/watchlist", json={**body, "severity": "critical"})
+    assert (again.status_code, again.json["duplicate"]) == (200, True), again.json
     rows = database.execute("SELECT details FROM security_audit_logs WHERE resource_type = 'watchlist' AND action = 'update'").fetchall()
     details = [json.loads(row[0]) for row in rows]
     assert any(item.get("previous_severity") == "medium" and item.get("severity") == "critical" for item in details), details

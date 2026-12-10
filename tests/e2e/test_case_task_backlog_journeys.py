@@ -67,7 +67,7 @@ def test_old_case_task_remains_actionable_from_performance(app, language):
         j.page.get_by_role("link", name="Review the retained identity batch", exact=True).click()
         j.settle()
         row = j.page.locator("tr").filter(has=j.page.get_by_role("cell", name="Review the retained identity batch", exact=True))
-        expect(row.get_by_role("button", name=j.text("إكمال المهمة"), exact=True)).to_be_visible()
+        expect(row.get_by_role("button", name=j.row_action("إكمال المهمة"))).to_be_visible()
         assert j.page.evaluate("document.activeElement.closest('tr')?.textContent.includes('Review the retained identity batch')")
         j.page.screenshot(path=str(ARTIFACTS / f"case-backlog-old-task-{language}-target.png"))
         j.click("button", "إكمال المهمة", row)
@@ -92,7 +92,7 @@ def test_repeated_case_task_completion_keeps_the_original_contributor(app, langu
         result["original_completion"] = {key: before[key] for key in ("id", "completed_by", "completed_at")}
         result["repeated_completion"] = {key: after[key] for key in ("id", "completed_by", "completed_at")}
         assert result["repeated_completion"] == result["original_completion"]
-        expect(task_row(j, title).get_by_role("button", name=j.text("إكمال المهمة"), exact=True)).to_have_count(0)
+        expect(task_row(j, title).get_by_role("button", name=j.row_action("إكمال المهمة"))).to_have_count(0)
         result["outcomes"] = ["repeated completion did not change the first contributor or completion time"]
         capture(j, result)
 

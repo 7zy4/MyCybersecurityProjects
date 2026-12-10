@@ -7,6 +7,8 @@ import re
 import pytest
 from werkzeug.routing import IntegerConverter
 
+from tests.conftest import DEMO_LOGIN_VALUE
+
 BAD_VALUES = [[], {}, 123, True, [[]]]
 UNHASHABLE = [[], {}, [[]]]
 
@@ -55,7 +57,7 @@ def test_every_named_field_answers_a_wrong_type_with_422(connectors_declared, cl
         ("analyst", "post", f"/api/cases/{autopsy_case}/containment", _containment_body(target_type=bad)),
         ("analyst", "post", f"/api/cases/{autopsy_case}/containment", _containment_body(connector=bad)),
         ("soc_manager", "post", f"/api/containment/{action_id}/decision", {"decision": bad}),
-        ("soc_manager", "post", "/api/tokens", {"name": "Fuzz token", "scopes": [bad], "expires_in_days": 30}),
+        ("soc_manager", "post", "/api/tokens", {"name": "Fuzz token", "scopes": [bad], "expires_in_days": 30, "current_password": DEMO_LOGIN_VALUE}),
         ("soc_manager", "post", "/api/intake/integrations", {"name": "Fuzz feed", "kind": bad, "auth_mode": "hmac"}),
         ("soc_manager", "post", "/api/intake/integrations", {"name": "Fuzz feed", "kind": "generic", "auth_mode": bad}),
         ("soc_manager", "post", "/api/intake/integrations", {"name": "Fuzz feed", "kind": "generic", "auth_mode": "hmac", "auto_case": {"min_severity": bad}}),
@@ -83,12 +85,12 @@ def test_booleans_never_link_record_one(client, login_as):
 
 
 def test_mssp_grant_role_of_the_wrong_type_is_a_422(app, client):
-    from scripts.bootstrap_team import create_manager
     from socify import mssp
     from socify.db import get_db
+    from tests.conftest import create_team
     from tests.security.test_mssp_isolation import PASSWORD, _sign_in
 
-    manager = create_manager(app, "fuzz@mssp.test", "Fuzz Lead", "Fuzz Provider", PASSWORD)
+    manager = create_team(app, "fuzz@mssp.test", "Fuzz Lead", "Fuzz Provider", PASSWORD)
     with app.app_context():
         provider = get_db().execute("SELECT workspace_id FROM users WHERE id = ?", (manager,)).fetchone()[0]
         mssp.link(get_db(), provider, 1)

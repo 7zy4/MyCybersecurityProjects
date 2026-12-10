@@ -18,16 +18,25 @@ from typing import Any
 
 from flask import Blueprint, current_app, jsonify
 
+from .api_contract import answers
 from .audit import record_audit
 from .db import database_is_busy
 from .security import current_user, error_response, login_required
-from .timeutils import iso_now, utc_now
+from .timeutils import iso_now, iso_stamp, utc_now
 
 outbox_api = Blueprint("outbox", __name__)
 
 KINDS = ("webhook", "email", "containment", "enrichment")
 MANAGER_ROLES = {"soc_manager", "admin"}
 MAX_PAYLOAD_BYTES = 256 * 1024
+# The random token each containment order carries (socify.containment._dispatch): the action stores it before the order
+# is queued and reads a result only from the message that carries it.
+DISPATCH_ID = re.compile(r"[0-9a-f]{32}")
+# What a containment order is failed with when it may have run at the vendor and must not be sent again
+# (socify.containment.connectors.OUTCOME_UNKNOWN; the outbox stays free of the connectors' imports).
+CONTAINMENT_OUTCOME_UNKNOWN = "CONTAINMENT_OUTCOME_UNKNOWN"
+# SOCIFY_EGRESS_MAX_ATTEMPTS' default (socify.config.egress_settings), for a caller that does not pass the setting.
+DEFAULT_MAX_ATTEMPTS = 8
 WEBHOOK_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 EMAIL_ADDRESS = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}")
 
@@ -70,7 +79,7 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
 
 
 def _stamp(moment) -> str:
-    return moment.isoformat().replace("+00:00", "Z")
+    return iso_stamp(moment)
 
 
 def connect_outbox(path: str) -> sqlite3.Connection:
@@ -141,6 +150,8 @@ def validate_message(kind: str, target: str, payload: dict[str, Any]) -> str:
             or type(payload.get("action_id")) is not int
         ):
             raise ValueError("a containment message needs a valid operation, action, target and comment")
+        if not (isinstance(payload.get("dispatch_id"), str) and DISPATCH_ID.fullmatch(payload["dispatch_id"])):
+            raise ValueError("a containment message carries the dispatch token of its action")
     if kind == "enrichment":
         from .enrichment.providers import PROVIDERS, sendable
 
@@ -179,14 +190,47 @@ def enqueue(workspace_id: int, kind: str, target: str, payload: dict[str, Any]) 
         connection.close()
 
 
-def claim(connection: sqlite3.Connection, lease_seconds: int = 120) -> sqlite3.Row | None:
-    """Take the oldest due message for delivery; an expired lease (a worker that stopped) makes it due again."""
+def claim(connection: sqlite3.Connection, lease_seconds: int = 120, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> sqlite3.Row | None:
+    """Take the next due message for delivery: containment first, then the oldest; an expired lease (a worker that
+    stopped) makes a message due again, unless it has used ``max_attempts`` (the egress service's
+    SOCIFY_EGRESS_MAX_ATTEMPTS) or is a containment order."""
     now = iso_now()
     connection.execute("BEGIN IMMEDIATE")
     try:
+        # A containment order whose worker stopped mid-delivery may have reached the vendor before it stopped: sending it
+        # again could run it twice, so it fails at once as an unknown outcome for a person to check, recorded as an attempt.
+        connection.execute(
+            "INSERT INTO outbox_results (message_id, attempted_at, outcome, error) "
+            "SELECT id, ?, 'failed', ? FROM outbox_messages WHERE status = 'sending' AND lease_expires_at <= ? AND kind = 'containment'",
+            (now, CONTAINMENT_OUTCOME_UNKNOWN, now),
+        )
+        connection.execute(
+            "UPDATE outbox_messages SET status = 'failed', lease_expires_at = NULL, next_attempt_at = ?, last_error = ?, updated_at = ? "
+            "WHERE status = 'sending' AND lease_expires_at <= ? AND kind = 'containment'",
+            (now, CONTAINMENT_OUTCOME_UNKNOWN, now, now),
+        )
+        # Each claim counts an attempt, but only finish() fails a message for it, and a worker that stops mid-delivery
+        # (killed by the message itself, or by the host) never reaches finish(): without this, a message that stops
+        # every worker taking it would be leased again for ever. It fails with a fixed text, recorded as an attempt.
+        connection.execute(
+            "INSERT INTO outbox_results (message_id, attempted_at, outcome, error) "
+            "SELECT id, ?, 'failed', 'stopped after ' || attempts || ' attempts' FROM outbox_messages "
+            "WHERE status = 'sending' AND lease_expires_at <= ? AND attempts >= ?",
+            (now, now, max_attempts),
+        )
+        connection.execute(
+            "UPDATE outbox_messages SET status = 'failed', lease_expires_at = NULL, next_attempt_at = ?, "
+            "last_error = 'stopped after ' || attempts || ' attempts', updated_at = ? "
+            "WHERE status = 'sending' AND lease_expires_at <= ? AND attempts >= ?",
+            (now, now, now, max_attempts),
+        )
         connection.execute("UPDATE outbox_messages SET status = 'pending', lease_expires_at = NULL WHERE status = 'sending' AND lease_expires_at <= ?", (now,))
+        # One egress worker delivers for every team, so a due containment action never waits behind another team's
+        # backlog of enrichment lookups, webhooks or mail.
         row = connection.execute(
-            "SELECT * FROM outbox_messages WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT 1", (now,)
+            "SELECT * FROM outbox_messages WHERE status = 'pending' AND next_attempt_at <= ? "
+            "ORDER BY CASE kind WHEN 'containment' THEN 0 ELSE 1 END, next_attempt_at, id LIMIT 1",
+            (now,),
         ).fetchone()
         if row is not None:
             connection.execute(
@@ -199,6 +243,77 @@ def claim(connection: sqlite3.Connection, lease_seconds: int = 120) -> sqlite3.R
     except BaseException:
         connection.execute("ROLLBACK")
         raise
+
+
+def fail_unsent_containment(connection: sqlite3.Connection) -> int:
+    """For an outbox restored from a copy: fail every containment order the copy holds as pending or sending, as an
+    unknown outcome recorded as an attempt, and return how many. The copy was taken before such an order was sent, and
+    egress may have sent it after the copy, so delivering it again could run it twice at the vendor (a second indicator
+    a rollback removes only once). The action then becomes an unknown outcome for a person to check. Other kinds keep
+    their state: sending a webhook, mail or lookup again is harmless."""
+    now = iso_now()
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        connection.execute(
+            "INSERT INTO outbox_results (message_id, attempted_at, outcome, error) "
+            "SELECT id, ?, 'failed', ? FROM outbox_messages WHERE kind = 'containment' AND status IN ('pending', 'sending')",
+            (now, CONTAINMENT_OUTCOME_UNKNOWN),
+        )
+        failed = connection.execute(
+            "UPDATE outbox_messages SET status = 'failed', lease_expires_at = NULL, next_attempt_at = ?, last_error = ?, updated_at = ? "
+            "WHERE kind = 'containment' AND status IN ('pending', 'sending')",
+            (now, CONTAINMENT_OUTCOME_UNKNOWN, now),
+        ).rowcount
+        connection.execute("COMMIT")
+        return int(failed)
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+
+
+# Sent and failed messages are kept this long after their last change, for the managers' outbox view and its retry,
+# then deleted with their delivery results by the case worker (scripts/run_autopsy_worker.py).
+RETENTION_DAYS = 30
+# Case-side rows that still read a result from their message: a containment order or rollback on its way, and an
+# enrichment lookup or KEV sync still pending. Their messages are kept whatever their age: a containment action whose
+# linked message disappears is recorded as an unknown outcome (socify.containment).
+MESSAGES_IN_USE = """SELECT outbox_id FROM containment_actions WHERE state IN ('approved', 'executing') AND outbox_id IS NOT NULL
+UNION SELECT rollback_outbox_id FROM containment_actions WHERE state = 'rolling_back' AND rollback_outbox_id IS NOT NULL
+UNION SELECT outbox_id FROM enrichment_results WHERE state = 'pending' AND outbox_id IS NOT NULL
+UNION SELECT outbox_id FROM kev_catalogs WHERE state = 'pending' AND outbox_id IS NOT NULL"""
+
+
+def prune_finished(connection: sqlite3.Connection, keep: list[int], now=None) -> int:
+    """Delete sent and failed messages last changed more than RETENTION_DAYS ago, with their results, except those in
+    ``keep``; returns how many messages were deleted. Pending and sending messages are never touched."""
+    cutoff = _stamp((now or utc_now()) - timedelta(days=RETENTION_DAYS))
+    kept = json.dumps(sorted(set(keep)))
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        doomed = "SELECT id FROM outbox_messages WHERE status IN ('sent', 'failed') AND updated_at < ? AND id NOT IN (SELECT value FROM json_each(?))"
+        connection.execute(f"DELETE FROM outbox_results WHERE message_id IN ({doomed})", (cutoff, kept))  # nosec B608  # fixed SQL
+        removed = connection.execute(f"DELETE FROM outbox_messages WHERE id IN ({doomed})", (cutoff, kept)).rowcount  # nosec B608  # fixed SQL
+        connection.execute("COMMIT")
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+    return int(removed)
+
+
+def prune_outbox(now=None) -> int:
+    """Retention for the outbox database, run by the case worker, the one service that reads both databases: the
+    messages the case database still waits on are read there first and kept."""
+    from .db import get_db
+
+    path = current_app.config.get("OUTBOX_DATABASE")
+    if not path or not Path(path).is_file():
+        return 0
+    keep = [int(row[0]) for row in get_db().execute(MESSAGES_IN_USE)]
+    connection = connect_outbox(str(path))
+    try:
+        return prune_finished(connection, keep, now)
+    finally:
+        connection.close()
 
 
 def backoff_seconds(attempts: int) -> int:
@@ -270,6 +385,7 @@ def _manager() -> dict[str, Any] | None:
 
 
 @outbox_api.get("/api/outbox")
+@answers(200, 403)
 @login_required
 def outbox_list():
     user = _manager()
@@ -289,6 +405,7 @@ def outbox_list():
 
 
 @outbox_api.post("/api/outbox/<int:message_id>/retry")
+@answers(200, 403, 404, 409)
 @login_required
 def outbox_retry(message_id: int):
     user = _manager()

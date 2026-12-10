@@ -61,7 +61,7 @@ def test_200_percent_zoom_keyboard_modal_and_searchable_choices(app, tmp_path, z
                 page.get_by_role("heading", name="المؤشرات", exact=True).wait_for()
                 if zoom_mode == "css":
                     page.evaluate("document.documentElement.style.zoom='2'")
-            add = page.get_by_role("button", name="إضافة المؤشرات", exact=True)
+            add = page.get_by_role("button", name="إضافة مؤشر", exact=True)
             add.focus()
             page.keyboard.press("Enter")
             dialog = page.get_by_role("dialog")

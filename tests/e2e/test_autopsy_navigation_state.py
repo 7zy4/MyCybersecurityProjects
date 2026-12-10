@@ -4,7 +4,7 @@ import pytest
 from conftest import DEMO_LOGIN_VALUE
 from playwright.sync_api import expect
 
-from tests.e2e.browser_helpers import launch_browser, serve_app, shared_playwright
+from tests.e2e.browser_helpers import launch_browser, row_action, serve_app, shared_playwright
 
 
 @pytest.fixture
@@ -67,9 +67,9 @@ def test_team_list_batch_search_pagination_and_saved_timeline_filters_survive_na
     page.get_by_role("cell", name="Browser saved case context", exact=True).wait_for()
     page.reload()
     assert page.get_by_role("form", name="بحث القضايا").locator("input[name=q]").input_value() == "saved case context"
-    page.get_by_role("link", name="فتح", exact=True).click()
+    page.get_by_role("link", name="فتح: Browser saved case context", exact=True).click()
     page.locator(".case-tabs").get_by_role("link", name="السجلات", exact=True).click()
-    page.get_by_role("link", name="سجلات هذه النسخة", exact=True).click()
+    page.get_by_role("link", name=row_action("سجلات هذه النسخة"), exact=True).click()
     logs = page.get_by_role("form", name="بحث سجلات القضية", exact=True)
     logs.locator("input[name=q]").fill("Retained")
     logs.get_by_role("button", name="بحث السجلات", exact=True).click()

@@ -20,7 +20,8 @@ def test_authenticated_reads_survive_an_import_writer_without_caching_revocation
     try:
         started = time.monotonic()
         assert client.get("/api/auth/me").status_code == 200
-        assert time.monotonic() - started < 1
+        # Not waiting for the writer: the failure this guards against is the 15 s busy timeout, far above this bound.
+        assert time.monotonic() - started < 5
         assert database.execute("SELECT last_seen_at FROM auth_sessions WHERE id=?", (session_id,)).fetchone()[0] == stale
     finally:
         database.rollback()

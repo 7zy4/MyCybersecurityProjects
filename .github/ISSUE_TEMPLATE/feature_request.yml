@@ -34,7 +34,7 @@ body:
     id: proposal
     attributes:
       label: الحل المقترح / Proposed solution
-      description: السلوك المطلوب، ومن يملك الصلاحية، وأين يظهر في الواجهة أو API. The behaviour, who is allowed to use it, and where it appears in the interface or API.
+      description: السلوك المطلوب، ومن يملك الصلاحية، وأين يظهر في الواجهة أو API. The behavior, who is allowed to use it, and where it appears in the interface or API.
     validations:
       required: true
   - type: textarea

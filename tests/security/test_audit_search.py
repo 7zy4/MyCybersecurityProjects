@@ -63,16 +63,19 @@ def test_audit_search_literal_text_results_and_pagination(client, login_as, data
 
 
 @pytest.mark.parametrize(
-    "query,status",
+    "query,status,code",
     [
-        ({"q": "x" * 201}, 422),
-        ({"action": "x" * 101}, 422),
-        ({"resource": "x" * 101}, 422),
-        ({"result": "x" * 101}, 422),
-        ({"page": str(2**64)}, 400),
-        ({"page": "9" * 5000}, 400),
+        ({"q": "x" * 201}, 422, "INVALID_FILTER"),
+        ({"action": "x" * 101}, 422, "INVALID_FILTER"),
+        ({"resource": "x" * 101}, 422, "INVALID_FILTER"),
+        ({"result": "x" * 101}, 422, "INVALID_FILTER"),
+        # A page number past the last page anyone could reach, or one too long to read as a number, is refused as bad
+        # paging, the same answer every paged list gives.
+        ({"page": str(2**64)}, 422, "INVALID_PAGINATION"),
+        ({"page": "9" * 5000}, 422, "INVALID_PAGINATION"),
     ],
 )
-def test_audit_query_rejects_oversized_filters(client, login_as, query, status):
+def test_audit_query_rejects_oversized_filters(client, login_as, query, status, code):
     login_as("admin")
-    assert client.get("/api/audit", query_string=query).status_code == status
+    response = client.get("/api/audit", query_string=query)
+    assert response.status_code == status and response.json["error"]["code"] == code

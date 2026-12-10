@@ -8,6 +8,7 @@ exactly the contexts that journey opened. Before this, every journey started its
 
 import contextlib
 import os
+import re
 import shutil
 import threading
 import time
@@ -22,6 +23,10 @@ _SHARED: dict[str, Any] = {}
 
 # A threaded server stops within one poll interval (half a second); this leaves room for a loaded machine.
 SERVER_STOP_TIMEOUT = 15.0
+# How long, in milliseconds, a journey waits for the interface to reach a state after an action that goes to the server
+# and redraws a page. Playwright's expect() polls the state but gives up after 5 s by default, which a machine running
+# the whole suite in parallel can exceed; the state checked stays exactly the same.
+STATE_TIMEOUT = 20_000
 
 
 class AppServer:
@@ -146,6 +151,12 @@ def account_menu(page):
     return page
 
 
+def row_action(label: str) -> re.Pattern[str]:
+    """The accessible name of a control repeated on every row or card: its visible label alone, or the label and the
+    item it acts on ("Revoke token: CI pipeline")."""
+    return re.compile(rf"^{re.escape(label)}(?:: .+)?$")
+
+
 def new_page(browser, **kwargs):
     axe_path = Path("node_modules/axe-core/axe.min.js").resolve()
     if not axe_path.exists():
@@ -153,6 +164,15 @@ def new_page(browser, **kwargs):
     page = browser.new_page(locale="ar-SA", **kwargs)
     page.add_init_script(path=str(axe_path))
     return page
+
+
+def next_frames(page, count: int = 2) -> None:
+    """Return once the page has drawn ``count`` more frames. Resize observers report, and the callbacks a page queued with
+    requestAnimationFrame run, while a frame is drawn, so after two frames whatever they change for the current layout is
+    in place: a check that something did not happen can follow at once, without a fixed sleep."""
+    page.evaluate(
+        "count => new Promise((done) => { const step = (left) => (left ? requestAnimationFrame(() => step(left - 1)) : done()); step(count); })", count
+    )
 
 
 def assert_accessible(page) -> None:

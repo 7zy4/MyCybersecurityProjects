@@ -101,7 +101,7 @@ def test_report_user_can_understand_and_control_interrupted_work(app, monkeypatc
                     expect(j.page.locator(".report-revision")).not_to_contain_text("ANALYSIS_UNAVAILABLE")
                     if terminal:
                         expect(issue).to_contain_text(j.text(EXHAUSTED))
-                        expect(j.page.get_by_role("button", name=j.text("إعادة المحاولة"), exact=True)).to_have_count(0)
+                        expect(j.page.get_by_role("button", name=j.row_action("إعادة المحاولة"))).to_have_count(0)
                         expect(j.page.get_by_role("button", name=j.text("إعداد تقرير جديد"), exact=True)).to_be_enabled()
                     else:
                         j.click("button", "إلغاء المعالجة")
@@ -110,7 +110,7 @@ def test_report_user_can_understand_and_control_interrupted_work(app, monkeypatc
             after = report(j, path)
             assert after["payload"] == before["payload"] and after["sha256"] == before["sha256"]
             assert after["formats"] == [] and len(j.state()["reports"]) == 1
-            expect(j.page.get_by_role("button", name=j.text("مراجعة واعتماد النسخة"), exact=True)).to_have_count(0)
+            expect(j.page.get_by_role("button", name=j.row_action("مراجعة واعتماد النسخة"))).to_have_count(0)
             result["outcomes"] = ["actual unavailable analysis service", scenario, "retained snapshot unchanged", "no fabricated file or approval"]
 
         elif scenario == "report-profile-background-change":
@@ -148,7 +148,7 @@ def test_report_user_can_understand_and_control_interrupted_work(app, monkeypatc
             assert len(j.state()["reports"]) == 1 and after["formats"] == []
             if scenario == "report-stale-retry-snapshot":
                 assert after["source_version"] < j.state()["version"]
-                expect(j.page.get_by_role("button", name=j.text("مراجعة واعتماد النسخة"), exact=True)).to_have_count(0)
+                expect(j.page.get_by_role("button", name=j.row_action("مراجعة واعتماد النسخة"))).to_have_count(0)
                 j.click("button", "إعداد تقرير جديد")
                 fresh = report(j, report_path(j))
                 assert fresh["source_version"] == j.state()["version"]
@@ -180,7 +180,7 @@ def test_native_service_recovery_finishes_the_same_report_and_allows_independent
                 expect(j.page.locator(".report-issue")).to_contain_text(j.text(RETRYING), timeout=10000)
         with local_worker_services(app.config):
             pdf = "تنزيل PDF" if language == "ar" else "Download PDF"
-            j.page.get_by_role("link", name=pdf, exact=True).wait_for(timeout=90000)
+            j.page.get_by_role("link", name=j.row_action(pdf)).wait_for(timeout=90000)
             after = report(j, path)
             assert after["job"]["id"] == before["job"]["id"] and after["job"]["state"] == "completed"
             assert after["payload"] == before["payload"] and after["sha256"] == before["sha256"]
@@ -194,7 +194,7 @@ def test_native_service_recovery_finishes_the_same_report_and_allows_independent
             manager.click("button", "حفظ", manager.page.get_by_role("dialog"))
             assert report(manager, path)["state"] == "approved"
             with manager.page.expect_download() as downloaded:
-                manager.page.get_by_role("link", name=pdf, exact=True).click()
+                manager.page.get_by_role("link", name=j.row_action(pdf), exact=True).click()
             assert Path(downloaded.value.path()).read_bytes().startswith(b"%PDF-")
         screenshots(manager, scenario, language)
         result["outcomes"] = [

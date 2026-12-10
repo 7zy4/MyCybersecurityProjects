@@ -24,6 +24,14 @@ function permissionLabel(name) {
   return SOCifyLocale.text(teamPermissionLabels[name] || name);
 }
 
+// Who can take a batch of records: an active member in a role that does investigation work and whose permissions, under
+// the team's role policy as last saved, include reading the case and its records and updating it. The server refuses a
+// member without those permissions when the batch is assigned.
+function teamAssignees(team) {
+  const roles = new Set(team.roles.filter((role) => ["analyst", "l1_analyst", "l2_responder", "investigator", "soc_manager"].includes(role.role) && ["cases.read", "cases.update", "events.read"].every((name) => role.permissions.includes(name))).map((role) => role.role));
+  return team.members.filter((member) => member.is_active && roles.has(member.role)).map((member) => ({ value: member.id, label: `${member.name} | ${autopsyLabel(member.role)}` }));
+}
+
 async function autopsyAssignmentQueue(mine = false) {
   const params = new URLSearchParams(window.location.search);
   const body = node("div", { class: "panel-body assignment-queue" });
@@ -49,23 +57,27 @@ async function autopsyAssignmentQueue(mine = false) {
       window.history.replaceState(null, "", url);
       const update = async (row, target, actions) => {
         notice.hidden = true;
+        // Noted before the row's buttons are disabled: the redraw then brings focus back into the list.
+        const settle = holdFocus(results);
         actions.querySelectorAll("button").forEach(control => { control.disabled = true; });
         try { await api(`/api/team/assignments/${row.id}`, { method: "PATCH", body: { status: target, expected_status: row.task_status } }); await load(); }
         catch (error) { notice.textContent = error.message; notice.hidden = false; }
-        finally { actions.querySelectorAll("button").forEach(control => { control.disabled = false; }); }
+        finally { actions.querySelectorAll("button").forEach(control => { control.disabled = false; }); settle(); }
       };
       const columns = [
         { label: SOCifyLocale.text("القضية"), value: row => node("div", {}, [linkedButton(row.reference, `/cases/${row.case_id}`), node("p", { text: row.case_title, "data-user-content": "true" })]) },
-        { label: SOCifyLocale.text("الملف"), value: "filename" },
-        { label: SOCifyLocale.text("التعليمات"), value: "instructions" },
+        { label: SOCifyLocale.text("الملف"), value: row => userText(row.filename) },
+        { label: SOCifyLocale.text("التعليمات"), value: row => userText(row.instructions, "p") },
         ...(!mine ? [{ label: SOCifyLocale.text("المسؤول"), value: (row) => personChip(row.assignee_name) }] : []),
-        { label: SOCifyLocale.text("الحالة"), value: row => SOCifyLocale.text(labels[row.task_status] || row.task_status) },
+        { label: SOCifyLocale.text("الحالة"), value: row => labels[row.task_status] ? SOCifyLocale.text(labels[row.task_status]) : autopsyLabel(row.task_status) },
         { label: SOCifyLocale.text("الإجراء"), value: row => {
-          const actions = node("div", { class: "action-row" }, linkedButton(SOCifyLocale.text("فتح الدفعة"), `/cases/${row.case_id}?tab=logs&job_id=${row.job_id}`));
+          // Every row carries the same actions: each is named with the batch it acts on.
+          const subject = `${row.reference} ${row.filename}`;
+          const actions = node("div", { class: "action-row" }, autopsyRowAction(linkedButton(SOCifyLocale.text("فتح الدفعة"), `/cases/${row.case_id}?tab=logs&job_id=${row.job_id}`), subject));
           if (row.can_update) {
-            if (row.task_status === "pending") actions.append(button(SOCifyLocale.text("بدء التحليل"), () => update(row, "in_progress", actions)));
-            if (["pending", "in_progress"].includes(row.task_status)) actions.append(button(SOCifyLocale.text("إكمال المهمة"), () => update(row, "completed", actions)));
-            else actions.append(button(SOCifyLocale.text("إعادة فتح المهمة"), () => update(row, "in_progress", actions)));
+            if (row.task_status === "pending") actions.append(autopsyRowAction(button(SOCifyLocale.text("بدء التحليل"), () => update(row, "in_progress", actions)), subject));
+            if (["pending", "in_progress"].includes(row.task_status)) actions.append(autopsyRowAction(button(SOCifyLocale.text("إكمال المهمة"), () => update(row, "completed", actions)), subject));
+            else actions.append(autopsyRowAction(button(SOCifyLocale.text("إعادة فتح المهمة"), () => update(row, "in_progress", actions)), subject));
           }
           return actions;
         } },
@@ -79,7 +91,10 @@ async function autopsyAssignmentQueue(mine = false) {
         content = stackedTable(columns, data.items);
       }
       const pages = data.total > data.page_size || currentPage > 1 ? node("div", { class: "action-row" }, [previous, node("span", { text: SOCifyLocale.template`الصفحة ${currentPage} من ${Math.max(1, Math.ceil(data.total / data.page_size))}` }), next]) : null;
+      // The pager and the row actions redraw the list in place: focus stays in it rather than falling to the page top.
+      const settle = holdFocus(results);
       results.replaceChildren(...[content, pages].filter(Boolean));
+      settle();
     } catch (error) { if (request === requestId) { notice.textContent = error.message; notice.hidden = false; } }
     finally { if (request === requestId) results.setAttribute("aria-busy", "false"); }
   };
@@ -96,7 +111,10 @@ async function teamSlaPanel() {
   const data = await api("/api/team/sla-policy");
   const severities = ["critical", "high", "medium", "low"];
   const policy = data.policy;
-  const duration = (value) => (value % 60 === 0 ? SOCifyLocale.template`${value / 60} ساعة` : SOCifyLocale.template`${value} دقيقة`);
+  // The noun agrees with the number in Arabic (3 to 10 take the plural); English keeps its short unit.
+  const duration = (value) => (value % 60 === 0
+    ? countText(value / 60, { one: "ساعة واحدة", two: "ساعتان", few: "{0} ساعات", other: "{0} ساعة" })
+    : countText(value, { one: "دقيقة واحدة", two: "دقيقتان", few: "{0} دقائق", other: "{0} دقيقة" }));
   const calendarText = (calendar) => (calendar.mode === "business"
     ? [autopsyLabel(calendar.weekdays.includes(6) ? "sun_thu" : "mon_fri"), node("bdi", { dir: "ltr", text: `${calendar.start_hour}:00–${calendar.end_hour}:00` }), node("bdi", { dir: "ltr", text: calendar.timezone })]
     : [autopsyLabel("24x7"), node("bdi", { dir: "ltr", text: calendar.timezone })]);
@@ -176,6 +194,8 @@ window.SOCifyAutopsy.team = async () => {
   autopsy.team = data;
   const root = node("div", {}, pageHead(SOCifyLocale.text("الفريق"), null));
   const t = (value) => SOCifyLocale.text(value);
+  // Brings the batch assignment's choices up to date after a role is saved; set below when that form is shown.
+  let offerAssignees = () => {};
   // A linked MSSP account: the person's name, and in place of an address the provider it acts for. Its role and access
   // come from the provider's grant, so the only action here is withdrawing it, which ends the grant too.
   const contact = (row) => (row.is_delegate ? delegateBadge(row.provider_name) : row.email || "—");
@@ -186,8 +206,15 @@ window.SOCifyAutopsy.team = async () => {
     const handoff = autopsyForm({ handoff_to: { user: true }, reason: { required: true, max: 1000 } }, async (body) => { await withPasswordStepUp((extra) => api(`/api/team/members/${row.id}/deactivate`, { method: "POST", body: { ...body, ...extra } })); await reload(); }, {}, row.is_delegate ? { submitLabel: t("سحب الوصول") } : {});
     const sections = row.is_delegate
       ? [node("p", { class: "notice", text: t("دور هذا الحساب يحدده مزود الخدمة المدارة. سحب الوصول ينهي صلاحية المزود ويوقف الحساب وجلساته فورًا.") }), panel(t("سحب وصول الحساب المرتبط"), handoff, true)]
-      : [panel(t("تغيير الدور وسحب الجلسات الحالية"), autopsyForm({ role: { label: t("الدور"), required: true, choices: data.roles.map((role) => role.role) } }, async (body) => { await withPasswordStepUp((extra) => api(`/api/team/members/${row.id}`, { method: "PATCH", body: { ...body, ...extra } })); await reload(); }, row), true), panel(t("إيقاف الوصول وتسليم المسؤوليات"), handoff, true)];
-    dialog = autopsyModal(SOCifyLocale.template`إدارة ${row.name}`, node("div", {}, sections));
+      : [panel(t("تغيير الدور وسحب الجلسات الحالية"), autopsyForm({ role: { label: t("الدور"), required: true, choices: data.roles.map((role) => role.role) } }, async (body) => {
+          const result = await withPasswordStepUp((extra) => api(`/api/team/members/${row.id}`, { method: "PATCH", body: { ...body, ...extra } }));
+          await reload();
+          // The member already held the role (chosen again, or set by another manager meanwhile): the server changed nothing
+          // and ended no session, and the page says so rather than closing as if it had.
+          if (result?.updated === false) showMessage(node("span", {}, sentenceNodes(t("يحمل {0} هذا الدور مسبقًا؛ لم يتغير شيء"), [userText(row.name, "bdi")])), "success");
+        }, row), true), panel(t("إيقاف الوصول وتسليم المسؤوليات"), handoff, true)];
+    // The member's name is isolated inside the title: "Sara A. (L2)" keeps its bracket at its own end.
+    dialog = autopsyModal(node("span", {}, sentenceNodes(t("إدارة {0}"), [userText(row.name, "bdi")])), node("div", {}, sections));
   };
   // Stacked on phones: every member is a card with its role, state and action, nothing cut off beside the screen.
   root.append(panel(t("أعضاء الفريق"), stackedTable([
@@ -196,20 +223,30 @@ window.SOCifyAutopsy.team = async () => {
     { label: t("الدور"), value: (row) => roleBadge(row.role) },
     { label: t("الحالة"), value: (row) => (row.is_active ? t("نشط") : t("موقوف")) },
     // Membership belongs to the team's own managers: a linked MSSP manager sees the members but manages none of them.
-    { label: t("إدارة"), value: (row) => (data.can_manage_members && row.is_active && row.role !== "admin" ? button(t("إدارة العضو"), () => manage(row)) : "—") },
+    { label: t("إدارة"), value: (row) => (data.can_manage_members && row.is_active && row.role !== "admin" ? autopsyRowAction(button(t("إدارة العضو"), () => manage(row)), row.name) : "—") },
   ], data.members), true));
   if (permission("cases.read")) root.append(await teamSlaPanel());
   if (permission("cases.read") && window.SOCifyCompliance) root.append(await window.SOCifyCompliance.settingsPanel());
   if (window.SOCifyBranding) root.append(await window.SOCifyBranding.panel());
   if (data.can_manage_members) {
-    root.append(panel(SOCifyLocale.text("دعوة عضو جديد"), node("div", { class: "panel-body" }, autopsyForm({ email: { required: true, max: 254 }, role: { label: SOCifyLocale.text("الدور"), required: true, choices: data.roles.map((role) => role.role) } }, async (body) => {
-      // An invitation as manager is confirmed with the inviting manager's password, as a promotion is.
-      const invitation = await withPasswordStepUp((extra) => api("/api/team/invitations", { method: "POST", body: { ...body, ...extra } }));
+    const invite = autopsyForm({ email: { required: true, max: 254 }, role: { label: SOCifyLocale.text("الدور"), required: true, choices: data.roles.map((role) => role.role) } }, async (body) => {
+      // An invitation as manager is confirmed with the inviting manager's password, as a promotion is. A refused address
+      // or role (INVALID_INVITATION_REQUEST, its own code: the registration page's INVALID_INVITATION means an expired or
+      // misdirected link) is said in the form with the keyboard back in the address, the field most often wrong.
+      let invitation;
+      try { invitation = await withPasswordStepUp((extra) => api("/api/team/invitations", { method: "POST", body: { ...body, ...extra } })); }
+      catch (error) {
+        if (error?.code === "INVALID_INVITATION_REQUEST") invite.querySelector("input[name=email]")?.focus();
+        throw error;
+      }
       const url = new URL("/register", window.location.origin);
       url.hash = new URLSearchParams({ invitation_token: invitation.invitation_token }).toString();
       autopsyModal(SOCifyLocale.text("رابط دعوة سري؛ سلّمه داخليًا لصاحب البريد المحدد"), node("div", {}, [node("p", {}, metaPair(SOCifyLocale.text("ينتهي"), timeNode(invitation.expires_at))), field(SOCifyLocale.text("رابط التسجيل بالدعوة"), node("input", { readonly: true, value: url.toString(), dir: "ltr" }))]));
-    }, {}, { submitLabel: SOCifyLocale.text("إنشاء دعوة") })), true));
+    }, {}, { submitLabel: SOCifyLocale.text("إنشاء دعوة") });
+    root.append(panel(SOCifyLocale.text("دعوة عضو جديد"), node("div", { class: "panel-body" }, invite), true));
     const policies = node("div", { class: "panel-body" });
+    // Nothing is redrawn after a role is saved, so the open sections, the boxes and the keyboard stay where they are; what
+    // else on the page reads the role policy (who the batch assignment offers) follows the saved boxes in place.
     for (const role of data.roles.filter((item) => item.role !== "soc_manager")) {
       const choices = node("div", { class: "check-grid" });
       const inputs = role.available.map((value) => {
@@ -217,12 +254,24 @@ window.SOCifyAutopsy.team = async () => {
         choices.append(field(permissionLabel(value), input));
         return input;
       });
-      policies.append(node("details", { class: "team-role-policy", "data-role": role.role }, [node("summary", { text: SOCifyLocale.template`صلاحيات ${autopsyLabel(role.role)}` }), node("div", { class: "panel-body" }, [choices, button(SOCifyLocale.text("حفظ حدود الدور"), async () => { try { await api(`/api/team/roles/${role.role}`, { method: "PUT", body: { permissions: inputs.filter((input) => input.checked).map((input) => input.value) } }); await window.SOCifyAutopsy.team(); } catch (error) { handleError(error); } })])]));
+      policies.append(node("details", { class: "team-role-policy", "data-role": role.role }, [node("summary", { text: SOCifyLocale.template`صلاحيات ${autopsyLabel(role.role)}` }), node("div", { class: "panel-body" }, [choices, button(SOCifyLocale.text("حفظ حدود الدور"), async () => {
+        // The server keeps exactly the boxes sent, so the section stays as it is, open, with the save confirmed.
+        const permissions = inputs.filter((input) => input.checked).map((input) => input.value);
+        try {
+          await api(`/api/team/roles/${role.role}`, { method: "PUT", body: { permissions } });
+          role.permissions = permissions;
+          showMessage(SOCifyLocale.template`حُفظت صلاحيات ${autopsyLabel(role.role)}`, "success");
+          offerAssignees();
+        } catch (error) { handleError(error); }
+      })])]));
     }
     root.append(panel(SOCifyLocale.text("صلاحيات الأدوار"), policies, true));
   }
   if (data.can_manage) {
-    const cases = (await api("/api/cases?page_size=100")).items.filter((item) => item.status !== "closed" && (!window.SOCifyWorkspace?.selection.required || window.SOCifyWorkspace.selection.case_ids.includes(item.id)));
+    const recent = await api("/api/cases?page_size=100");
+    const cases = recent.items.filter((item) => !["closed", "cancelled", "false_positive"].includes(item.status) && (!window.SOCifyWorkspace?.selection.required || window.SOCifyWorkspace.selection.case_ids.includes(item.id)));
+    // The chooser offers the newest 100 cases; with more in the team it says so, rather than leave an older case silently absent.
+    const truncated = recent.total > recent.items.length ? node("p", { class: "field-hint span-2", role: "note", "data-case-list-truncated": "", text: countText(recent.total, { few: "يضم الفريق {0} قضايا، وتعرض القائمة أحدث {1} منها فقط.", other: "يضم الفريق {0} قضية، وتعرض القائمة أحدث {1} منها فقط." }, recent.items.length) }) : null;
     const selected = autopsyChoice("case_id", cases.map((item) => ({ value: item.id, label: `${item.reference} | ${item.title}` })), "", true);
     // Until a case is chosen, the batch field holds its place beside it, disabled.
     const batchPlaceholder = () => field(SOCifyLocale.text("دفعة من القضية المحددة"), node("select", { disabled: true, "aria-disabled": "true" }, node("option", { text: SOCifyLocale.text("اختر القضية أولًا") })));
@@ -234,17 +283,34 @@ window.SOCifyAutopsy.team = async () => {
       const request = ++selectionRequest;
       batchChoice = null;
       batchHolder.replaceChildren(batchPlaceholder());
-      try { const caseId = selected.input.autopsyValue(); const imports = await api(`/api/cases/${caseId}/imports`); if (request !== selectionRequest) return; batchChoice = autopsyChoice("job_id", imports.items.filter((job) => ["completed", "completed_with_errors"].includes(job.status)).map((job) => ({ value: job.id, label: SOCifyLocale.template`${job.original_filename || job.filename} | ${job.accepted} سجل` })), "", true); batchHolder.replaceChildren(field(SOCifyLocale.text("دفعة من القضية المحددة"), batchChoice.control)); }
+      try {
+        const caseId = selected.input.autopsyValue();
+        const imports = await api(`/api/cases/${caseId}/imports?page_size=100`);
+        if (request !== selectionRequest) return;
+        batchChoice = autopsyChoice("job_id", imports.items.filter((job) => ["completed", "completed_with_errors"].includes(job.status)).map((job) => ({ value: job.id, label: `${job.original_filename || job.filename} | ${countText(job.accepted, LOG_FORMS)}` })), "", true);
+        // The chooser offers the case's newest 100 imports; with more, it says so, as the case list above does.
+        const older = imports.has_more ? node("p", { class: "field-hint", role: "note", "data-batch-list-truncated": "", text: countText(imports.total, { few: "للقضية {0} دفعات استيراد، وتعرض القائمة أحدث {1} منها فقط.", other: "للقضية {0} دفعة استيراد، وتعرض القائمة أحدث {1} منها فقط." }, imports.items.length) }) : null;
+        batchHolder.replaceChildren(...[field(SOCifyLocale.text("دفعة من القضية المحددة"), batchChoice.control), older].filter(Boolean));
+      }
       catch (error) { if (request === selectionRequest) { batchChoice = null; batchHolder.replaceChildren(node("p", { text: error.message })); } }
     });
-    const assignmentRoles = data.roles.filter(role => ["analyst", "l1_analyst", "l2_responder", "investigator", "soc_manager"].includes(role.role) && ["cases.read", "cases.update", "events.read"].every(permission => role.permissions.includes(permission))).map(role => role.role);
-    const assignees = data.members.filter(member => member.is_active && assignmentRoles.includes(member.role)).map(member => ({ value: member.id, label: `${member.name} | ${autopsyLabel(member.role)}` }));
-    const form = autopsyForm({ assignee: { required: true, choices: assignees }, instructions: { required: true, max: 2000 } }, async (body) => {
+    let offered = teamAssignees(data);
+    const form = autopsyForm({ assignee: { required: true, choices: offered }, instructions: { required: true, max: 2000 } }, async (body) => {
       if (!batchChoice) throw new Error(SOCifyLocale.text("اختر قضية ثم دفعة مكتملة منها"));
       await api("/api/team/assignments", { method: "POST", body: { ...body, case_id: selected.input.autopsyValue(), job_id: batchChoice.input.autopsyValue() } });
       await window.SOCifyAutopsy.team();
     }, {}, { submitLabel: SOCifyLocale.text("إسناد الدفعة") });
-    form.prepend(field(SOCifyLocale.text("القضية"), selected.control), batchHolder);
+    form.prepend(...[field(SOCifyLocale.text("القضية"), selected.control), truncated, batchHolder].filter(Boolean));
+    // A saved role policy changes who can take a batch: the choices follow it, keeping the person already chosen while
+    // they still qualify and the keyboard where it was; the rest of the form stays as it is.
+    offerAssignees = () => {
+      const choices = teamAssignees(data);
+      if (JSON.stringify(choices) === JSON.stringify(offered)) return;
+      offered = choices;
+      const settle = holdFocus(form);
+      form.replaceChoice("assignee", choices, form.choiceValue("assignee") ?? "");
+      settle();
+    };
     root.append(panel(SOCifyLocale.text("إسناد دفعة سجلات"), node("div", { class: "panel-body" }, form), true));
   }
   if (permission("cases.read")) root.append(await autopsyAssignmentQueue());

@@ -123,7 +123,6 @@ def test_legacy_resolved_case_can_return_to_canonical_review(autopsy_case, clien
 
 def test_pending_evidence_choices_do_not_satisfy_closure_requirements(autopsy_case, client, login_as):
     base = f"/api/cases/{autopsy_case}"
-    initial_status = client.get(base).json["status"]
     pending = {
         **ANSWERS,
         "incident_classification": "undetermined_pending_evidence",
@@ -134,12 +133,15 @@ def test_pending_evidence_choices_do_not_satisfy_closure_requirements(autopsy_ca
     missing_before = client.get(base + "/quick-report").json["closure"]["missing"]
     assert client.put(base + "/quick-report", json={"answers": pending}).status_code == 200
     assert client.get(base + "/quick-report").json["closure"]["missing"] == missing_before
+    # The manager decides a report that reached them; a saved draft is refused before any closure check.
+    assert client.post(base + "/quick-report/escalate", json={}).status_code == 200
+    escalated_status = client.get(base).json["status"]
     denied = client.post(base + "/quick-report/acknowledge", json={"decision": "closed", "case_version": client.get(base).json["version"]})
     assert denied.status_code == 403
     login_as("soc_manager")
     denied = client.post(base + "/quick-report/acknowledge", json={"decision": "closed", "case_version": client.get(base).json["version"]})
     assert denied.status_code == 409 and denied.json["error"]["code"] == "CASE_CLOSURE_INCOMPLETE"
-    assert client.get(base).json["status"] == initial_status
+    assert client.get(base).json["status"] == escalated_status
 
 
 def test_pending_evidence_save_invalidates_a_previous_report_snapshot(autopsy_case, client, login_as):
@@ -163,3 +165,60 @@ def test_pending_evidence_save_invalidates_a_previous_report_snapshot(autopsy_ca
     login_as("soc_manager")
     stale = client.post(report_path + "/approve", json={"version": current_version})
     assert stale.status_code == 409 and stale.json["error"]["code"] == "STALE_REPORT"
+
+
+def test_a_manager_cannot_decide_a_quick_report_that_was_saved_but_never_escalated(autopsy_case, client, login_as, database):
+    base = f"/api/cases/{autopsy_case}"
+    assert client.put(base + "/quick-report", json={"answers": ANSWERS}).status_code == 200
+    login_as("soc_manager")
+    refused = client.post(base + "/quick-report/acknowledge", json={"decision": "approved"})
+    assert refused.status_code == 409 and refused.json["error"]["code"] == "QUICK_REPORT_NOT_ESCALATED"
+    report = client.get(base + "/quick-report").json["report"]
+    assert report["status"] == "draft" and report["manager_decision"] is None
+    assert client.get("/api/reports/escalated").json["total"] == 0
+
+
+def test_the_decision_reaches_the_person_who_prepared_the_report_and_the_one_who_escalated_it_once_each(autopsy_case, client, login_as, database, user_ids):
+    base = f"/api/cases/{autopsy_case}"
+
+    def decided(user):
+        return database.execute(
+            "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND case_id = ? AND kind = 'escalation_decided'", (user_ids[user], autopsy_case)
+        ).fetchone()[0]
+
+    # The analyst prepares the report; the manager sends it on and decides it: the analyst is still told.
+    assert client.put(base + "/quick-report", json={"answers": ANSWERS}).status_code == 200
+    login_as("soc_manager")
+    assert client.post(base + "/quick-report/escalate", json={}).status_code == 200
+    assert client.post(base + "/quick-report/acknowledge", json={"decision": "needs_followup"}).status_code == 200
+    assert (decided("analyst"), decided("soc_manager")) == (1, 0)
+    # The analyst prepares and escalates it again: one notification, not one for each part.
+    login_as("analyst")
+    assert client.post(base + "/quick-report/escalate", json={"answers": ANSWERS}).status_code == 200
+    login_as("soc_manager")
+    assert client.post(base + "/quick-report/acknowledge", json={"decision": "approved"}).status_code == 200
+    assert decided("analyst") == 2
+
+
+def test_the_escalated_inbox_counts_and_pages_every_report_and_lists_finished_cases_only_when_asked(client, login_as, database):
+    login_as("analyst")
+    cases = []
+    for index in range(3):
+        made = client.post("/api/cases", json={"title": f"Escalated case {index}", "reason": "alert_review", "objective": "Establish impact"})
+        assert made.status_code == 201, made.json
+        assert client.post(f"/api/cases/{made.json['id']}/quick-report/escalate", json={"answers": ANSWERS}).status_code == 200
+        cases.append(made.json["id"])
+    database.execute("UPDATE incident_cases SET status = 'closed' WHERE id = ?", (cases[0],))
+    login_as("soc_manager")
+    inbox = client.get("/api/reports/escalated").json
+    assert inbox["total"] == 2 and {item["case_id"] for item in inbox["items"]} == set(cases[1:])
+    everything = client.get("/api/reports/escalated?include_closed=1").json
+    assert everything["total"] == 3 and len(everything["items"]) == 3
+    first = client.get("/api/reports/escalated?include_closed=1&page_size=2").json
+    second = client.get("/api/reports/escalated?include_closed=1&page_size=2&page=2").json
+    assert (first["total"], len(first["items"]), first["has_more"]) == (3, 2, True)
+    assert (second["total"], len(second["items"]), second["has_more"]) == (3, 1, False)
+    assert {item["case_id"] for item in first["items"] + second["items"]} == set(cases)
+    for query in ("page=0", "page_size=101", "page=x"):
+        refused = client.get(f"/api/reports/escalated?{query}")
+        assert refused.status_code == 422 and refused.json["error"]["code"] == "INVALID_PAGINATION", query

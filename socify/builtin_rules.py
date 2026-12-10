@@ -251,7 +251,7 @@ BUILTIN_RULES: tuple[dict[str, Any], ...] = (
                     {"field": "description", "operator": "contains", "value": "clear-eventlog"},
                 ],
             },
-            "mitre_ids": ["T1070.001"],
+            "mitre_ids": ["T1685.005"],
         },
     },
     {

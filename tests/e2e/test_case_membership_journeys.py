@@ -111,9 +111,7 @@ def test_case_local_access_removal_is_safe_and_recoverable(app, language, scenar
             discard(manager, dialog)
         transferred(j, manager, person)
         if scenario == "membership-manager-access":
-            expect(
-                member_row(manager, manager.page.evaluate("state.user.name")).get_by_role("button", name=manager.text("سحب الوصول"), exact=True)
-            ).to_have_count(0)
+            expect(member_row(manager, manager.page.evaluate("state.user.name")).get_by_role("button", name=manager.row_action("سحب الوصول"))).to_have_count(0)
             manager.page.set_viewport_size({"width": 390, "height": 1000})
             member_row(manager, person).screenshot(path=str(ARTIFACTS / f"{scenario}-{language}-action.png"))
         if scenario in {"membership-open-assignment", "membership-completed-history", "membership-regrant-restricted"}:

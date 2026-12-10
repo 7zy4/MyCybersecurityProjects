@@ -11,6 +11,7 @@ import io
 import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import unicodedata
@@ -19,6 +20,7 @@ from contextlib import nullcontext
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from docx import Document
@@ -47,11 +49,23 @@ PUBLIC_URL = "https://raw.githubusercontent.com/7zy4/SOCifyProject/154c1ae8352b6
 # Pinned digest of the public fixture above, not an authentication credential.
 PUBLIC_SHA256 = "4510583353c18c71f4ae84f44600c7d10f10ef3050241bad24d0477740bcbd57"  # pragma: allowlist secret
 NATIVE = sys.platform == "linux"
+
+
+def require_public_host(url: str) -> None:
+    """Skip when the host of ``url`` does not resolve: the test container runs without network on purpose, and the pull
+    of the pinned public fixture can only fail there for that reason, not because of the journey under test."""
+    host = urlsplit(url).hostname or ""
+    try:
+        socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        pytest.skip(f"needs network to fetch the pinned public fixture from {host}")
+
+
 # These are predefined scenario evidence, not approvals created to satisfy a
 # report gate. No real person, signature, system execution or external owner is
 # represented. Public telemetry alone does not prove this authorization.
 AUTHORIZATION = {
-    "NEXT-34": {
+    "partial-transfer-review-gate": {
         "title": "Authorized replay scope EX-34",
         "source": "exercise-control",
         "timestamp": "2026-11-02T08:00:00Z",
@@ -62,7 +76,7 @@ AUTHORIZATION = {
         "execution": "Log replay only in an isolated investigation; no command executed on an endpoint.",
         "limitations": "Authorizes only this scoped replay; does not establish activity or compromise outside the retained records.",
     },
-    "NEXT-36": {
+    "real-source-to-delivery": {
         "title": "Authorized replay scope EX-36",
         "source": "exercise-control",
         "timestamp": "2026-10-15T01:00:00Z",
@@ -76,31 +90,16 @@ AUTHORIZATION = {
         "limitations": "The public records alone establish neither authorization nor attack success. This separate fixture authorizes only the isolated replay.",
     },
 }
-CONDITIONS = {
-    "NEXT-23-export-missing-not-zero": {
-        "goal": "Export evidenced zero response time without inventing containment or recovery measurements.",
-        "interpretation": "A measured zero is different from an absent response stage; inspect source times and exported labels before using the summary.",
-        "nearest": "test_calendar_decision_journeys.py:response-metric-render-contract; test_report_review_journeys.py",
-        "novelty": "Actual PDF and DOCX preserve the semantics of a newly investigated case, beyond an in-app component contract.",
-    },
-    "NEXT-34-partial-transfer-review-gate": {
-        "goal": "Verify a documented authorized replay, keep its approved report stable through an incomplete update, and independently review recovery before closing.",
-        "interpretation": "The failed transfer is not new evidence and does not refresh the report. Accepted recovery needs a new review.",
-        "nearest": "test_source_transport_decision_journeys.py:source-transport-truncated-decision",
-        "novelty": "Independent approval and closure follow recovery; importer atomicity alone is insufficient.",
-    },
-    "NEXT-36-real-source-to-delivery": {
-        "goal": "Verify an authorized replay using separate predefined scope evidence, then deliver the investigation from a pinned public source through independent review and reconciled performance.",
-        "interpretation": "Successful delivery requires the investigator's supported decisions and a separate manager review, not merely a successful pull.",
-        "nearest": "test_source_transport_decision_journeys.py:source-transport-truncated-decision; test_procedure_goal_journeys.py:complete-case-closure",
-        "novelty": "One uninterrupted source-to-delivery task with stable repeat pull and actual native report, not separate disconnected probes.",
-    },
-    "AFTER-39-restored-capsule-source-continuity": {
-        "goal": "Review an approved historical archive locally, intentionally connect a new source, and create a distinct locally reviewed report.",
-        "interpretation": "Foreign source identity and approval are historical evidence, not live credentials or local approval authority.",
-        "nearest": "test_case_continuity_journeys.py:capsule-restore-archive; test_event_occurrence_identity.py",
-        "novelty": "Real approved report in an archive, disconnected occurrence history, new local source and independent native review in one UI task.",
-    },
+GOALS = {
+    "export-missing-not-zero": "Export evidenced zero response time without inventing containment or recovery measurements.",
+    "partial-transfer-review-gate": (
+        "Verify a documented authorized replay, keep its approved report stable through an incomplete update, and independently review recovery before closing."
+    ),
+    "real-source-to-delivery": (
+        "Verify an authorized replay using separate predefined scope evidence, then deliver the investigation from a pinned public source through independent review "
+        "and reconciled performance."
+    ),
+    "restored-capsule-source-continuity": "Review an approved historical archive locally, intentionally connect a new source, and create a distinct locally reviewed report.",
 }
 
 
@@ -111,19 +110,7 @@ def evidence_context(monkeypatch):
 
 
 def describe(result):
-    result.update(
-        condition=CONDITIONS[result["scenario"]],
-        plan_id="-".join(result["scenario"].split("-")[:2]),
-        initial_interpretation=CONDITIONS[result["scenario"]]["interpretation"],
-        human_participants=0,
-        baseline="5303e6f",
-        kind="scripted interpretation with interface review",
-        count_as_new_semantic_condition=False,
-        setup="Isolated seeded accounts; case and decisions created through UI; harmless retained fixture records. No fabricated approvals, closure or native formats.",
-        completed_tasks=0,
-    )
-    if result["plan_id"] in AUTHORIZATION:
-        result["predefined_scenario_evidence"] = AUTHORIZATION[result["plan_id"]]
+    result["goal"] = GOALS[result["scenario"]]
 
 
 def visit(j, case_id, tab="reports"):
@@ -154,14 +141,7 @@ def capture(j, result):
 
 def finish(result, blocked=None):
     if blocked:
-        result.update(
-            status="partial_native_blocked",
-            completed_tasks=0,
-            completion_claim="Incomplete task; native deliverable or independent approval not verified.",
-            native_blocker=blocked,
-        )
-    else:
-        result.update(completed_tasks=1, completion_claim="One scripted task completed in this language; no human participant or clean-round claim.")
+        result.update(status="partial_native_blocked", native_blocker=blocked)
     (ARTIFACTS / f"{result['scenario']}-{result['language']}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     if blocked:
         pytest.skip(blocked)
@@ -203,8 +183,8 @@ def complete_investigation(j, note, *, response=True, vector="ctf_or_offline_log
         j.click("link", "الاستجابة")
         j.record("response", {"title": "Validate scoped retained activity", "phase": "validation", "status": "not_applicable", "details": note})
     j.transition("awaiting_review")
-    while j.page.get_by_role("button", name=j.text("إكمال المهمة"), exact=True).count():
-        j.page.get_by_role("button", name=j.text("إكمال المهمة"), exact=True).first.click()
+    while j.page.get_by_role("button", name=j.row_action("إكمال المهمة")).count():
+        j.page.get_by_role("button", name=j.row_action("إكمال المهمة")).first.click()
         j.settle()
     assert all(task["status"] in {"completed", "reviewed"} for task in j.state()["tasks"])
 
@@ -232,7 +212,8 @@ def revision(j, path):
 
 def download(j, path, format_name):
     label = j.page.evaluate("format => SOCifyLocale.template`تنزيل ${format}`", format_name.upper())
-    link = revision(j, path).get_by_role("link", name=label, exact=True)
+    # Each version's download names the report it belongs to.
+    link = revision(j, path).get_by_role("link", name=re.compile(rf"^{re.escape(label)}: {re.escape(j.text('تقرير'))} \d+$"), exact=True)
     expect(link).to_have_attribute("href", f"{path}/files/{format_name}")
     with j.page.expect_download() as pending:
         link.click()
@@ -349,8 +330,9 @@ def review_native_report(manager, path, result, markers):
 
 def approve_reviewed_report(manager, path):
     # The existing UI helper uses the first card; enforce its exact identity.
-    # The card's heading is a meta line of isolates (revision, template, language); the file's fingerprint is in its details.
-    expect(manager.page.locator(".report-revision").first.locator("details bdi")).to_have_text(f"SHA-256: {report(manager, path)['sha256']}")
+    # The card's heading is a meta line of isolates (revision, template, language); the file's fingerprint is in its own
+    # details (the preview's entries isolate their names one level further down, inside their labels).
+    expect(manager.page.locator(".report-revision").first.locator("details > bdi")).to_have_text(f"SHA-256: {report(manager, path)['sha256']}")
     approve(manager)
     approved = report(manager, path)
     assert approved["state"] == "approved" and approved["approved_by"] != approved["created_by"]
@@ -435,14 +417,14 @@ def add_authorization(j, result, key):
     upload(j, [record], filename)
     inspect_authorization(j, record)
     shot(j, result, "authorization-evidence-reviewed")
-    result["authorization_evidence"] = {"filename": filename, "facts": record, "human_approvals": 0}
+    result["authorization_evidence"] = {"filename": filename, "facts": record}
     return filename
 
 
 def review_alerts(j, reason, verdict="benign"):
     j.click("link", "التحليل")
     j.click("link", "الكشف")
-    controls = j.page.get_by_role("button", name=j.text("تفاصيل ومراجعة"), exact=True)
+    controls = j.page.get_by_role("button", name=j.row_action("تفاصيل ومراجعة"))
     assert controls.count() > 0
     for index in range(controls.count()):
         controls.nth(index).click()
@@ -487,7 +469,7 @@ def native_blocker():
 @pytest.mark.usefixtures("evidence_context")
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_export_preserves_measured_zero_and_absent_response(app, language):
-    scenario = "NEXT-23-export-missing-not-zero"
+    scenario = "export-missing-not-zero"
     blocked = native_blocker()
     with local_worker_services(app.config) if NATIVE else nullcontext(), review_session(app, language, scenario) as (j, manager, result):
         describe(result)
@@ -543,7 +525,7 @@ def test_export_preserves_measured_zero_and_absent_response(app, language):
 @pytest.mark.usefixtures("evidence_context")
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_partial_source_transfer_needs_fresh_independent_review(app, monkeypatch, tls_source, language):  # noqa: F811
-    scenario = "NEXT-34-partial-transfer-review-gate"
+    scenario = "partial-transfer-review-gate"
     monkeypatch.setenv("SOCIFY_SOURCE_ALLOWLIST", "siem.example")
     first = {
         "external_id": "delivery-a",
@@ -568,7 +550,7 @@ def test_partial_source_transfer_needs_fresh_independent_review(app, monkeypatch
         review_alerts(
             j, "Encoded command text requires scope verification; the command string alone does not establish authorization or execution.", "undetermined"
         )
-        authorization_file = add_authorization(j, result, "NEXT-34")
+        authorization_file = add_authorization(j, result, scenario)
         review_alerts(
             j,
             "EX-34 independently documents a scoped log replay for delivery-a/delivery-b on DELIVERY-GATEWAY. Only that replay is benign; the records prove neither command execution nor wider compromise.",
@@ -583,7 +565,7 @@ def test_partial_source_transfer_needs_fresh_independent_review(app, monkeypatch
         first_path = snapshot(j)
         visit(manager, j.case_id)
         if NATIVE:
-            inspect_authorization(manager, AUTHORIZATION["NEXT-34"])
+            inspect_authorization(manager, AUTHORIZATION[scenario])
             original_pdf, _, _, _ = review_native_report(
                 manager,
                 first_path,
@@ -613,7 +595,7 @@ def test_partial_source_transfer_needs_fresh_independent_review(app, monkeypatch
         assert recovered["accepted"] == 1 and recovered["skipped"] == 1
         assert visible_logs(manager)["total"] == 3
         visit(j, j.case_id)
-        inspect_authorization(j, AUTHORIZATION["NEXT-34"])
+        inspect_authorization(j, AUTHORIZATION[scenario])
         review_alerts(
             j,
             "Recovered delivery-b is covered by the same EX-34 scope as delivery-a: this is a permitted isolated log replay. No live execution or attack outcome is inferred.",
@@ -669,7 +651,8 @@ def test_partial_source_transfer_needs_fresh_independent_review(app, monkeypatch
 @pytest.mark.usefixtures("evidence_context")
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_public_source_reaches_native_delivery_and_performance(app, monkeypatch, language):
-    scenario = "NEXT-36-real-source-to-delivery"
+    require_public_host(PUBLIC_URL)
+    scenario = "real-source-to-delivery"
     monkeypatch.setenv("SOCIFY_SOURCE_ALLOWLIST", "raw.githubusercontent.com")
     with local_worker_services(app.config) if NATIVE else nullcontext(), review_session(app, language, scenario) as (j, manager, result):
         describe(result)
@@ -699,7 +682,7 @@ def test_public_source_reaches_native_delivery_and_performance(app, monkeypatch,
             "The records show phishing_email then failed_login for amina one minute later. They do not establish authorization or attack success; obtain independent scope evidence before concluding.",
             "undetermined",
         )
-        authorization_file = add_authorization(j, result, "NEXT-36")
+        authorization_file = add_authorization(j, result, scenario)
         review_alerts(
             j,
             "EX-36 covers only replay of json-1/json-2 for amina at the retained times and pinned source digest. This scoped replay is benign; the public records alone prove neither authorization nor attack success.",
@@ -722,7 +705,7 @@ def test_public_source_reaches_native_delivery_and_performance(app, monkeypatch,
         performance(manager, result, 0)
         if NATIVE:
             visit(manager, j.case_id)
-            inspect_authorization(manager, AUTHORIZATION["NEXT-36"])
+            inspect_authorization(manager, AUTHORIZATION[scenario])
             approve_and_close(
                 manager,
                 path,
@@ -751,7 +734,7 @@ def test_public_source_reaches_native_delivery_and_performance(app, monkeypatch,
 @pytest.mark.usefixtures("evidence_context")
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_restored_archive_requires_local_source_and_local_approval(app, language):
-    scenario = "AFTER-39-restored-capsule-source-continuity"
+    scenario = "restored-capsule-source-continuity"
     with local_worker_services(app.config) if NATIVE else nullcontext(), review_session(app, language, scenario) as (j, manager, result):
         describe(result)
         manager_context(j, manager)

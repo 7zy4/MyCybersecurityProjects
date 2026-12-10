@@ -49,13 +49,13 @@ body:
   - type: textarea
     id: expected
     attributes:
-      label: السلوك المتوقع / Expected behaviour
+      label: السلوك المتوقع / Expected behavior
     validations:
       required: true
   - type: textarea
     id: actual
     attributes:
-      label: السلوك الفعلي / Actual behaviour
+      label: السلوك الفعلي / Actual behavior
       description: رسالة الخطأ أو رمز الرفض ومعرّف الطلب إن ظهر. The error message or refusal code, and the correlation id if shown.
     validations:
       required: true

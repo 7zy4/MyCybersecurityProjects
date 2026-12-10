@@ -1,10 +1,15 @@
 """Headers every response carries and the one log line written per request."""
 
 import time
+from urllib.parse import quote
 
 from flask import Flask, g, request
 
 from .security import correlation_id
+
+# What the request log keeps as it is in a path: the unreserved and sub-delimiter characters of RFC 3986, ":", "@" and "/".
+# Everything else, control characters, spaces and "%" included, is percent-encoded.
+LOGGED_PATH_CHARACTERS = "/:@!$&'()*+,;=-._~"
 
 
 def register_response_policy(app: Flask) -> None:
@@ -29,12 +34,14 @@ def register_response_policy(app: Flask) -> None:
             response.headers.setdefault("Cache-Control", "no-store")
         started = g.pop("request_started", None)
         if started is not None and request.endpoint != "static" and not request.path.startswith("/health/"):
-            # The path excludes the query string; bodies, headers and credentials are never logged.
+            # The path excludes the query string; bodies, headers and credentials are never logged. It is logged as it
+            # travels in a URL, percent-encoded: the decoded path may hold a line break or spaces sent as %0A or %20 by
+            # anyone, signed in or not, which would start a forged log line or a forged field.
             user = g.get("current_user")
             app.logger.info(
                 "request method=%s path=%s status=%s duration_ms=%.1f correlation_id=%s user_id=%s",
                 request.method,
-                request.path,
+                quote(request.path, safe=LOGGED_PATH_CHARACTERS),
                 response.status_code,
                 (time.perf_counter() - started) * 1000,
                 correlation_id(),

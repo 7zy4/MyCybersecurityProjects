@@ -27,7 +27,7 @@ ENCRYPTED_COLUMNS: tuple[tuple[str, str], ...] = (
 
 
 class RotationError(RuntimeError):
-    """A stored value could not be decrypted with either key; nothing was changed."""
+    """A stored value could not be decrypted with either key; its page was left unchanged."""
 
 
 def _token(value: str | bytes) -> tuple[bytes, str]:
@@ -61,44 +61,78 @@ def survey(connection: sqlite3.Connection, current_key: str | bytes) -> dict[str
     return report
 
 
-def rotate(connection: sqlite3.Connection, current_key: str | bytes, previous_key: str | bytes) -> dict[str, dict[str, int]]:
-    """Re-encrypt values held under the previous key, in one transaction, verifying each plaintext is unchanged.
+# Rows read, re-encrypted and committed together. Each page is its own short write transaction, so the rest of the
+# platform waits for one page at a time, never for the whole store, and only one page of values is held in memory. A
+# page also ends once its values reach ROTATION_BATCH_BYTES, so a column of large evidence keeps each page short too
+# (well within the 15-second busy timeout the other services wait with, socify.db).
+ROTATION_BATCH_ROWS = 100
+ROTATION_BATCH_BYTES = 16 * 1024 * 1024
 
-    Evidence tables refuse updates through triggers. Those triggers are lifted for this transaction only and restored
-    before it commits; any failure rolls everything back, triggers included.
+
+def rotate(
+    connection: sqlite3.Connection, current_key: str | bytes, previous_key: str | bytes, batch_rows: int = ROTATION_BATCH_ROWS
+) -> dict[str, dict[str, int]]:
+    """Re-encrypt values held under the previous key, page by page, verifying each plaintext is unchanged.
+
+    Each column is read in pages of ``batch_rows`` rows (or ROTATION_BATCH_BYTES of values) in rowid order, and each
+    page is re-encrypted and committed in its own ``BEGIN IMMEDIATE`` transaction. Evidence tables refuse updates
+    through triggers: those are lifted inside that transaction only and restored before it commits. A failure rolls
+    back the current page (triggers included) and stops the run; earlier pages stay committed. Values already under
+    the current key are skipped, so running the command again resumes where it stopped.
     """
+    if type(batch_rows) is not int or batch_rows < 1:
+        raise ValueError("batch_rows must be a positive integer")
     current, previous = fernet_for(current_key), fernet_for(previous_key)
     both = MultiFernet([current, previous])
     report: dict[str, dict[str, int]] = {}
-    connection.execute("BEGIN IMMEDIATE")
-    try:
-        for table, column in ENCRYPTED_COLUMNS:
-            guards = connection.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? AND sql LIKE '%BEFORE UPDATE%'", (table,)
-            ).fetchall()
-            for name, _sql in guards:
-                connection.execute(f'DROP TRIGGER "{name}"')
-            counts = {"rotated": 0, "already_current": 0}
-            rows = connection.execute(f"SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL AND {column} <> ''").fetchall()  # nosec B608
-            for rowid, value in rows:
-                token, marker = _token(value)
-                if _uses_current(current, token):
-                    counts["already_current"] += 1
-                    continue
-                try:
-                    plaintext = both.decrypt(token)
-                except InvalidToken as exc:
-                    raise RotationError(f"{table}.{column} row {rowid} cannot be decrypted with the current or the previous key") from exc
-                replacement = current.encrypt(plaintext)
-                if current.decrypt(replacement) != plaintext:
-                    raise RotationError(f"{table}.{column} row {rowid} did not survive re-encryption")
-                connection.execute(f"UPDATE {table} SET {column} = ? WHERE rowid = ?", (_stored(value, marker, replacement), rowid))  # nosec B608
-                counts["rotated"] += 1
-            for _name, sql in guards:
-                connection.execute(sql)
-            report[f"{table}.{column}"] = counts
-        connection.commit()
-    except BaseException:
-        connection.rollback()
-        raise
+    for table, column in ENCRYPTED_COLUMNS:
+        counts = {"rotated": 0, "already_current": 0}
+        after = 0
+        while True:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = connection.execute(
+                    f"SELECT rowid, {column} FROM {table} WHERE rowid > ? AND {column} IS NOT NULL AND {column} <> '' ORDER BY rowid LIMIT ?",  # nosec B608
+                    (after, batch_rows),
+                )
+                page: list[tuple[int, str | bytes]] = []
+                size = 0
+                for row in rows:
+                    page.append(row)
+                    size += len(row[1])
+                    if size >= ROTATION_BATCH_BYTES:
+                        break
+                rows.close()
+                updates = []
+                for rowid, value in page:
+                    token, marker = _token(value)
+                    if _uses_current(current, token):
+                        counts["already_current"] += 1
+                        continue
+                    try:
+                        plaintext = both.decrypt(token)
+                    except InvalidToken as exc:
+                        raise RotationError(f"{table}.{column} row {rowid} cannot be decrypted with the current or the previous key") from exc
+                    replacement = current.encrypt(plaintext)
+                    if current.decrypt(replacement) != plaintext:
+                        raise RotationError(f"{table}.{column} row {rowid} did not survive re-encryption")
+                    updates.append((_stored(value, marker, replacement), rowid))
+                if updates:
+                    guards = connection.execute(
+                        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? AND sql LIKE '%BEFORE UPDATE%'", (table,)
+                    ).fetchall()
+                    for name, _sql in guards:
+                        connection.execute(f'DROP TRIGGER "{name}"')
+                    connection.executemany(f"UPDATE {table} SET {column} = ? WHERE rowid = ?", updates)  # nosec B608
+                    for _name, sql in guards:
+                        connection.execute(sql)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+            counts["rotated"] += len(updates)
+            if len(page) < batch_rows and size < ROTATION_BATCH_BYTES:
+                break
+            after = int(page[-1][0])
+        report[f"{table}.{column}"] = counts
     return report

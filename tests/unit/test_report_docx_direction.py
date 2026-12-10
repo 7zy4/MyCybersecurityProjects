@@ -39,7 +39,7 @@ def _find(document, text):
 def test_cover_and_brand_lines_follow_the_report_direction(language):
     document = Document(io.BytesIO(render_docx(_payload(language))))
     expected = "1" if language == "ar" else "0"
-    lines = [BRAND["display_name"], BRAND["header"], BRAND["footer"], "تقرير التحقيق | Investigation report" if language == "ar" else "Investigation report"]
+    lines = [BRAND["display_name"], BRAND["header"], BRAND["footer"], "تقرير التحقيق" if language == "ar" else "Investigation report"]
     for text in lines:
         paragraph = _find(document, text)
         assert _bidi(paragraph) == expected, text

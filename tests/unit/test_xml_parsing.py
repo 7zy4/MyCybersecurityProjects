@@ -48,3 +48,28 @@ def _line_of_helper() -> int:
     source = (ROOT / "socify" / "ingestion.py").read_text(encoding="utf-8").splitlines()
     start = next(index for index, line in enumerate(source) if line.startswith("def parse_untrusted_xml("))
     return next(index + 1 for index in range(start, len(source)) if "ElementTree.fromstring(" in source[index])
+
+
+def test_a_document_that_is_not_well_formed_is_refused_in_a_sentence_with_the_line_it_stopped_at():
+    with pytest.raises(ValidationError) as refused:
+        parse_untrusted_xml(b"<Events>\n<Event><System>\n</Events>")
+    assert refused.value.public_message == "مستند XML غير صالح" and refused.value.row == 3
+
+
+def test_a_windows_event_the_parser_refuses_is_one_rejected_record_and_the_next_is_read(monkeypatch):
+    from socify import windows_logon
+    from socify.ingestion import _sysmon_xml_records
+
+    def refuse(event_id, data, hostname):
+        raise ValidationError("حقل في سجل المستشعر غير صالح أو أطول من المسموح")
+
+    monkeypatch.setattr(windows_logon, "logon_context", refuse)
+    document = (
+        b"<Events>"
+        b"<Event><System><EventID>4624</EventID><Channel>Security</Channel><Computer>dc-01</Computer></System><EventData/></Event>"
+        b'<Event><System><EventID>1</EventID><Computer>ws-01</Computer></System><EventData><Data Name="Image">cmd.exe</Data></EventData></Event>'
+        b"</Events>"
+    )
+    refused, read = list(_sysmon_xml_records(document, "lab", "digest"))
+    assert refused["__parse_error"] == "حقل في سجل المستشعر غير صالح أو أطول من المسموح" and refused["provenance"]["row"] == 1
+    assert read["event_type"] == "sysmon_1" and read["provenance"]["row"] == 2

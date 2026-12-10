@@ -5,6 +5,7 @@ from cryptography.fernet import InvalidToken
 from flask import Blueprint, jsonify, request
 
 from .analysis_transport import AnalysisUnavailableError
+from .api_contract import answers, form, identifier, query, request_body, text, upload
 from .autopsy_api import insert_record
 from .autopsy_pipeline import case_full_access
 from .autopsy_worker import compute_triage
@@ -28,8 +29,10 @@ autopsy_email_api = Blueprint("autopsy_email", __name__)
 
 
 @autopsy_email_api.post("/api/cases/<int:case_id>/samples/<int:sample_id>/email-review")
+@answers(200, 201, 404, 409, 422, 503)
 @require_permission("cases.update")
 @require_permission("evidence.download")
+@request_body({}, description="An empty object: the message is the quarantined sample in the path")
 def review_email(case_id: int, sample_id: int):
     if request.get_json(silent=True) != {}:
         return error_response("INVALID_EMAIL_REVIEW", "أرسل كائن JSON فارغًا لتحليل الرسالة المحجورة", 422)
@@ -42,7 +45,7 @@ def review_email(case_id: int, sample_id: int):
     if not sample:
         return error_response("SAMPLE_NOT_FOUND", "العينة غير متاحة", 404)
     if not sample["filename"].lower().endswith(".eml") or sample["size"] > MAXIMUM:
-        return error_response("INVALID_EMAIL_FILE", "اختر أصل EML محجورًا لا يتجاوز 2MiB", 422)
+        return error_response("INVALID_EMAIL_FILE", "اختر أصل EML محجورًا لا يتجاوز 2 MiB", 422)
     try:
         content = cipher().decrypt(sample["ciphertext"])
         if hashlib.sha256(content).hexdigest() != sample["sha256"]:
@@ -83,6 +86,8 @@ def review_email(case_id: int, sample_id: int):
 
 
 @autopsy_email_api.get("/api/cases/<int:case_id>/email-reviews")
+@answers(200, 404, 422)
+@query({"before": identifier(description="The next_before cursor of the previous page")})
 @require_permission("cases.read")
 def email_reviews(case_id: int):
     if not _case_row(case_id):
@@ -112,7 +117,13 @@ def email_reviews(case_id: int):
 
 
 @autopsy_email_api.post("/api/cases/<int:case_id>/email-triage")
+@answers(200, 201, 404, 409, 422, 503)
 @require_permission("evidence.add")
+@request_body(
+    {"raw_eml": text(description="The message source; up to 5 MiB as a file instead"), "filename": text(255, description="message.eml when left out")},
+    form({"file": upload("The .eml message, at most 5 MiB")}, required=("file",)),
+    required=("raw_eml",),
+)
 def quick_email_triage(case_id: int):
     from .autopsy_domain import canonical, custody, text_value
     from .autopsy_samples import quarantine_or_get_sample

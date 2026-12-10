@@ -23,6 +23,7 @@ concurrency:
 jobs:
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -47,6 +48,9 @@ jobs:
       - run: git diff --exit-code docs/api/openapi.yaml
       - uses: ./.github/actions/analysis-backend
       - run: python -m pytest -q --cov=socify --cov-branch --cov-report=xml --cov-report=term-missing --cov-fail-under=90 --junitxml=artifacts/quality-junit.xml
+        env:
+          # The runner has PowerShell, so the Windows test-runner cases must run here; a missing shell fails them.
+          SOCIFY_TESTS_REQUIRE_POWERSHELL: '1'
       - name: Publish unit and integration failure details
         if: always()
         run: python -m tools.junit_summary artifacts/quality-junit.xml "Unit and integration tests" --coverage coverage.xml
@@ -74,6 +78,7 @@ jobs:
         run: docker rm --force socify-ci-analysis 2>/dev/null || true
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -108,6 +113,7 @@ jobs:
     name: browser (${{ matrix.shard }}/8)
     # Playwright 1.55 supports this image; ubuntu-latest has moved to 26.04.
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     # The suite takes over three hours in one job; eight shards finish in about half an hour (tests/conftest.py).
     strategy:
       fail-fast: false
@@ -158,6 +164,7 @@ jobs:
   native-decisions:
     name: Native evidence decisions (${{ matrix.suite }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -192,10 +199,29 @@ jobs:
       - if: always()
         run: docker rm --force socify-ci-analysis 2>/dev/null || true
   container:
+    name: container (${{ matrix.mode }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # A trial on this machine only: plain HTTP on the runner's loopback, the default trusted hosts.
+          - mode: loopback
+            compose: ''
+          # The documented deployment behind a TLS proxy (docs/operations.md): HTTPS by the operator's setting, the
+          # public name in SOCIFY_TRUSTED_HOSTS and one trusted proxy in NGINX. Every compose command uses both files.
+          - mode: tls-proxy
+            compose: '-f docker-compose.yml -f docker-compose.tls-proxy.yml'
+          # The optional services as an operator turns them on: outbound delivery (the egress profile) and AI triage
+          # with the offline provider (the ai profile), each started and reporting healthy beside the rest.
+          - mode: profiles
+            compose: '--profile egress --profile ai'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Generate ephemeral keys for every container step
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
           python - <<'PY'
           import os
@@ -206,26 +232,81 @@ jobs:
                   value = secrets.token_urlsafe(48)
                   print(f"::add-mask::{value}")
                   environment.write(f"{name}={value}\n")
-              # The stack listens on the runner's loopback only, so plain HTTP is allowed on purpose.
-              environment.write("SOCIFY_ALLOW_PLAIN_HTTP=1\n")
+              if os.environ["MODE"] in ("loopback", "profiles"):
+                  # The stack listens on the runner's loopback only, so plain HTTP is allowed on purpose.
+                  environment.write("SOCIFY_ALLOW_PLAIN_HTTP=1\n")
+              else:
+                  environment.write("SOCIFY_HTTPS=1\nSOCIFY_TRUSTED_HOSTS=soc.example.com\n")
+              if os.environ["MODE"] == "profiles":
+                  # Delivery on with nothing to deliver to, and triage by the offline rules: no model server is needed.
+                  environment.write("SOCIFY_EGRESS_ENABLED=1\nSOCIFY_AI_PROVIDER=offline\n")
+              if os.environ["MODE"] == "loopback":
+                  # The recovery acceptance restarts every service, so it acts only on a project of this name.
+                  environment.write("COMPOSE_PROJECT_NAME=socify-v3-verification\n")
           PY
+      - if: matrix.mode == 'tls-proxy'
+        run: cp deploy/trusted-proxy.conf.example deploy/trusted-proxy.conf
+      # The overlay that opens the ai network to a remote model is checked as Compose reads it; it is not started.
+      - if: matrix.mode == 'profiles'
+        run: docker compose -f docker-compose.yml -f docker-compose.ai-remote.yml --profile ai config --quiet
       # --wait returns once every service reports healthy, and fails if one becomes unhealthy or exits.
-      - run: docker compose up --detach --build --wait --wait-timeout 300
+      - run: docker compose ${{ matrix.compose }} up --detach --build --wait --wait-timeout 300
+      # Asked for 127.0.0.1:5000, as the containers' own health checks ask: accepted in both modes.
       - run: curl --fail --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:5000/health/ready
-      - run: docker compose exec -T -e SOCIFY_CONTAINER_ACCEPTANCE=synthetic socify python - < tests/container/verify_autopsy.py
-      - run: docker compose ps --status running --services | grep --fixed-strings --line-regexp autopsy-worker
-      - run: docker compose ps --status running --services | grep --fixed-strings --line-regexp import-worker
-      - run: docker compose ps --status running --services | grep --fixed-strings --line-regexp analysis
+      # The ingress answers the metrics path itself, as the application answers an API path it does not have: a JSON
+      # error with status 404, never NGINX's own HTML page.
+      - name: The ingress refuses the metrics path in the application's error shape
+        run: |
+          answer="$(curl --silent --write-out '\n%{http_code} %{content_type}' http://127.0.0.1:5000/health/metrics)"
+          test "$(printf '%s\n' "$answer" | tail -n 1)" = '404 application/json'
+          printf '%s\n' "$answer" | head -n 1 | grep --quiet --fixed-strings '{"error":{"code":"NOT_FOUND",'
+      - name: The public name is served and an unlisted host is refused
+        if: matrix.mode == 'tls-proxy'
+        run: |
+          curl --fail --retry 20 --retry-delay 2 --retry-all-errors -H 'Host: soc.example.com' http://127.0.0.1:5000/health/ready
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:5000/health/ready)" = 400
+      # The synthetic journey posts over plain HTTP without a Referer, which HTTPS mode's same-origin Referer check
+      # refuses by design (tests/security/test_https_referer_check.py), so it runs in the loopback mode.
+      - if: matrix.mode == 'loopback'
+        run: docker compose ${{ matrix.compose }} exec -T -e SOCIFY_CONTAINER_ACCEPTANCE=synthetic socify python - < tests/container/verify_autopsy.py
+      # With an import and a report queued, every service restarts: the session, the queued work, the evidence digests and
+      # the custody chain survive, a report waits out an analysis outage and then completes, and the data services run
+      # unprivileged with no route out. The settings are the job's environment, so the env file it names is empty.
+      - name: Services recover from a restart without losing work
+        if: matrix.mode == 'loopback'
+        run: |
+          : > "$RUNNER_TEMP/recovery.env"
+          python3 -m tests.container.verify_recovery --env-file "$RUNNER_TEMP/recovery.env" --port 5000 --output "$RUNNER_TEMP/socify-recovery/result.json"
+          # The services it restarted last pass their health checks again before the next step reads them.
+          for attempt in $(seq 60); do
+            test -z "$(docker compose ps --format '{{.Service}} {{.Health}}' | grep -v ' healthy$')" && break
+            sleep 2
+          done
+      - run: docker compose ${{ matrix.compose }} ps --status running --services | grep --fixed-strings --line-regexp autopsy-worker
+      - run: docker compose ${{ matrix.compose }} ps --status running --services | grep --fixed-strings --line-regexp import-worker
+      - run: docker compose ${{ matrix.compose }} ps --status running --services | grep --fixed-strings --line-regexp analysis
+      - name: The optional services run
+        if: matrix.mode == 'profiles'
+        run: |
+          docker compose ${{ matrix.compose }} ps --status running --services | grep --fixed-strings --line-regexp egress
+          docker compose ${{ matrix.compose }} ps --status running --services | grep --fixed-strings --line-regexp ai-worker
+      # ps without --all lists the running containers only, so the one-shot migration, which has exited, is not among them.
       - name: Every service still reports healthy after the acceptance run
         run: |
-          docker compose ps --format '{{.Service}} {{.Health}}'
-          test -z "$(docker compose ps --format '{{.Service}} {{.Health}}' | grep -v ' healthy$')"
+          docker compose ${{ matrix.compose }} ps --format '{{.Service}} {{.Health}}'
+          test -z "$(docker compose ${{ matrix.compose }} ps --format '{{.Service}} {{.Health}}' | grep -v ' healthy$')"
+      - name: The migration exited successfully
+        run: docker compose ${{ matrix.compose }} ps --all --format '{{.Service}} {{.State}} {{.ExitCode}}' | grep --fixed-strings --line-regexp 'migrate exited 0'
+      # The images are built by now; the scan reports findings and never fails the job (.github/actions/image-scan).
+      - if: matrix.mode == 'loopback'
+        uses: ./.github/actions/image-scan
       - if: always()
-        run: docker compose logs
+        run: docker compose ${{ matrix.compose }} logs
       - if: always()
-        run: docker compose down --volumes
+        run: docker compose ${{ matrix.compose }} down --volumes
   performance:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0

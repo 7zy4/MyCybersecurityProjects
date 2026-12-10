@@ -14,7 +14,7 @@ def test_same_site_pages_are_kept(value):
     "value",
     [
         "//evil.example",
-        "/\evil.example",
+        "/\\evil.example",
         "/\t/evil.example",
         "/\n/evil.example",
         "/ /evil.example",

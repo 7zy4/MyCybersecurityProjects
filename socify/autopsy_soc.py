@@ -1,6 +1,7 @@
 from flask import Blueprint, current_app, jsonify, request
 
-from .autopsy_pipeline import full_case_scope_sql
+from .api_contract import answers, identifier, integer, query, text
+from .autopsy_pipeline import case_alert_links, full_case_scope_sql
 from .case_counts import consistent_read
 from .case_states import SQL_NO_NEW_WORK
 from .db import contains, get_db
@@ -14,6 +15,20 @@ CHANNEL = f"CASE WHEN c.status IN {SQL_NO_NEW_WORK} THEN 'closed' WHEN c.status 
 
 
 @autopsy_soc_api.get("/api/soc/monitoring")
+@answers(200, 422)
+@query(
+    {
+        "channel": text(choices=("main", "investigation", "closed"), default="main"),
+        "page": integer(1, 1000000, default=1),
+        "page_size": integer(1, 50, default=25),
+        "q": text(200, description="Text in the rule, the alert ID or the case reference or title"),
+        "case_id": identifier(),
+        "severity": text(choices=("critical", "high", "medium", "low")),
+        "mine": text(choices=("0", "1"), default="0"),
+        "sort": text(choices=("detected_at", "severity", "rule_name"), default="detected_at"),
+        "direction": text(choices=("asc", "desc"), default="desc"),
+    }
+)
 @require_permission("cases.read")
 @consistent_read
 def monitoring():
@@ -69,18 +84,21 @@ def monitoring():
     if mine == "1":
         where += " AND c.assignee=?"
         args.append(user["id"])
-    source = "alerts a JOIN incident_cases c ON c.id=a.owner_case_id LEFT JOIN rules r ON r.id=a.rule_id LEFT JOIN users u ON u.id=c.assignee"
+    # Every alert of each case, owned or linked (a team alert the case was opened from): one row per case and alert.
+    links, link_args = case_alert_links(workspace_id())
+    source = f"{links} JOIN alerts a ON a.id=link.alert_id JOIN incident_cases c ON c.id=link.case_id LEFT JOIN rules r ON r.id=a.rule_id LEFT JOIN users u ON u.id=c.assignee"
+    args = [*link_args, *args]
     counts = {key: 0 for key in ("main", "investigation", "closed")}
     for row in get_db().execute(f"SELECT {CHANNEL} AS channel,COUNT(*) AS total FROM {source} WHERE {where} GROUP BY channel", args):
         counts[row["channel"]] = row["total"]
     rows = (
         get_db()
         .execute(
-            f"""SELECT a.id,a.alert_id,a.severity,a.detected_at,a.reason,a.rule_version,r.name AS rule_name,
+            f"""SELECT a.id,a.alert_id,a.severity,a.detected_at,a.reason,a.trace,a.rule_version,r.name AS rule_name,
         c.id AS case_id,c.reference,socify_case_title(c.title, c.title_en) AS case_title,c.status AS case_status,c.version AS case_version,
         c.assignee,socify_user_name(u.name,u.name_ar,u.name_en) AS assignee_name,
         (SELECT COUNT(*) FROM alert_events ae WHERE ae.alert_id=a.id) AS evidence_events,
-        (SELECT json_extract(v.payload,'$.verdict') FROM autopsy_alert_reviews v WHERE v.alert_id=a.id) AS verdict
+        (SELECT json_extract(v.payload,'$.verdict') FROM autopsy_alert_reviews v WHERE v.alert_id=a.id AND v.case_id=c.id) AS verdict
         FROM {source} WHERE {where} AND ({CHANNEL})=?
         ORDER BY {sorts[sort]} {direction},a.id {direction} LIMIT ? OFFSET ?""",
             (*args, channel, size, (page - 1) * size),
@@ -92,9 +110,18 @@ def monitoring():
 
         # Alerts from SIEM and EDR still waiting for triage, shown on the Intake tab beside the case alert channels.
         counts["intake"] = open_count(workspace_id())
+    from .watchlist import match_view
+
+    items = []
+    for row in rows:
+        # A watchlist alert also says what it matched, for the interface to put in the reader's words; the stored
+        # trace itself stays on the server.
+        item = dict(row)
+        item["watchlist_match"] = match_view(item.pop("trace"))
+        items.append(item)
     return jsonify(
         {
-            "items": [dict(row) for row in rows],
+            "items": items,
             "total": counts[channel],
             "counts": counts,
             "page": page,

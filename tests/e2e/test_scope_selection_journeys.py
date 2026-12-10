@@ -11,6 +11,7 @@ from tests.e2e.test_review_workflow import ARTIFACTS, ReviewJourney, review_sess
 
 PRIMARY = "Authorized maintenance investigation"
 SECOND = "Email gateway correlation"
+AWAITS_ANOTHER_MANAGER = "طلبك بانتظار اعتماد مدير آخر في الفريق؛ يمكنك سحبه برفضه"
 
 
 def approve(j):
@@ -19,7 +20,25 @@ def approve(j):
 
 
 def open_card(j, title):
-    j.click("link", "فتح", j.page.locator(".case-selection-card").filter(has_text=title))
+    # Each card's Open link is named with its case.
+    j.page.locator(".case-selection-card").filter(has_text=title).get_by_role("link", name=f"{j.text('فتح')}: {title}", exact=True).click()
+    j.settle()
+
+
+def approve_as_administrator(manager, title):
+    """The team's other manager, the administrator, approves the request from their own session."""
+    page = manager.page.context.browser.new_page(locale=manager.page.evaluate("navigator.language"), viewport={"width": 1440, "height": 1000})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    administrator = ReviewJourney(page, manager.base, manager.steps)
+    try:
+        administrator.login("admin@socify.local")
+        open_card(administrator, title)
+        approve(administrator)
+        expect(page.get_by_role("button", name=administrator.text("بدء التحقيق في هذه القضية"), exact=True)).to_be_visible()
+    finally:
+        page.close()
+    assert not errors, errors
 
 
 def prepare_pair(j, manager):
@@ -34,7 +53,12 @@ def prepare_pair(j, manager):
     manager.click("button", "حفظ", dialog)
     manager.page.wait_for_url("**/cases/*")
     second = int(re.search(r"/cases/(\d+)", manager.page.url)[1])
-    approve(manager)
+    # The team has another manager, the administrator, so the manager's own request waits for them: the page says so and
+    # leaves the manager only withdrawing it, instead of an approval the server refuses.
+    expect(manager.page.get_by_text(manager.text(AWAITS_ANOTHER_MANAGER), exact=True)).to_be_visible()
+    expect(manager.page.locator("select[name=decision] option")).to_have_count(1)
+    expect(manager.page.locator("select[name=decision]")).to_have_value("rejected")
+    approve_as_administrator(manager, SECOND)
     manager.nav("القضايا")
     open_card(manager, PRIMARY)
     manager.click("button", "بدء التحقيق في هذه القضية")
@@ -111,12 +135,15 @@ def test_related_scope_goal(app, language, scenario):
             peer.click("button", "بدء التحقيق")
             assert page.evaluate("() => api('/api/investigation-selection')")["case_ids"] == [j.case_id, second]
             upload(peer, "identity-scope.json", "Identity evidence only")
+            # Choosing in the active case list only chooses; Open opens the case.
             page.get_by_role("combobox", name=peer.text("القضية النشطة")).select_option(str(second))
+            page.get_by_role("button", name=peer.text("فتح القضية المختارة"), exact=True).click()
             peer.settle()
             peer.case_id = second
             upload(peer, "email-scope.json", "Email evidence only")
             expect(page.get_by_role("cell", name="Identity evidence only", exact=True)).to_have_count(0)
             page.get_by_role("combobox", name=peer.text("القضية النشطة")).select_option(str(j.case_id))
+            page.get_by_role("button", name=peer.text("فتح القضية المختارة"), exact=True).click()
             peer.settle()
             peer.nav("السجلات")
             expect(page.get_by_role("cell", name="Identity evidence only", exact=True)).to_be_visible()
@@ -158,6 +185,8 @@ def test_hidden_case_selection_recovery(app, language, scenario):
             if scenario == "scope-remove-hidden-selection":
                 selected.get_by_role("button", name=peer.text("إلغاء الاختيار") + ": " + PRIMARY, exact=True).click()
                 expect(selected).to_be_hidden()
+                # The search lists no checkbox for that case, so the keyboard goes to the page heading, not the document.
+                expect(page.locator("#workspace h1")).to_be_focused()
                 # The selection bar shows only while something is chosen: with nothing chosen there is no way to start.
                 expect(page.get_by_role("button", name=peer.text("بدء التحقيق"), exact=True)).to_be_hidden()
                 search(peer, SECOND)

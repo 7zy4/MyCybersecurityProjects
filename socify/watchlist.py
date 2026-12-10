@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import LARGEST_ID, answers, boolean, integer, query, request_body, text
 from .api_tokens import accepts_token
 from .audit import record_audit
 from .case_states import EVIDENCE_LOCKED
@@ -18,14 +19,82 @@ from .security import actor_id, current_user, error_response, has_permission, re
 from .timeutils import iso_now
 from .validation import ValidationError, public_error_message
 
+# How a watchlist alert's reason starts: the quick report counts the case's watchlist alerts by it.
+WATCHLIST_MARKER = "[Watchlist Match]"
+
 watchlist_api = Blueprint("watchlist", __name__)
 
 INDICATOR_TYPES = {"email", "ip", "cidr", "domain", "url", "sha256"}
+# Active indicators a team may hold. Every active indicator is checked against every new event, so the list is bounded
+# where entries are added or switched on, never by leaving some out of the check.
+MAX_ACTIVE_ENTRIES = 1000
+ACTIVE_LIMIT_MESSAGE = "بلغت قائمة المراقبة الحد الأقصى للمؤشرات المفعّلة؛ أوقف مؤشرًا لم يعد مطلوبًا ثم أعد المحاولة"
+# Events one retroactive scan reads; the answer says where the next scan starts when the case holds more.
+SCAN_PAGE = 5000
 EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$")
 DOMAIN_PATTERN = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 IPV4_IN_TEXT = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 WATCHLIST_RULE_NAME = "[SOCify Watchlist] Indicator Match"
+# Notes the interface adds itself when a person watches a value from a case view are stored as codes and put in words
+# where they are shown (static/soc-workbench.js), so each reader sees them in their own language. "email_attachment:"
+# carries the attachment's file name after the colon. The alert reason below is English text, so it reads them in English.
+NOTE_CODES = {
+    "retained_email_address": "Retained email address",
+    "retained_email_url": "Retained email URL",
+    "case_observable": "Case observable",
+}
+ATTACHMENT_NOTE = "email_attachment:"
+
+
+def note_text(note: str) -> str:
+    """A stored note as English words for the alert reason: a code in words, anything a person typed as written."""
+    if note in NOTE_CODES:
+        return NOTE_CODES[note]
+    if note.startswith(ATTACHMENT_NOTE):
+        return f"Attachment {note[len(ATTACHMENT_NOTE) :]}"
+    return note
+
+
+def note_code(note: str) -> str:
+    """A stored note with the English words the interface stored before the codes read as the code they became."""
+    legacy = {text: code for code, text in NOTE_CODES.items()}
+    if note in legacy:
+        return legacy[note]
+    if note.startswith("Attachment ") and len(note) > len("Attachment "):
+        return ATTACHMENT_NOTE + note[len("Attachment ") :]
+    return note
+
+
+# The words of each note code in the interface's source language, for the printed quick report (its English catalogue
+# reads them in English). The interface has the same words (static/soc-workbench.js).
+NOTE_WORDS = {
+    "retained_email_address": "عنوان بريد من رسالة محفوظة",
+    "retained_email_url": "رابط من رسالة محفوظة",
+    "case_observable": "مؤشر مرصود في القضية",
+}
+ATTACHMENT_WORDS = "مرفق رسالة"
+INDICATOR_WORDS = {"email": "بريد إلكتروني", "ip": "عنوان IP", "cidr": "نطاق شبكة CIDR", "domain": "نطاق", "url": "رابط URL", "sha256": "بصمة SHA-256"}
+
+
+def match_view(trace: object) -> dict[str, Any] | None:
+    """What a watchlist alert matched, read from its stored trace: the indicator's type and value, the note its entry
+    carried (as a code where it was one) and the matched event. Its reason is a fixed English sentence; the interface and
+    the printed quick report put this in words in the reader's language instead. None for any other alert."""
+    try:
+        data = json.loads(trace) if isinstance(trace, str) else trace
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("policy") != "watchlist_match":
+        return None
+    events = data.get("matched_event_ids") or []
+    note = data.get("note")
+    return {
+        "indicator_type": str(data.get("indicator_type") or ""),
+        "indicator_value": str(data.get("indicator_value") or ""),
+        "note": note_code(note) if isinstance(note, str) and note else None,
+        "event_id": events[0] if events and isinstance(events[0], int) else None,
+    }
 
 
 def migrate(connection: sqlite3.Connection) -> None:
@@ -73,13 +142,21 @@ def normalize_watchlist_indicator(indicator_type: str, raw_value: str) -> str:
         if not EMAIL_PATTERN.match(lowered):
             raise ValidationError("صيغة البريد الإلكتروني غير صالحة")
         return lowered
+    # A zone (fe80::1%eth0) names an interface of one machine, not an address anyone can watch for. ipaddress keeps the
+    # text after "%" on some forms and silently drops it on others (an IPv4-mapped address, a range with host bits), so
+    # any value with a zone is refused as an invalid address or range is, as a case indicator is
+    # (socify.autopsy_domain.normalize_indicator). Events keep their zones; only the watched value may not have one.
     if kind == "ip":
         try:
+            if "%" in val:
+                raise ValueError("an address with a zone is not an indicator")
             return str(_normalize_ip_obj(val))
         except ValueError as exc:
             raise ValidationError("عنوان IP غير صالح") from exc
     if kind == "cidr":
         try:
+            if "%" in val:
+                raise ValueError("a range with a zone is not an indicator")
             net = ipaddress.ip_network(val, strict=False)
             return str(net)
         except ValueError as exc:
@@ -114,6 +191,10 @@ def _entry_view(row: sqlite3.Row) -> dict[str, Any]:
         if data.get(key) is not None and not case_visible(int(data[key]), user):
             data[key] = None
     return data
+
+
+WATCHED_SEVERITY = text(nullable=True, description="critical, high, medium or low, read case-insensitively; high when a new entry leaves it out")
+WATCHED_NOTE = text(nullable=True, description="Up to 500 characters once surrounding spaces are removed")
 
 
 def _text(body: dict[str, Any], key: str, default: str = "") -> str:
@@ -221,15 +302,15 @@ def _event_matches_watchlist_entry(
     return False, ""
 
 
-def evaluate_watchlist_for_event(connection: sqlite3.Connection, event_id: int) -> list[int]:
+def evaluate_watchlist_for_event(connection: sqlite3.Connection, event_id: int, existing: list[int] | None = None) -> list[int]:
+    """Raise an alert for each active entry the event matches, once per entry and event, and return the new alerts' ids.
+    A match whose alert was raised earlier (when the event was stored, or by a scan of another case) raises nothing; when
+    ``existing`` is given, that earlier alert's id is added to it."""
     row = connection.execute("SELECT * FROM security_events WHERE id = ?", (event_id,)).fetchone()
     if not row or row["source"] == "rules_engine" or not row["autopsy_active"] or row["source_type"] == "synthetic":
         return []
     ws_id = int(row["workspace_id"])
-    entries = connection.execute(
-        "SELECT * FROM watchlist_entries WHERE workspace_id = ? AND is_active = 1 ORDER BY id LIMIT 1000",
-        (ws_id,),
-    ).fetchall()
+    entries = connection.execute("SELECT * FROM watchlist_entries WHERE workspace_id = ? AND is_active = 1 ORDER BY id", (ws_id,)).fetchall()
     if not entries:
         return []
 
@@ -264,7 +345,10 @@ def evaluate_watchlist_for_event(connection: sqlite3.Connection, event_id: int) 
         # The trailing separator is part of the key format; dropping it would re-raise alerts that already exist.
         dedup_material = f"watchlist|{entry['id']}|event|{event_id}|"
         dedup_key = hashlib.sha256(dedup_material.encode()).hexdigest()
-        if connection.execute("SELECT 1 FROM alerts WHERE dedup_key = ?", (dedup_key,)).fetchone():
+        earlier = connection.execute("SELECT id, workspace_id FROM alerts WHERE dedup_key = ?", (dedup_key,)).fetchone()
+        if earlier is not None:
+            if existing is not None and earlier["workspace_id"] == ws_id:
+                existing.append(int(earlier["id"]))
             continue
         if rule_id is None:
             rule_id = _ensure_watchlist_rule_id(connection, ws_id, row["created_by"])
@@ -273,8 +357,8 @@ def evaluate_watchlist_for_event(connection: sqlite3.Connection, event_id: int) 
         sev = str(entry["severity"] or "high").lower()
         if sev not in SEVERITIES:
             sev = "high"
-        note_suffix = f" ({entry['note']})" if entry["note"] else ""
-        reason = f"[Watchlist Match] {entry['indicator_type'].upper()} {entry['value']}{note_suffix} matched event #{event_id}"
+        note_suffix = f" ({note_text(entry['note'])})" if entry["note"] else ""
+        reason = f"{WATCHLIST_MARKER} {entry['indicator_type'].upper()} {entry['value']}{note_suffix} matched event #{event_id}"
         alert_pub_id = public_id("ALT")
         trace = {
             "policy": "watchlist_match",
@@ -283,6 +367,8 @@ def evaluate_watchlist_for_event(connection: sqlite3.Connection, event_id: int) 
             "indicator_value": entry["value"],
             "detail": match_detail,
             "matched_event_ids": [event_id],
+            # The entry's note as stored (a code or a person's words), for match_view().
+            "note": entry["note"] or None,
         }
         cursor = connection.execute(
             """INSERT INTO alerts
@@ -315,12 +401,29 @@ def evaluate_watchlist_for_event(connection: sqlite3.Connection, event_id: int) 
 
 
 @watchlist_api.get("/api/watchlist")
+@answers(200, 422)
+@query(
+    {
+        "type": text(choices=INDICATOR_TYPES, description="An indicator type, in any letter case"),
+        "q": text(description="Text in the value or its description, in any letter case"),
+        "active_only": text(description="1 lists only active entries"),
+        "page": integer(1, 1000000, default=1),
+        "page_size": integer(1, 500, default=500),
+    }
+)
 @accepts_token("search:read")
 @require_permission("cases.read")
 def list_watchlist():
     kind_filter = (request.args.get("type") or "").strip().lower()
     query = (request.args.get("q") or "").strip().lower()
     active_only = request.args.get("active_only") == "1"
+    try:
+        page = int(request.args.get("page", 1))
+        page_size = int(request.args.get("page_size", 500))
+        if not 1 <= page <= 1000000 or not 1 <= page_size <= 500:
+            raise ValueError
+    except ValueError:
+        return error_response("INVALID_PAGINATION", "قيم الترقيم غير صالحة", 422)
 
     sql = "SELECT * FROM watchlist_entries WHERE workspace_id = ?"
     params: list[Any] = [workspace_id()]
@@ -334,13 +437,43 @@ def list_watchlist():
     if query:
         sql += " AND (LOWER(value) LIKE ? ESCAPE '\\' OR LOWER(note) LIKE ? ESCAPE '\\')"
         params.extend([contains(query), contains(query)])
-    sql += " ORDER BY is_active DESC, hits_count DESC, id DESC LIMIT 500"
-    rows = get_db().execute(sql, params).fetchall()
-    return jsonify({"items": [_entry_view(row) for row in rows], "total": len(rows)})
+    total = int(get_db().execute(f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0])
+    sql += " ORDER BY is_active DESC, hits_count DESC, id DESC LIMIT ? OFFSET ?"
+    rows = get_db().execute(sql, (*params, page_size, (page - 1) * page_size)).fetchall()
+    return jsonify(
+        {
+            "items": [_entry_view(row) for row in rows],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "has_more": page * page_size < total,
+            "active_limit": MAX_ACTIVE_ENTRIES,
+        }
+    )
+
+
+def _active_limit_reached(ws_id: int) -> bool:
+    """Inside the write transaction: True when switching one more indicator on would pass the team's limit."""
+    active = get_db().execute("SELECT COUNT(*) FROM watchlist_entries WHERE workspace_id = ? AND is_active = 1", (ws_id,)).fetchone()[0]
+    return int(active) >= MAX_ACTIVE_ENTRIES
 
 
 @watchlist_api.post("/api/watchlist")
+@answers(200, 201, 400, 403, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "indicator_type": text(choices=INDICATOR_TYPES, nullable=True, description="The kind of indicator, read case-insensitively"),
+        "type": text(choices=INDICATOR_TYPES, nullable=True, description="An older name for indicator_type, read when indicator_type is absent or null"),
+        "value": text(512, min_length=1, description="The indicator, normalized for its type; surrounding spaces are ignored"),
+        "severity": WATCHED_SEVERITY,
+        "note": WATCHED_NOTE,
+        "source_case_id": integer(nullable=True, description="The case the indicator was found in"),
+    },
+    required=("value",),
+    # The kind is required under either name: without one the indicator is refused (INVALID_WATCHLIST_INDICATOR).
+    required_any=(("indicator_type", "type"),),
+)
 def create_watchlist_entry():
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
@@ -379,8 +512,18 @@ def create_watchlist_entry():
             if not existing["is_active"] and not has_permission(current_user(), "intel.manage"):
                 # Adding a switched-off value again would switch it back on: the intelligence owner's call, as on the list.
                 return error_response("PERMISSION_DENIED", "إيقاف مؤشرات قائمة المراقبة وتفعيلها لمدير الاستخبارات", 403)
+            if not existing["is_active"] and _active_limit_reached(ws_id):
+                return error_response("WATCHLIST_LIMIT_REACHED", ACTIVE_LIMIT_MESSAGE, 409, {"limit": MAX_ACTIVE_ENTRIES})
+            stored_note = existing["note"] or ""
+            if not has_permission(current_user(), "intel.manage"):
+                # Adding a value again may only make it louder: without the intelligence owner's permission it never lowers
+                # the severity nor replaces the note of an entry someone else added (as PATCH, see _weakening_refusal).
+                severity = max(severity, existing["severity"], key=SEVERITY_RANK.__getitem__)
+                if existing["created_by"] != actor_id():
+                    note = ""
+            note = note or stored_note
             get_db().execute(
-                "UPDATE watchlist_entries SET is_active = 1, severity = ?, note = COALESCE(NULLIF(?, ''), note), updated_at = ? WHERE id = ?",
+                "UPDATE watchlist_entries SET is_active = 1, severity = ?, note = ?, updated_at = ? WHERE id = ?",
                 (severity, note, now, existing["id"]),
             )
             # Adding a watched value again can switch it back on and change its severity: recorded like any other change.
@@ -394,11 +537,15 @@ def create_watchlist_entry():
                     "value": normalized_val,
                     "severity": severity,
                     "previous_severity": existing["severity"],
+                    "note": note,
+                    "previous_note": stored_note,
                     "reactivated": not existing["is_active"],
                 },
             )
             updated = get_db().execute("SELECT * FROM watchlist_entries WHERE id = ?", (existing["id"],)).fetchone()
             return jsonify({**_entry_view(updated), "duplicate": True}), 200
+        if _active_limit_reached(ws_id):
+            return error_response("WATCHLIST_LIMIT_REACHED", ACTIVE_LIMIT_MESSAGE, 409, {"limit": MAX_ACTIVE_ENTRIES})
         cursor = get_db().execute(
             """INSERT INTO watchlist_entries
                (workspace_id, indicator_type, value, severity, note, source_case_id, is_active, hits_count, created_by, created_at, updated_at)
@@ -411,8 +558,29 @@ def create_watchlist_entry():
     return jsonify(_entry_view(row)), 201
 
 
+SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+
+def _weakening_refusal(row: sqlite3.Row, severity: str, note: str):
+    """Lowering an entry's severity, or changing or emptying the note of an entry someone else added, weakens what the
+    whole team's matching says, like switching the entry off: the intelligence owner's call (intel.manage). Raising the
+    severity, and editing the note of one's own entry, stay open to whoever may update cases."""
+    if has_permission(current_user(), "intel.manage"):
+        return None
+    if SEVERITY_RANK[severity] < SEVERITY_RANK[row["severity"]]:
+        return error_response("PERMISSION_DENIED", "خفض خطورة مؤشر في قائمة المراقبة لمدير الاستخبارات", 403)
+    if note != (row["note"] or "") and row["created_by"] != actor_id():
+        return error_response("PERMISSION_DENIED", "تعديل ملاحظة مؤشر أضافه غيرك أو حذفها لمدير الاستخبارات", 403)
+    return None
+
+
 @watchlist_api.patch("/api/watchlist/<int:entry_id>")
+@answers(200, 400, 403, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {"is_active": boolean(description="Switching an indicator off or on needs intel.manage"), "severity": WATCHED_SEVERITY, "note": WATCHED_NOTE},
+    description="Only the fields sent change",
+)
 def update_watchlist_entry(entry_id: int):
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
@@ -429,6 +597,8 @@ def update_watchlist_entry(entry_id: int):
         if is_active != int(row["is_active"]) and not has_permission(current_user(), "intel.manage"):
             # The list watches the whole team's events: switching an indicator off or on is the intelligence owner's call.
             return error_response("PERMISSION_DENIED", "إيقاف مؤشرات قائمة المراقبة وتفعيلها لمدير الاستخبارات", 403)
+        if is_active and not row["is_active"] and _active_limit_reached(workspace_id()):
+            return error_response("WATCHLIST_LIMIT_REACHED", ACTIVE_LIMIT_MESSAGE, 409, {"limit": MAX_ACTIVE_ENTRIES})
         try:
             severity = _text(body, "severity", row["severity"]).strip().lower()
             note = _text(body, "note", row["note"] or "").strip()
@@ -438,6 +608,8 @@ def update_watchlist_entry(entry_id: int):
             return error_response("INVALID_SEVERITY", "درجة الخطورة غير صالحة", 422)
         if len(note) > 500:
             return error_response("INVALID_NOTE", "الملاحظة تتجاوز 500 محرف", 422)
+        if refusal := _weakening_refusal(row, severity, note):
+            return refusal
         # The state is written only when the request names it, so an edit of the note never switches an indicator.
         state = ", is_active = ?" if "is_active" in body else ""
         get_db().execute(
@@ -449,7 +621,13 @@ def update_watchlist_entry(entry_id: int):
             "update",
             "watchlist",
             entry_id,
-            details={"is_active": bool(is_active), "severity": severity, "previous_severity": row["severity"]},
+            details={
+                "is_active": bool(is_active),
+                "severity": severity,
+                "previous_severity": row["severity"],
+                "note": note,
+                "previous_note": row["note"] or "",
+            },
         )
         updated = get_db().execute("SELECT * FROM watchlist_entries WHERE id = ? AND workspace_id = ?", (entry_id, workspace_id())).fetchone()
     if updated is None:
@@ -458,6 +636,7 @@ def update_watchlist_entry(entry_id: int):
 
 
 @watchlist_api.delete("/api/watchlist/<int:entry_id>")
+@answers(200, 404)
 @require_permission("intel.manage")
 def delete_watchlist_entry(entry_id: int):
     row = get_db().execute("SELECT * FROM watchlist_entries WHERE id = ? AND workspace_id = ?", (entry_id, workspace_id())).fetchone()
@@ -472,10 +651,13 @@ def delete_watchlist_entry(entry_id: int):
 
 
 @watchlist_api.post("/api/cases/<int:case_id>/watchlist-scan")
+@answers(200, 404, 409, 422)
 @require_permission("cases.update")
+@request_body({"after_id": integer(0, LARGEST_ID, description="The next_after_id of the page before; 0 or absent for the first page")}, optional=True)
 def scan_case_against_watchlist(case_id: int):
     from .autopsy_domain import custody, touch_case
-    from .cases import _case_row
+    from .autopsy_pipeline import CASE_EVENT_SQL
+    from .cases import _case_row, record_alert_evidence
 
     case = _case_row(case_id)
     if not case:
@@ -483,16 +665,26 @@ def scan_case_against_watchlist(case_id: int):
     if case["status"] in EVIDENCE_LOCKED:
         return error_response("CASE_CLOSED", "القضية مغلقة", 409)
 
+    body = request.get_json(silent=True)
+    body = {} if body is None else body
+    after_id = body.get("after_id", 0) if isinstance(body, dict) else None
+    if not isinstance(body, dict) or type(after_id) is not int or not 0 <= after_id <= 2**63 - 1:
+        return error_response("INVALID_WATCHLIST_SCAN", "حدد مؤشر الصفحة التالية برقم صحيح", 422)
+    # Every event of the case: its own and those attached to it from the team's queue, a page at a time.
     events = (
         get_db()
         .execute(
-            "SELECT id FROM security_events WHERE workspace_id = ? AND owner_case_id = ? AND autopsy_active = 1 AND source != 'rules_engine' ORDER BY id LIMIT 5000",
-            (workspace_id(), case_id),
+            f"SELECT e.id FROM security_events e WHERE e.workspace_id = ? AND {CASE_EVENT_SQL} AND e.autopsy_active = 1 AND e.source != 'rules_engine' "
+            "AND e.id > ? ORDER BY e.id LIMIT ?",
+            (workspace_id(), case_id, case_id, after_id, SCAN_PAGE + 1),
         )
         .fetchall()
     )
+    truncated = len(events) > SCAN_PAGE
+    events = events[:SCAN_PAGE]
     matches: list[dict[str, Any]] = []
     alerts_created = 0
+    alerts_attached = 0
     now = iso_now()
     user_id = actor_id()
 
@@ -504,8 +696,23 @@ def scan_case_against_watchlist(case_id: int):
         if current["status"] in EVIDENCE_LOCKED:
             return error_response("CASE_CLOSED", "القضية مغلقة", 409)
         for ev in events:
-            new_alert_ids = evaluate_watchlist_for_event(get_db(), int(ev["id"]))
-            for alert_id in new_alert_ids:
+            # A match raised earlier (when a team-queue event was stored, or by the scan of another case it is attached
+            # to) is this case's match too: it is attached here and counted apart from the alerts this scan raises. It
+            # keeps its place in the team queue; an alert another case owns is not this case's to take.
+            earlier_ids: list[int] = []
+            new_alert_ids = evaluate_watchlist_for_event(get_db(), int(ev["id"]), earlier_ids)
+            found = [(alert_id, False) for alert_id in new_alert_ids] + [
+                (alert_id, True)
+                for alert_id in earlier_ids
+                if get_db()
+                .execute(
+                    "SELECT 1 FROM alerts a WHERE a.id = ? AND (a.owner_case_id IS NULL OR a.owner_case_id = ?) "
+                    "AND NOT EXISTS (SELECT 1 FROM case_alerts l WHERE l.case_id = ? AND l.alert_id = a.id)",
+                    (alert_id, case_id, case_id),
+                )
+                .fetchone()
+            ]
+            for alert_id, existing in found:
                 alert = get_db().execute("SELECT reason, dedup_key, evidence, trace FROM alerts WHERE id = ?", (alert_id,)).fetchone()
                 if not alert:
                     continue
@@ -513,10 +720,7 @@ def scan_case_against_watchlist(case_id: int):
                     "INSERT OR IGNORE INTO case_alerts(case_id, alert_id, attached_by, attached_at) VALUES (?, ?, ?, ?)",
                     (case_id, alert_id, user_id, now),
                 )
-                get_db().execute(
-                    "INSERT OR IGNORE INTO case_evidence(case_id, evidence_type, reference_id, title, sha256, provenance, added_by, added_at) VALUES (?, 'alert', ?, ?, ?, ?, ?, ?)",
-                    (case_id, str(alert_id), alert["reason"][:255], alert["dedup_key"], alert["evidence"], user_id, now),
-                )
+                record_alert_evidence(get_db(), case_id, alert_id, user_id, now)
                 trace_obj = json.loads(alert["trace"])
                 matches.append(
                     {
@@ -526,12 +730,27 @@ def scan_case_against_watchlist(case_id: int):
                         "indicator_type": trace_obj.get("indicator_type"),
                         "value": trace_obj.get("indicator_value"),
                         "reason": alert["reason"],
+                        "existing": existing,
                     }
                 )
-                alerts_created += 1
-        if alerts_created:
-            custody(case_id, "watchlist_retroactive_scan", {"events_scanned": len(events), "alerts_created": alerts_created})
+                if existing:
+                    alerts_attached += 1
+                else:
+                    alerts_created += 1
+        counts = {"events_scanned": len(events), "alerts_created": alerts_created, "alerts_attached": alerts_attached}
+        if alerts_created or alerts_attached:
+            custody(case_id, "watchlist_retroactive_scan", counts)
             touch_case(case_id)
-        record_audit(get_db(), "watchlist_scan", "case", case_id, details={"events_scanned": len(events), "alerts_created": alerts_created})
+        record_audit(get_db(), "watchlist_scan", "case", case_id, details=counts)
 
-    return jsonify({"case_id": case_id, "events_scanned": len(events), "alerts_created": alerts_created, "matches": matches}), 200
+    return jsonify(
+        {
+            "case_id": case_id,
+            "events_scanned": len(events),
+            "alerts_created": alerts_created,
+            "alerts_attached": alerts_attached,
+            "matches": matches,
+            "truncated": truncated,
+            "next_after_id": int(events[-1]["id"]) if truncated else None,
+        }
+    ), 200

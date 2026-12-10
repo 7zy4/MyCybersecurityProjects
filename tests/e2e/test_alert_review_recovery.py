@@ -24,7 +24,7 @@ def stored_review(journey):
 
 
 def review_button(journey):
-    return journey.page.get_by_role("button", name=journey.text("تفاصيل ومراجعة"), exact=True)
+    return journey.page.get_by_role("button", name=journey.row_action("تفاصيل ومراجعة"))
 
 
 @pytest.mark.e2e

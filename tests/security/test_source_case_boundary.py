@@ -24,18 +24,20 @@ def test_machine_source_key_cannot_choose_another_case(app, client, login_as, ca
 
 
 @pytest.mark.parametrize("case_query", ["9" * 5000, "-1", "invalid"], ids=["oversized", "negative", "not-numeric"])
-def test_source_rejects_invalid_case_query_without_interrupting_delivery(autopsy_case, client, case_query):
+def test_source_rejects_invalid_case_query_without_interrupting_delivery(autopsy_case, client, login_as, case_query):
+    login_as("soc_manager")
     created = client.post(f"/api/cases/{autopsy_case}/siem-connectors", json={"name": "Gateway", "type": "http"}).json
     path = f"/api/sources/{created['id']}/ingest"
     headers = {"X-SOCify-Source-Key": created["ingest_key"]}
     payload = {"events": [{"title": "Retained gateway event"}]}
     response = client.post(path, query_string={"case_id": case_query}, headers=headers, json=payload)
-    assert response.status_code in {403, 422}
+    assert (response.status_code, response.json["error"]["code"]) == (422, "INVALID_CASE")
     assert client.get(f"/api/cases/{autopsy_case}/logs").json["total"] == 0
     assert client.post(path, headers=headers, json=payload).json["accepted"] == 1
 
 
-def test_delivery_retries_preserve_case_evidence_and_remain_scoped(autopsy_case, client, database):
+def test_delivery_retries_preserve_case_evidence_and_remain_scoped(autopsy_case, client, database, login_as):
+    login_as("soc_manager")
     case_path = f"/api/cases/{autopsy_case}"
     payload = {"events": [{"title": "Retained gateway event"}]}
     created = client.post(case_path + "/siem-connectors", json={"name": "Gateway", "type": "http"}).json

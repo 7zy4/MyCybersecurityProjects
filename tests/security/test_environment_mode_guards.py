@@ -21,6 +21,26 @@ def test_development_server_never_starts_in_a_normalized_production_mode(monkeyp
         run.main()
 
 
+@pytest.mark.parametrize("module", ["run_ai_worker", "run_autopsy_worker", "run_import_worker"])
+@pytest.mark.parametrize("value", ["production", "PRODUCTION", " Production "])
+def test_worker_entry_points_read_production_as_the_application_does(monkeypatch, module, value):
+    """A worker under any spelling of production uses the environment it was given, as the web service does; it never
+    reaches for the checkout's settings and stops with a message about keys."""
+    import importlib
+    import sys
+
+    worker = importlib.import_module(f"scripts.{module}")
+    monkeypatch.setenv("SOCIFY_ENV", value)
+    monkeypatch.setattr(sys, "argv", [module, "--once"])
+    monkeypatch.setattr(worker, "create_app", lambda: type("App", (), {"config": {"AI_PROVIDER": "offline"}})())
+    # The stop request would install signal handlers in the test process; the loop itself is not under test.
+    monkeypatch.setattr(worker, "StopRequest", lambda: type("Stop", (), {"install": lambda self: self})())
+    served = []
+    monkeypatch.setattr(worker, "serve", lambda *arguments: served.append(arguments))
+    worker.main()
+    assert len(served) == 1
+
+
 @pytest.mark.parametrize("value", ["production", "PRODUCTION", " Production "])
 def test_demonstration_data_is_never_seeded_in_production(monkeypatch, tmp_path, value):
     from socify.db import connect_path
@@ -96,3 +116,20 @@ def test_unset_and_empty_values_keep_the_defaults(monkeypatch):
     monkeypatch.setenv("SOCIFY_TRUSTED_PROXIES", " 2 ")
     config = build_config()
     assert (config["RATE_LIMIT_LOGIN_ATTEMPTS"], config["RATE_LIMIT_LOGIN_WINDOW_SECONDS"], config["TRUSTED_PROXY_HOPS"]) == (5, 900, 2)
+
+
+@pytest.mark.parametrize("value", ["prod", "staging", "developement", "live"])
+def test_an_unknown_environment_name_stops_start_up(monkeypatch, value):
+    from socify.config import build_config
+
+    monkeypatch.setenv("SOCIFY_ENV", value)
+    with pytest.raises(RuntimeError, match="SOCIFY_ENV must be development, production or test"):
+        build_config()
+
+
+@pytest.mark.parametrize("value", ["development", "test", " Development "])
+def test_the_known_environment_names_start(monkeypatch, value):
+    from socify.config import build_config
+
+    monkeypatch.setenv("SOCIFY_ENV", value)
+    assert build_config()["ENV_NAME"] == value.strip().lower()

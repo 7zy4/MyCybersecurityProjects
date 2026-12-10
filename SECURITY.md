@@ -42,7 +42,7 @@
 
 ### How to report
 
-Do not post credentials, sensitive evidence or exploit details in a public issue. Report through [GitHub private vulnerability reporting](https://github.com/7zy4/SOCifyProject/security/advisories/new): the report reaches the maintainer only and is never visible to the public. Include the expected and actual behaviour, the impact, safe steps to reproduce, and the affected commit or container image. Remove passwords, tokens and real logs from attachments.
+Do not post credentials, sensitive evidence or exploit details in a public issue. Report through [GitHub private vulnerability reporting](https://github.com/7zy4/SOCifyProject/security/advisories/new): the report reaches the maintainer only and is never visible to the public. Include the expected and actual behavior, the impact, safe steps to reproduce, and the affected commit or container image. Remove passwords, tokens and real logs from attachments.
 
 ### Testing scope
 

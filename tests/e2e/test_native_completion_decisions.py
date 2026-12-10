@@ -1,8 +1,7 @@
-"""Complete four existing native conditions; variants are not new user families.
+"""Native report review comes before closure and delivery, through the interface.
 
-All decisions use the interface. A real isolated renderer is required for native
-acceptance; Windows records the reachable boundary and skips without approving,
-closing, manufacturing formats, or claiming completion.
+A real isolated renderer is required to read the native files; on Windows each journey records how far it got and skips
+without approving or closing anything.
 """
 
 import hashlib
@@ -27,7 +26,7 @@ from tests.e2e.test_performance_decision_journeys import open_case, plain, save_
 from tests.e2e.test_performance_goal_journeys import counter, period
 from tests.e2e.test_report_recovery_journeys import report
 from tests.e2e.test_source_goal_journeys import create_connector
-from tests.e2e.test_source_lifecycle_journeys import source_row
+from tests.e2e.test_source_lifecycle_journeys import closed_case_pull_refusal
 from tests.e2e.test_timeline_decision_journeys import local_input
 from tests.integration.test_source_https_transport import tls_source  # noqa: F401 -- real owned TLS peer
 
@@ -44,27 +43,10 @@ def evidence_directory(monkeypatch):
     monkeypatch.setattr(native, "ARTIFACTS", ARTIFACTS)
 
 
-def describe(result):
-    result.update(
-        plan_id="-".join(result["scenario"].split("-")[:2]),
-        kind="Existing native acceptance condition, scripted interface decisions",
-        human_participants=0,
-        count_as_new_semantic_condition=False,
-        native_condition_completed=False,
-        setup="Isolated seeded accounts and harmless retained fixture evidence; no fabricated approval, closure or renderer output.",
-        test_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        renderer_sha256=hashlib.sha256(Path("socify/autopsy_report_render.py").read_bytes()).hexdigest(),
-    )
-
-
 def finish(result):
     blocked = native.native_blocker()
     if blocked:
-        result.update(
-            status="partial_native_blocked", native_blocker=blocked, completion_claim="Native reading, approval and downstream delivery remain unverified."
-        )
-    else:
-        result.update(native_condition_completed=True, completion_claim="Existing scripted condition completed in this language; no human or new-family claim.")
+        result.update(status="partial_native_blocked", native_blocker=blocked)
     (ARTIFACTS / f"{result['scenario']}-{result['language']}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     if blocked:
         pytest.skip(blocked)
@@ -176,13 +158,12 @@ def returned_activity(j, result, opened):
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
-@pytest.mark.parametrize("scenario", ["NEXT-08-tasks-done-case-awaits-review", "NEXT-11-concurrent-dashboard-snapshot"])
+@pytest.mark.parametrize("scenario", ["tasks-done-case-awaits-review", "concurrent-dashboard-snapshot"])
 def test_native_review_precedes_closure_and_returning_lead_delivery(app, language, scenario):
     with local_worker_services(app.config) if native.NATIVE else nullcontext(), sessions.review_session(app, language, scenario) as (j, manager, result):
-        describe(result)
         digest, path = retained_work(j)
         original_id = j.case_id
-        later = next_case(j) if scenario.startswith("NEXT-11") else None
+        later = next_case(j) if scenario == "concurrent-dashboard-snapshot" else None
         j.case_id, j.case_url = original_id, f"{j.base}/cases/{original_id}"
         native.manager_context(j, manager)
         j.nav("الأداء")
@@ -240,13 +221,12 @@ def test_native_review_precedes_closure_and_returning_lead_delivery(app, languag
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_reopened_source_requires_fresh_native_review_before_redelivery(app, monkeypatch, tls_source, language):  # noqa: F811
     monkeypatch.setenv("SOCIFY_SOURCE_ALLOWLIST", "siem.example")
-    scenario = "NEXT-22-pull-into-closed-case"
+    scenario = "pull-into-closed-case"
     body = json.dumps({"external_id": "later-review-1", "title": "Later gateway evidence", "hostname": "LATER-GATEWAY"}).encode() + b"\n"
     tls_source["responses"]["body"] = body
     with local_worker_services(app.config) if native.NATIVE else nullcontext(), sessions.review_session(app, language, scenario) as (j, manager, result):
-        describe(result)
         native.manager_context(j, manager)
-        create_connector(manager, tls_source["url"] + "/events")
+        connector = create_connector(manager, tls_source["url"] + "/events")
         digest, first_path = retained_work(j)
         first_files = read_draft(manager, first_path, result, [digest, NOTE])
         if native.NATIVE:
@@ -255,15 +235,7 @@ def test_reopened_source_requires_fresh_native_review_before_redelivery(app, mon
             approve_and_close(manager, first_path)
             baseline = manager.state()
             manager.click("link", "السجلات")
-            pull = source_row(manager).get_by_role("button", name=manager.text("سحب السجلات الآن"), exact=True)
-            if pull.count() and pull.is_enabled():
-                with manager.page.expect_response(lambda r: r.url.endswith("/pull") and r.request.method == "POST") as rejected:
-                    pull.click()
-                manager.settle()
-                assert rejected.value.status in {403, 409, 422}
-                expect(manager.page.locator("#global-message")).to_be_visible()
-            elif pull.count():
-                expect(pull).to_be_disabled()
+            closed_case_pull_refusal(manager, j.case_id, connector)
             assert not tls_source["requests"]
             assert manager.state()["version"] == baseline["version"] and manager.state()["evidence"] == baseline["evidence"]
             native.assert_report_unchanged(manager, first_path, first)
@@ -326,9 +298,8 @@ def response_milestone(j, phase, at):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_corrected_chronology_is_read_in_native_files_before_independent_approval(app, language):
-    scenario = "NEXT-33-impossible-response-chronology"
+    scenario = "impossible-response-chronology"
     with local_worker_services(app.config) if native.NATIVE else nullcontext(), sessions.review_session(app, language, scenario) as (j, manager, result):
-        describe(result)
         start = (utc_now() - timedelta(hours=2)).replace(second=0, microsecond=0)
         digest = native.upload(
             j,

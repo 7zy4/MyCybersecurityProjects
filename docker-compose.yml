@@ -1,8 +1,16 @@
-# The web service and the five workers run one image: every service that builds the runtime target names the same
-# image, so a build produces it once and the services share it.
+# The web service, the five workers and the one-shot migration run one image: every service that builds the runtime
+# target names the same image, so a build produces it once and the services share it.
 x-runtime-build: &runtime-build
   context: .
   target: runtime
+
+# Every service writes its log through Docker's json-file driver with rotation: at most five files of 10 MiB each per
+# container, so a chatty or failing service never fills the host's disk. `docker compose logs` reads them as before.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
 
 # Settings from .env that the web service and the case workers read the same way (docs/operations.md lists each one).
 # Unset or empty means the documented default, so ${NAME:-} never changes behaviour on its own.
@@ -25,6 +33,11 @@ x-web-settings: &web-settings
   SOCIFY_LOGIN_WINDOW_SECONDS: ${SOCIFY_LOGIN_WINDOW_SECONDS:-}
   SOCIFY_REAUTH_ATTEMPTS: ${SOCIFY_REAUTH_ATTEMPTS:-}
   SOCIFY_REAUTH_REVOKE_SESSION: ${SOCIFY_REAUTH_REVOKE_SESSION:-}
+  SOCIFY_MFA_LOCK_ATTEMPTS: ${SOCIFY_MFA_LOCK_ATTEMPTS:-}
+  # 1: a team administrator or manager without MFA signs in to a session that can only enrol MFA or sign out, and may
+  # not remove MFA. Off by default; docs/security-guide.md recommends turning it on.
+  SOCIFY_REQUIRE_MFA_FOR_MANAGERS: ${SOCIFY_REQUIRE_MFA_FOR_MANAGERS:-}
+  SOCIFY_REPORT_JOBS_PER_PERSON: ${SOCIFY_REPORT_JOBS_PER_PERSON:-}
   SOCIFY_REGISTER_ATTEMPTS: ${SOCIFY_REGISTER_ATTEMPTS:-}
   SOCIFY_SOURCE_KEY_ATTEMPTS: ${SOCIFY_SOURCE_KEY_ATTEMPTS:-}
   SOCIFY_SOURCE_ALLOWLIST: ${SOCIFY_SOURCE_ALLOWLIST:-}
@@ -34,6 +47,7 @@ x-web-settings: &web-settings
 
 services:
   ingress:
+    logging: *logging
     image: socify-ingress:local
     build:
       context: .
@@ -48,18 +62,60 @@ services:
       - socify-internal
       - ingress
     read_only: true
+    # NGINX reads each request body before passing it on (deploy/nginx.conf): up to 64 KiB in memory, a larger one into
+    # /tmp/client-body. A 64 MiB /tmp holds six bodies at the general 10 MiB limit at once. NGINX reads at most five
+    # such bodies at a time from all clients together (50 MiB), and four from one address, so slow clients never fill
+    # it. No response is written there: static files are held in memory and downloads are relayed as they come. The
+    # memory limit counts that tmpfs too: 256 MiB = 64 MiB of /tmp + 64 MiB of in-memory body buffers
+    # (1024 connections x 64 KiB) + 64 MiB for static files (64 at once x 1 MiB) + 64 MiB for NGINX itself.
     tmpfs:
-      - /tmp:size=32m,noexec,nosuid,nodev
+      - /tmp:size=64m,noexec,nosuid,nodev
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 128m
+    mem_limit: 256m
     cpus: 1
     pids_limit: 64
     restart: unless-stopped
+  # Applies pending database migrations once, alone, before the web service and the workers open the database, then
+  # exits: a migration that fails leaves the stack down with its reason in `docker compose logs migrate`. The web
+  # service still migrates at start-up (the same function), which covers a host reboot, when Docker restarts the
+  # long-running services but not this one. It needs no key and no network. --create lets the first start create the
+  # database; a later run finds it.
+  migrate:
+    logging: *logging
+    image: socify-runtime:local
+    build: *runtime-build
+    command: ["python", "-m", "scripts.migrate", "--create"]
+    environment:
+      SOCIFY_DATABASE: /data/socify.db
+    init: true
+    network_mode: none
+    volumes:
+      - socify-data:/data
+    read_only: true
+    # The connection sorts in memory (temp_store = MEMORY, socify/db.py), so SQLite writes nothing to /tmp and a large
+    # new index is built inside the memory limit: the web service's, which had the same migration before this service
+    # existed and still runs it at start-up. The limit is a ceiling, not a reservation, and this runs alone.
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1152m
+    cpus: 1
+    pids_limit: 32
+    restart: "no"
+    # The runtime image's HTTP check is for the web service; a one-shot reports through its exit status.
+    healthcheck:
+      disable: true
   socify:
+    logging: *logging
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       analysis:
         condition: service_healthy
     image: socify-runtime:local
@@ -81,9 +137,9 @@ services:
       # One hop: the bundled NGINX. An outer proxy is trusted in NGINX itself (docker-compose.tls-proxy.yml), not here.
       SOCIFY_TRUSTED_PROXIES: ${SOCIFY_TRUSTED_PROXIES:-1}
       SOCIFY_ANALYSIS_SOCKET: /analysis-ipc/analysis.sock
-      # Report rendering budget in the isolated analysis service (seconds; bounded 20-600, default 50). Set it the same
+      # Report rendering budget in the isolated analysis service (seconds; bounded 20-600, default 120). Set it the same
       # on socify, autopsy-worker and analysis.
-      SOCIFY_ANALYSIS_TIMEOUT_SECONDS: ${SOCIFY_ANALYSIS_TIMEOUT_SECONDS:-50}
+      SOCIFY_ANALYSIS_TIMEOUT_SECONDS: ${SOCIFY_ANALYSIS_TIMEOUT_SECONDS:-120}
       # Outbound delivery is off until SOCIFY_EGRESS_ENABLED=1 and the egress profile runs (docs/operations.md).
       SOCIFY_EGRESS_ENABLED: ${SOCIFY_EGRESS_ENABLED:-0}
       SOCIFY_OUTBOX_DATABASE: /outbox/outbox.db
@@ -91,16 +147,27 @@ services:
       SOCIFY_AI_PROVIDER: ${SOCIFY_AI_PROVIDER:-off}
       SOCIFY_AI_ENDPOINT: ${SOCIFY_AI_ENDPOINT:-}
       SOCIFY_AI_MODEL: ${SOCIFY_AI_MODEL:-}
-      # Containment connectors offered to teams: name:kind[:action+action], no credentials (those reach egress only). A
-      # wazuh connector must list its actions: its commands live in connectors.env, which only egress reads.
+      # Containment connectors offered to teams: name:kind[:action+action][@<team id>+<team id>], no credentials (those
+      # reach egress only). The @ part binds a connector to the teams that may use it (the numeric ids scripts.mssp
+      # takes); on a server with more than one active team an unbound connector is offered to no team. A wazuh
+      # connector must list its actions: its commands live in connectors.env, which only egress reads.
       SOCIFY_CONTAINMENT_CONNECTORS: ${SOCIFY_CONTAINMENT_CONNECTORS:-}
       # Enrichment providers offered to teams (virustotal, abuseipdb, threatfox, urlhaus, malwarebazaar); keys reach egress only.
       SOCIFY_ENRICHMENT_PROVIDERS: ${SOCIFY_ENRICHMENT_PROVIDERS:-}
       SOCIFY_ENRICHMENT_TTL_HOURS: ${SOCIFY_ENRICHMENT_TTL_HOURS:-24}
     networks:
       - socify-internal
-    mem_limit: 1g
+    # The web server writes each uploaded file of more than 500 KiB to /tmp while the request runs. A 192 MiB /tmp holds
+    # the two largest uploads NGINX streams at once, case capsules at their 64.5 MiB limit (deploy/nginx.conf), and six
+    # bodies at the general 10 MiB limit on the other application threads. The memory limit counts that tmpfs too:
+    # 1152 MiB = 192 MiB of /tmp + 960 MiB for the application, sized for the default two workers: more workers need more
+    # memory, so raise mem_limit with them.
+    mem_limit: 1152m
     cpus: 2
+    # Every thread counts against the process limit: SOCIFY_WORKERS x (SOCIFY_THREADS + 1) + 8 must not exceed it, which
+    # 128 allows for example as 2 x 59, 4 x 29 or 8 x 14. Past it Gunicorn warns at start, and under load a worker cannot
+    # start a thread and requests fail; to run more, raise pids_limit for this service in an override file
+    # (docs/operations.md).
     pids_limit: 128
     volumes:
       - socify-data:/data
@@ -108,7 +175,7 @@ services:
       - socify-outbox:/outbox
     read_only: true
     tmpfs:
-      - /tmp:size=64m,noexec,nosuid,nodev
+      - /tmp:size=192m,noexec,nosuid,nodev
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -116,12 +183,25 @@ services:
     restart: unless-stopped
     # Gunicorn lets requests in flight finish for graceful_timeout (30 s) before it stops; Compose waits a little longer.
     stop_grace_period: 35s
+    # The image's readiness check, with a long start period: the services that wait for this one keep waiting while a
+    # long migration still runs at start-up, instead of failing the start.
+    healthcheck:
+      test: ["CMD", "python", "/app/scripts/healthcheck.py", "http", "http://127.0.0.1:5000/health/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 600s
+      start_interval: 5s
   autopsy-worker:
+    logging: *logging
     depends_on:
       socify:
         condition: service_healthy
     init: true
-    stop_grace_period: 60s
+    # A stopped worker finishes the job it holds first (socify.worker_health.StopRequest), so each worker's grace
+    # outlasts its longest job: here a report, which waits for the analysis service up to SOCIFY_ANALYSIS_TIMEOUT_SECONDS
+    # (120 s) plus 5 s for the answer. Raise the grace with the budget; a job cut short is retried once its lease ends.
+    stop_grace_period: 150s
     healthcheck:
       test: ["CMD", "python", "-m", "scripts.healthcheck", "worker", "--name", "autopsy-worker", "--max-age", "120"]
       interval: 30s
@@ -140,7 +220,10 @@ services:
       SOCIFY_CREDENTIAL_KEY_PREVIOUS: ${SOCIFY_CREDENTIAL_KEY_PREVIOUS:-}
       SOCIFY_DATABASE: /data/socify.db
       SOCIFY_ANALYSIS_SOCKET: /analysis-ipc/analysis.sock
-      SOCIFY_ANALYSIS_TIMEOUT_SECONDS: ${SOCIFY_ANALYSIS_TIMEOUT_SECONDS:-50}
+      SOCIFY_ANALYSIS_TIMEOUT_SECONDS: ${SOCIFY_ANALYSIS_TIMEOUT_SECONDS:-120}
+      # The worker reads finished containment orders back from the outbox and records them; it still has no network.
+      SOCIFY_EGRESS_ENABLED: ${SOCIFY_EGRESS_ENABLED:-0}
+      SOCIFY_OUTBOX_DATABASE: /outbox/outbox.db
     network_mode: none
     mem_limit: 2g
     cpus: 2
@@ -148,6 +231,7 @@ services:
     volumes:
       - socify-data:/data
       - analysis-ipc:/analysis-ipc:ro
+      - socify-outbox:/outbox
     read_only: true
     tmpfs:
       - /tmp:size=128m,noexec,nosuid,nodev
@@ -157,14 +241,17 @@ services:
       - ALL
     restart: unless-stopped
   # AI triage runs apart from the case worker, which opens untrusted files and has no network: this one reaches only the
-  # model server. Start it with --profile ai after setting SOCIFY_AI_PROVIDER (docs/operations.md).
+  # model server on the internal `ai` network. Start it with --profile ai after setting SOCIFY_AI_PROVIDER
+  # (docs/operations.md).
   ai-worker:
+    logging: *logging
     profiles: ["ai"]
     depends_on:
       socify:
         condition: service_healthy
     init: true
-    stop_grace_period: 30s
+    # Outlasts one model call, which may take SOCIFY_AI_TIMEOUT_SECONDS (90 s); raise it with that budget.
+    stop_grace_period: 120s
     healthcheck:
       test: ["CMD", "python", "-m", "scripts.healthcheck", "worker", "--name", "ai-worker", "--max-age", "720"]
       interval: 30s
@@ -203,6 +290,7 @@ services:
       - ALL
     restart: unless-stopped
   analysis:
+    logging: *logging
     init: true
     healthcheck:
       test: ["CMD", "python", "-m", "scripts.healthcheck", "analysis"]
@@ -218,9 +306,10 @@ services:
     command: ["python", "-m", "scripts.run_analysis_service"]
     environment:
       SOCIFY_ISOLATED_ANALYSIS_CONTAINER: "1"
-      # Wall clock (20-600 s, default 50) and CPU (15-600 s, default 40) for one report render in the sandbox.
-      SOCIFY_ANALYSIS_TIMEOUT_SECONDS: ${SOCIFY_ANALYSIS_TIMEOUT_SECONDS:-50}
-      SOCIFY_ANALYSIS_CPU_SECONDS: ${SOCIFY_ANALYSIS_CPU_SECONDS:-40}
+      # Wall clock (20-600 s, default 120) and CPU (15-600 s, default 90) for one report render in the sandbox: an
+      # Arabic report of about 900 pages takes about 44 CPU seconds here (socify/autopsy_worker.py ANALYSIS_LIMITS).
+      SOCIFY_ANALYSIS_TIMEOUT_SECONDS: ${SOCIFY_ANALYSIS_TIMEOUT_SECONDS:-120}
+      SOCIFY_ANALYSIS_CPU_SECONDS: ${SOCIFY_ANALYSIS_CPU_SECONDS:-90}
     network_mode: none
     mem_limit: 2g
     cpus: 2
@@ -236,6 +325,7 @@ services:
       - ALL
     restart: unless-stopped
   import-worker:
+    logging: *logging
     depends_on:
       socify:
         condition: service_healthy
@@ -273,6 +363,7 @@ services:
       - ALL
     restart: unless-stopped
   backup:
+    logging: *logging
     depends_on:
       socify:
         condition: service_healthy
@@ -287,10 +378,16 @@ services:
     image: socify-runtime:local
     build: *runtime-build
     command: ["python", "-m", "scripts.backup_scheduler"]
-    stop_grace_period: 30s
-    # No credential key and no network: the service copies the database file and never reads encrypted values.
+    # A stopped scheduler finishes the run in hand first. A run longer than this is cut, its staging copy is removed
+    # at the next start, and the backup is taken again then.
+    stop_grace_period: 300s
+    # No credential key and no network: the service copies the database files and never reads encrypted values. The
+    # outbox is copied with the same stamp in each run once egress has created it.
     environment:
+      # Production: the service warns at every start while SOCIFY_BACKUP_KEY is unset (backups are then plain files).
+      SOCIFY_ENV: production
       SOCIFY_DATABASE: /data/socify.db
+      SOCIFY_OUTBOX_DATABASE: /outbox/outbox.db
       SOCIFY_BACKUP_DIR: /backups
       SOCIFY_BACKUP_INTERVAL_HOURS: ${SOCIFY_BACKUP_INTERVAL_HOURS:-24}
       SOCIFY_BACKUP_KEEP: ${SOCIFY_BACKUP_KEEP:-14}
@@ -302,6 +399,7 @@ services:
     volumes:
       # Read-write because SQLite needs the -shm file to read a database in WAL mode.
       - socify-data:/data
+      - socify-outbox:/outbox
       - socify-backups:/backups
     read_only: true
     tmpfs:
@@ -312,7 +410,10 @@ services:
       - ALL
     restart: unless-stopped
   egress:
-    # Off by default: start it with `docker compose --profile egress up -d` after configuring destinations.
+    logging: *logging
+    # Off by default: start it with `docker compose --profile egress up -d` after configuring destinations. Today it
+    # carries containment orders and enrichment lookups only; the webhook and SMTP settings below are read but reserved
+    # for a later release, since nothing in the application sends a webhook or an email yet.
     profiles: ["egress"]
     init: true
     healthcheck:
@@ -325,20 +426,22 @@ services:
     image: socify-runtime:local
     build: *runtime-build
     command: ["python", "-m", "scripts.run_egress_worker"]
-    stop_grace_period: 30s
+    # Outlasts one delivery: a containment order makes up to three calls to its connector of up to 20 s each.
+    stop_grace_period: 90s
     # The only service with internet access: no case database, no credential key, no analysis socket.
     environment:
       SOCIFY_OUTBOX_DATABASE: /outbox/outbox.db
       SOCIFY_EGRESS_ALLOWLIST: ${SOCIFY_EGRESS_ALLOWLIST:-}
       SOCIFY_EGRESS_WEBHOOKS: ${SOCIFY_EGRESS_WEBHOOKS:-}
       SOCIFY_EGRESS_MAX_ATTEMPTS: ${SOCIFY_EGRESS_MAX_ATTEMPTS:-8}
-      SOCIFY_EGRESS_TOKEN: ${SOCIFY_EGRESS_TOKEN:-}
       SOCIFY_SMTP_HOST: ${SOCIFY_SMTP_HOST:-}
       SOCIFY_SMTP_PORT: ${SOCIFY_SMTP_PORT:-}
       SOCIFY_SMTP_TLS: ${SOCIFY_SMTP_TLS:-starttls}
       SOCIFY_SMTP_USERNAME: ${SOCIFY_SMTP_USERNAME:-}
       SOCIFY_SMTP_PASSWORD: ${SOCIFY_SMTP_PASSWORD:-}
       SOCIFY_SMTP_FROM: ${SOCIFY_SMTP_FROM:-}
+      # The same connector list as the web service, team bindings included: egress refuses an order from a team the
+      # connector is not bound to.
       SOCIFY_CONTAINMENT_CONNECTORS: ${SOCIFY_CONTAINMENT_CONNECTORS:-}
       SOCIFY_ENRICHMENT_PROVIDERS: ${SOCIFY_ENRICHMENT_PROVIDERS:-}
     # Connector credentials (SOCIFY_CONNECTOR_<NAME>_*), enrichment keys (SOCIFY_ENRICH_*_KEY) and webhook signing
@@ -375,6 +478,9 @@ networks:
   ingress:
   egress:
   # Attach the model server (for example an Ollama container) to this network; nothing else of SOCify is on it.
+  # Internal: the AI worker holds the case database and the credential key, so it has no route to the internet. A remote
+  # HTTPS model or a model on the Docker host needs docker-compose.ai-remote.yml, which changes this network only.
   ai:
+    internal: true
   socify-internal:
     internal: true

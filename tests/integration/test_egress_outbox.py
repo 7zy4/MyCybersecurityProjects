@@ -1,29 +1,46 @@
-"""The outbox and the egress service: queueing, delivery, signatures, retries, failure, manager view and the relay."""
+"""The outbox and the egress service: queueing, delivery, signatures, retries, failure and the manager view."""
 
-import base64
 import dataclasses
 import hashlib
 import hmac
 import json
+import logging
 import socket
 import threading
-import time
-import urllib.error
-import urllib.request
 from datetime import timedelta
-from http.server import ThreadingHTTPServer
 
 import pytest
 
 from scripts import healthcheck
 from scripts import run_egress_worker as egress
 from socify.config import EgressSettings, egress_settings
+from socify.containment.connectors import ConnectorConfig
 from socify.outbound import OutboundResponse, send_https
 from socify.outbox import backoff_seconds, claim, connect_outbox, enqueue, validate_message
 from socify.timeutils import utc_now
 from socify.validation import ValidationError
+from socify.worker_health import StopRequest
 
 SECRET = "w" * 40
+DISPATCH = "d" * 32
+ORDER = {
+    "operation": "execute",
+    "action": "block_indicator",
+    "target_type": "ip",
+    "target_value": "203.0.113.9",
+    "comment": "Block",
+    "action_id": 1,
+    "dispatch_id": DISPATCH,
+}
+WAZUH = ConnectorConfig(
+    "wazuh-lab",
+    "wazuh",
+    url="https://wazuh.lab:55000",
+    user="api",
+    password="pw",  # noqa: S106  # pragma: allowlist secret - synthetic test credential
+    commands={"block_indicator": "firewall-drop"},
+    agents={"block_indicator": "all"},
+)
 
 
 @pytest.fixture
@@ -44,8 +61,6 @@ def settings(outbox, app):
         webhook_secrets={"ops": SECRET},
         max_attempts=3,
         smtp={"host": "smtp.example.com", "port": 587, "username": "", "password": "", "sender": "soc@example.com", "tls": "starttls"},
-        relay_token="r" * 40,
-        relay_port=0,
     )
 
 
@@ -144,6 +159,45 @@ def test_a_stopped_worker_leaves_its_message_due_again(app, outbox):
     assert claim(outbox)["id"] == message_id
 
 
+def test_a_message_whose_worker_stopped_on_every_attempt_fails_instead_of_being_leased_again(app, outbox, settings, sent):
+    stuck, under = _queue(app), _queue(app)
+    expired = (utc_now() - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    for message_id, attempts in ((stuck, settings.max_attempts), (under, settings.max_attempts - 1)):
+        outbox.execute("UPDATE outbox_messages SET status = 'sending', attempts = ?, lease_expires_at = ? WHERE id = ?", (attempts, expired, message_id))
+    # The worker passes its own limit: the message that used every attempt fails, the one under it is taken again as before.
+    assert egress.deliver_one(outbox, settings)
+    row = _message(outbox, stuck)
+    assert row["status"] == "failed" and row["lease_expires_at"] is None and row["last_error"] == f"stopped after {settings.max_attempts} attempts"
+    results = outbox.execute("SELECT outcome, error FROM outbox_results WHERE message_id = ?", (stuck,)).fetchall()
+    assert [tuple(result) for result in results] == [("failed", f"stopped after {settings.max_attempts} attempts")]
+    delivered = _message(outbox, under)
+    assert delivered["status"] == "sent" and delivered["attempts"] == settings.max_attempts
+    assert not egress.deliver_one(outbox, settings)
+
+
+def test_a_message_under_the_default_limit_is_leased_again_after_its_worker_stopped(app, outbox):
+    message_id = _queue(app)
+    expired = (utc_now() - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    outbox.execute("UPDATE outbox_messages SET status = 'sending', attempts = 3, lease_expires_at = ? WHERE id = ?", (expired, message_id))
+    taken = claim(outbox)
+    assert taken["id"] == message_id and taken["status"] == "sending" and taken["attempts"] == 4
+    outbox.execute("UPDATE outbox_messages SET lease_expires_at = ? WHERE id = ?", (expired, message_id))
+    assert claim(outbox, max_attempts=4) is None and _message(outbox, message_id)["status"] == "failed"
+
+
+def test_a_due_containment_action_is_delivered_before_older_messages_of_other_kinds(app, outbox):
+    lookup = _queue(app, "enrichment", "virustotal", {"provider": "virustotal", "indicator_type": "ip", "indicator_value": "8.8.8.8"})
+    webhook = _queue(app)
+    containment = ORDER
+    action = _queue(app, "containment", "edr", containment)
+    later = _queue(app, "containment", "edr", {**containment, "action_id": 2})
+    outbox.execute("UPDATE outbox_messages SET next_attempt_at = '2000-01-01T00:00:00Z' WHERE id IN (?, ?)", (lookup, webhook))
+    # A containment action waiting for its next attempt is not due yet and stays behind.
+    outbox.execute("UPDATE outbox_messages SET next_attempt_at = '2999-01-01T00:00:00Z' WHERE id = ?", (later,))
+    assert [claim(outbox)["id"] for _ in range(3)] == [action, lookup, webhook]
+    assert claim(outbox) is None
+
+
 def test_email_goes_to_the_vetted_address_over_tls(app, outbox, settings, monkeypatch):
     seen = {}
 
@@ -206,35 +260,26 @@ def test_managers_see_failed_messages_and_send_them_again(app, client, login_as,
     assert client.post(f"/api/outbox/{message_id}/retry").status_code == 404
 
 
-def test_the_relay_needs_its_token_and_allows_only_known_request_types(settings, sent):
-    calls, _ = sent
-    server = ThreadingHTTPServer(("127.0.0.1", 0), egress.relay_handler(settings))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_port}/relay"
-
-    def post(body, token="r" * 40):
-        request = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310 - local test server
-                return response.status, json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read())
-
-    try:
-        assert post({"type": "get_json", "url": "https://hooks.example.com/.well-known/openid-configuration"}, token="x" * 40)[0] == 401
-        assert post({"type": "shell", "url": "https://hooks.example.com/"})[0] == 422
-        status, body = post({"type": "get_json", "url": "https://hooks.example.com/.well-known/openid-configuration"})
-        assert status == 200 and base64.b64decode(body["body"]) == b"{}" and calls[-1]["method"] == "GET"
-        status, _ = post({"type": "post_form", "url": "https://hooks.example.com/token", "form": {"grant_type": "authorization_code"}})
-        assert status == 200 and calls[-1]["body"] == b"grant_type=authorization_code"
-    finally:
-        server.shutdown()
-
-
 def test_the_egress_worker_beats_in_the_outbox_and_the_health_check_reads_it(app, outbox, settings, sent):
     egress.serve(settings, once=True)
     assert outbox.execute("SELECT state FROM worker_heartbeats WHERE name = 'egress'").fetchone()[0] == "idle"
     assert healthcheck.main(["worker", "--name", "egress", "--database", settings.outbox]) == 0
+
+
+def test_the_egress_service_listens_on_no_port_whatever_the_old_relay_settings_say(app, outbox, monkeypatch):
+    # The relay that once listened inside the only container with internet access had no caller; its settings are no
+    # longer read, so setting them opens nothing.
+    monkeypatch.setenv("SOCIFY_EGRESS_TOKEN", "r" * 40)
+    monkeypatch.setenv("SOCIFY_EGRESS_RELAY_PORT", "0")
+    monkeypatch.setenv("SOCIFY_OUTBOX_DATABASE", app.config["OUTBOX_DATABASE"])
+    parsed = egress_settings()
+    assert not any("relay" in field.name for field in dataclasses.fields(parsed))
+    stop = StopRequest()
+    stop.requested = True
+    threads = threading.active_count()
+    egress.serve(parsed, stop=stop)
+    assert threading.active_count() == threads
+    assert outbox.execute("SELECT state FROM worker_heartbeats WHERE name = 'egress'").fetchone()[0] == "stopped"
 
 
 def test_egress_settings_are_validated(monkeypatch):
@@ -243,11 +288,10 @@ def test_egress_settings_are_validated(monkeypatch):
     monkeypatch.setenv("SOCIFY_EGRESS_ALLOWLIST", "Hooks.Example.com.")
     parsed = egress_settings()
     assert parsed.webhooks == {"ops": "https://hooks.example.com/a", "soc": "https://hooks.example.com/b"} and parsed.webhook_secrets == {"ops": SECRET}
-    assert parsed.allowlist == frozenset({"hooks.example.com"}) and parsed.relay_token is None
+    assert parsed.allowlist == frozenset({"hooks.example.com"})
     for name, value in (
         ("SOCIFY_EGRESS_WEBHOOKS", "ops=http://plain.example"),
         ("SOCIFY_SMTP_TLS", "none"),
-        ("SOCIFY_EGRESS_TOKEN", "short"),
         ("SOCIFY_EGRESS_MAX_ATTEMPTS", "0"),
     ):
         with monkeypatch.context() as scoped:
@@ -284,6 +328,37 @@ def test_a_message_that_cannot_be_built_fails_alone_and_delivery_goes_on(app, ou
     assert _message(outbox, second)["status"] == "sent"
 
 
+def test_an_unexpected_error_fails_its_message_at_once_is_logged_and_delivery_goes_on(app, outbox, settings, sent, monkeypatch, caplog):
+    first, second = _queue(app), _queue(app)
+    original = egress.send_webhook
+
+    def broken_once(settings, message, payload):
+        if message["id"] == first:
+            raise AttributeError("'NoneType' object has no attribute 'get'")
+        return original(settings, message, payload)
+
+    monkeypatch.setattr(egress, "send_webhook", broken_once)
+    with caplog.at_level(logging.INFO, logger="socify.egress"):
+        assert egress.deliver_one(outbox, settings) and egress.deliver_one(outbox, settings)
+    row = _message(outbox, first)
+    assert row["status"] == "failed" and row["attempts"] == 1 and row["last_error"] == "internal error: AttributeError"
+    assert _message(outbox, second)["status"] == "sent"
+    [logged] = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert logged.name == "socify.egress" and logged.exc_info[0] is AttributeError and f"id={first} kind=webhook" in logged.getMessage()
+    assert "case_assigned" not in caplog.text and "CASE-1" not in caplog.text
+
+
+def test_a_malformed_connector_reply_fails_its_message_alone_and_delivery_goes_on(app, outbox, settings, sent, monkeypatch):
+    # A Wazuh login answered with "data": null used to crash the worker, which then took the same message after every restart.
+    monkeypatch.setattr(egress, "connector_transport", lambda settings, config: lambda method, url, headers, body: (200, {"data": None}))
+    settings = dataclasses.replace(settings, connectors={"wazuh-lab": WAZUH})
+    action, webhook = _queue(app, "containment", "wazuh-lab", ORDER), _queue(app)
+    assert egress.deliver_one(outbox, settings) and egress.deliver_one(outbox, settings)
+    row = _message(outbox, action)
+    assert row["status"] == "failed" and row["attempts"] == 1 and row["last_error"] == "CONTAINMENT_AUTH_FAILED"
+    assert _message(outbox, webhook)["status"] == "sent"
+
+
 def test_a_resolver_outage_is_retried(app, outbox, settings, sent):
     from socify.outbound import ResolutionError
 
@@ -295,69 +370,173 @@ def test_a_resolver_outage_is_retried(app, outbox, settings, sent):
     assert row["status"] == "pending" and row["attempts"] == 1 and "ResolutionError" in row["last_error"]
 
 
-@pytest.mark.parametrize(
-    ("length", "status"),
-    [(b"Content-Length: abc\r\n", b"400"), (b"Content-Length: 0\r\n", b"400"), (b"", b"411"), (b"Content-Length: 99999999\r\n", b"413")],
-)
-def test_the_relay_refuses_a_missing_empty_or_bad_content_length(settings, sent, length, status):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), egress.relay_handler(settings))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        connection = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
-        connection.sendall(b"POST /relay HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + b"r" * 40 + b"\r\n" + length + b"\r\n")
-        answer = connection.recv(200)
-        connection.close()
-        assert answer.split(b" ", 2)[1] == status, answer
-    finally:
-        server.shutdown()
+def test_a_containment_order_carries_a_well_formed_dispatch_token():
+    validate_message("containment", "edge-fw", ORDER)
+    for token in (None, "", "xyz", DISPATCH.upper(), DISPATCH + "0", 12345, ["a" * 32]):
+        with pytest.raises(ValueError, match="dispatch token"):
+            validate_message("containment", "edge-fw", {**ORDER, "dispatch_id": token})
+    without = {key: value for key, value in ORDER.items() if key != "dispatch_id"}
+    with pytest.raises(ValueError, match="dispatch token"):
+        validate_message("containment", "edge-fw", without)
 
 
-@pytest.mark.parametrize("phase", ["headers", "body"])
-def test_a_request_sent_a_byte_at_a_time_is_cut_off_at_one_deadline(settings, sent, monkeypatch, phase):
-    calls, _ = sent
-    monkeypatch.setattr(egress, "RELAY_READ_TIMEOUT", 1.0)
-    server = egress.RelayServer(("127.0.0.1", 0), egress.relay_handler(settings), workers=1)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    head = b"POST /relay HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + b"r" * 40 + b"\r\nContent-Length: 64\r\n\r\n"
-    connection = socket.create_connection(("127.0.0.1", server.server_port), timeout=10)
-    if phase == "body":
-        connection.sendall(head)
-    # Every byte comes well inside the one-second socket timeout, so only a deadline for the whole request ends this.
-    drip, stop = head if phase == "headers" else b"{" + b" " * 63, threading.Event()
+def test_an_expired_containment_lease_fails_as_an_unknown_outcome_and_a_webhook_lease_is_taken_again(app, outbox, settings, sent):
+    order, webhook = _queue(app, "containment", "wazuh-lab", ORDER), _queue(app)
+    expired = (utc_now() - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    outbox.execute("UPDATE outbox_messages SET status = 'sending', attempts = 1, lease_expires_at = ? WHERE id IN (?, ?)", (expired, order, webhook))
+    # The worker that held the order stopped mid-delivery: the order may have reached the vendor, so it is never sent again.
+    taken = claim(outbox, max_attempts=settings.max_attempts)
+    assert taken["id"] == webhook and taken["attempts"] == 2
+    row = _message(outbox, order)
+    assert row["status"] == "failed" and row["lease_expires_at"] is None and row["last_error"] == "CONTAINMENT_OUTCOME_UNKNOWN" and row["attempts"] == 1
+    results = outbox.execute("SELECT outcome, error FROM outbox_results WHERE message_id = ?", (order,)).fetchall()
+    assert [tuple(result) for result in results] == [("failed", "CONTAINMENT_OUTCOME_UNKNOWN")]
+    assert claim(outbox) is None
 
-    def send_slowly():
-        for byte in drip:
-            if stop.wait(0.2):
-                return
-            try:
-                connection.sendall(bytes([byte]))
-            except OSError:
-                return
 
-    started = time.monotonic()
-    threading.Thread(target=send_slowly, daemon=True).start()
-    try:
-        try:
-            answer = connection.recv(200)
-        except ConnectionResetError:
-            answer = b""
-        elapsed = time.monotonic() - started
-        assert answer == b"" and elapsed < 0.2 * len(drip) / 2, (answer, elapsed)
-        assert calls == []
-        # The slot is free again (its thread releases it just after closing): the single-worker relay answers the next request.
-        for _ in range(50):
-            with socket.create_connection(("127.0.0.1", server.server_port), timeout=10) as follow:
-                try:
-                    follow.sendall(b"POST /relay HTTP/1.1\r\nHost: x\r\n\r\n")
-                    reply = follow.recv(200)
-                except ConnectionResetError:
-                    reply = b""
-            if reply:
-                break
-            time.sleep(0.05)
-        assert reply.split(b" ", 2)[1] == b"401", reply
-    finally:
-        stop.set()
-        connection.close()
-        server.shutdown()
-        server.server_close()
+def _wazuh_answers(monkeypatch, *answers):
+    """A connector transport that answers Wazuh's calls in turn (an exception is raised), recording each method."""
+    remaining, methods = list(answers), []
+
+    def transport(method, url, headers, body):
+        methods.append(method)
+        answer = remaining.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(egress, "connector_transport", lambda settings, config: transport)
+    return methods
+
+
+def test_an_unexpected_error_after_the_changing_call_is_an_unknown_outcome_and_before_it_an_internal_error(app, outbox, settings, sent, monkeypatch):
+    from socify.containment import connectors
+
+    settings = dataclasses.replace(settings, connectors={"wazuh-lab": WAZUH})
+    # After the active-response call was answered, building the result fails in a way SOCify did not expect.
+    methods = _wazuh_answers(monkeypatch, (200, {"data": {"token": "jwt"}}), (200, {}))
+    monkeypatch.setattr(connectors, "_digest", lambda body: (_ for _ in ()).throw(AttributeError("unexpected")))
+    after = _queue(app, "containment", "wazuh-lab", ORDER)
+    assert egress.deliver_one(outbox, settings)
+    assert methods == ["POST", "PUT"]
+    row = _message(outbox, after)
+    assert row["status"] == "failed" and row["attempts"] == 1 and row["last_error"] == "CONTAINMENT_OUTCOME_UNKNOWN"
+    # The same fault before the changing call (here while reading the login answer) is SOCify's own, as before.
+    methods = _wazuh_answers(monkeypatch, (200, {"data": {"token": "jwt"}}))
+    monkeypatch.setattr(connectors, "_member", lambda *args, **kwargs: (_ for _ in ()).throw(AttributeError("unexpected")))
+    before = _queue(app, "containment", "wazuh-lab", {**ORDER, "action_id": 2})
+    assert egress.deliver_one(outbox, settings)
+    assert methods == ["POST"]
+    assert _message(outbox, before)["last_error"] == "internal error: AttributeError"
+
+
+def test_a_changing_call_that_may_have_run_is_not_retried_and_one_that_never_left_is(app, outbox, settings, sent, monkeypatch):
+    from socify.outbound import NOT_SENT
+
+    settings = dataclasses.replace(settings, connectors={"wazuh-lab": WAZUH})
+    refused = ConnectionRefusedError("refused")
+    setattr(refused, NOT_SENT, True)
+    _wazuh_answers(monkeypatch, (200, {"data": {"token": "jwt"}}), refused)
+    retried = _queue(app, "containment", "wazuh-lab", ORDER)
+    assert egress.deliver_one(outbox, settings)
+    row = _message(outbox, retried)
+    assert row["status"] == "pending" and row["last_error"] == "ConnectionRefusedError"
+    outbox.execute("UPDATE outbox_messages SET status = 'failed' WHERE id = ?", (retried,))
+    _wazuh_answers(monkeypatch, (200, {"data": {"token": "jwt"}}), TimeoutError("read timed out"))
+    unknown = _queue(app, "containment", "wazuh-lab", {**ORDER, "action_id": 2})
+    assert egress.deliver_one(outbox, settings)
+    row = _message(outbox, unknown)
+    assert row["status"] == "failed" and row["attempts"] == 1 and row["last_error"] == "CONTAINMENT_OUTCOME_UNKNOWN"
+
+
+def test_old_finished_messages_are_pruned_and_those_the_case_database_waits_on_are_kept(app, outbox, database, autopsy_case, user_ids):
+    from socify.outbox import RETENTION_DAYS, prune_outbox
+
+    old = "2020-01-01T00:00:00.000000Z"
+    ids = {}
+    for name, status in (("sent", "sent"), ("failed", "failed"), ("pending", "pending"), ("order", "sent"), ("recent", "sent")):
+        ids[name] = outbox.execute(
+            "INSERT INTO outbox_messages (workspace_id, kind, target, payload, status, next_attempt_at, created_at, updated_at) VALUES (1, 'webhook', 'ops', '{}', ?, ?, ?, ?)",
+            (status, old, old, old if name != "recent" else "2999-01-01T00:00:00.000000Z"),
+        ).lastrowid
+        outbox.execute("INSERT INTO outbox_results (message_id, attempted_at, outcome) VALUES (?, ?, 'sent')", (ids[name], old))
+    # A live order still reads its result from its message, however old the message is.
+    database.execute(
+        "INSERT INTO containment_actions(workspace_id, case_id, connector, action, target_type, target_value, criticality, blast_radius, reason, rollback_plan, "
+        "dry_run, state, requested_by, requested_at, updated_at, outbox_id) VALUES (1, ?, 'edge-fw', 'block_indicator', 'ip', '203.0.113.9', 'unknown', '{}', "
+        "'Block the address', 'block_indicator', 0, 'executing', ?, ?, ?, ?)",
+        (autopsy_case, user_ids["analyst"], old, old, ids["order"]),
+    )
+    with app.app_context():
+        assert prune_outbox() == 2
+    left = {row[0] for row in outbox.execute("SELECT id FROM outbox_messages")}
+    assert left == {ids["pending"], ids["order"], ids["recent"]}
+    assert {row[0] for row in outbox.execute("SELECT message_id FROM outbox_results")} == left
+    assert RETENTION_DAYS == 30
+
+
+# Every record the case database still waits on a result for keeps its message, whatever its age.
+WAITING = {
+    "executing order": (
+        "INSERT INTO containment_actions(workspace_id, case_id, connector, action, target_type, target_value, criticality, blast_radius, reason, "
+        "rollback_plan, dry_run, state, requested_by, requested_at, updated_at, outbox_id) VALUES (1, :case, 'edge-fw', 'block_indicator', 'ip', "
+        "'203.0.113.9', 'unknown', '{}', 'Block the address', 'block_indicator', 0, 'executing', :user, :old, :old, :message)"
+    ),
+    "rollback in progress": (
+        "INSERT INTO containment_actions(workspace_id, case_id, connector, action, target_type, target_value, criticality, blast_radius, reason, "
+        "rollback_plan, dry_run, state, requested_by, requested_at, updated_at, outbox_id, rollback_outbox_id) VALUES (1, :case, 'edge-fw', "
+        "'block_indicator', 'ip', '203.0.113.10', 'unknown', '{}', 'Block the address', 'block_indicator', 0, 'rolling_back', :user, :old, :old, "
+        "NULL, :message)"
+    ),
+    "pending enrichment": (
+        "INSERT INTO enrichment_results(workspace_id, provider, indicator_type, indicator_value, state, outbox_id, requested_by, requested_at) "
+        "VALUES (1, 'virustotal', 'ip', '203.0.113.11', 'pending', :message, :user, :old)"
+    ),
+    "pending KEV sync": "INSERT OR REPLACE INTO kev_catalogs(workspace_id, state, source, outbox_id, updated_by, updated_at) VALUES (1, 'pending', 'egress', :message, :user, :old)",
+}
+
+
+@pytest.mark.parametrize("waiting", sorted(WAITING))
+def test_an_old_message_is_kept_while_the_case_database_waits_on_it(app, outbox, database, autopsy_case, user_ids, waiting):
+    from socify.outbox import prune_outbox
+
+    old = "2020-01-01T00:00:00.000000Z"
+    ids = [
+        outbox.execute(
+            "INSERT INTO outbox_messages (workspace_id, kind, target, payload, status, next_attempt_at, created_at, updated_at) "
+            "VALUES (1, 'webhook', 'ops', '{}', 'sent', ?, ?, ?)",
+            (old, old, old),
+        ).lastrowid
+        for _ in range(2)
+    ]
+    database.execute(WAITING[waiting], {"case": autopsy_case, "user": user_ids["soc_manager"], "old": old, "message": ids[0]})
+    with app.app_context():
+        assert prune_outbox() == 1
+    assert [row[0] for row in outbox.execute("SELECT id FROM outbox_messages")] == [ids[0]]
+
+
+def test_a_certificate_that_fails_verification_is_retried_like_any_network_failure(app, outbox, settings, sent):
+    import ssl
+
+    _, answers = sent
+    answers.extend([ssl.SSLCertVerificationError(1, "certificate has expired")] * 3)
+    message_id = _queue(app)
+    for attempt in range(1, 4):
+        outbox.execute("UPDATE outbox_messages SET next_attempt_at = '2000-01-01T00:00:00Z' WHERE id = ?", (message_id,))
+        assert egress.deliver_one(outbox, settings)
+        row = _message(outbox, message_id)
+        assert row["attempts"] == attempt and row["last_error"] == "SSLCertVerificationError"
+        assert row["status"] == ("failed" if attempt == 3 else "pending")
+
+
+def test_a_refusal_of_socify_s_own_fails_at_once_in_its_own_words(app, outbox, settings, monkeypatch):
+    # Raised outside a transport's own handler (a connector's or a provider's check of the order it was given): the
+    # same on every attempt, so the message fails at once, with SOCify's own sentence rather than a class name.
+    def refuse(*_args, **_kwargs):
+        raise ValidationError("المضيف غير موجود في قائمة السماح")
+
+    monkeypatch.setattr(egress, "send_webhook", refuse)
+    message_id = _queue(app)
+    assert egress.deliver_one(outbox, settings)
+    row = _message(outbox, message_id)
+    assert row["status"] == "failed" and row["attempts"] == 1 and row["last_error"] == "ValidationError: المضيف غير موجود في قائمة السماح"

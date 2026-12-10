@@ -26,7 +26,6 @@
   },
   "containerEnv": {
     "SOCIFY_ENV": "development",
-    "SOCIFY_DATABASE": "/workspaces/SOCifyProject/instance/socify.db",
     "SOCIFY_HOST": "0.0.0.0",
     "SOCIFY_PORT": "5000"
   },

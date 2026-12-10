@@ -1,8 +1,7 @@
-"""Alert review disclosure regressions; no added journeys or human participants."""
+"""The alert review dialog leads with the decision and discloses the evidence table only on request, without writing."""
 
 import hashlib
 import json
-import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -42,11 +41,9 @@ def capture(journey, dialog, folder, result, stage):
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_review_starts_with_decision_and_discloses_one_correct_evidence_table(app, monkeypatch, language):
-    phase = os.environ.get("SOCIFY_ALERT_DETAILS_PHASE", "after")
-    folder = ARTIFACTS / phase
+    folder = ARTIFACTS
     monkeypatch.setattr(sessions, "ARTIFACTS", folder)
     with sessions.review_session(app, language, "alert-review-readable-details") as (j, _manager, result):
-        result.update(kind="UX regression; excluded from journey and participant counts", human_participants=0, clean_round_claim=False)
         result["fingerprints_before"] = fingerprints()
         alert = import_alert(j)
         case = j.state()

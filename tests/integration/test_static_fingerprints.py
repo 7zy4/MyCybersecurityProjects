@@ -90,4 +90,5 @@ def test_a_signed_in_static_response_never_carries_the_session_cookie(app, clien
     assert static.headers["Cache-Control"] == IMMUTABLE
     assert "Set-Cookie" not in static.headers
     page = client.get("/cases")
-    assert page.status_code == 200 and "Set-Cookie" in page.headers  # pages still refresh the session as before
+    # A page that changes the session (the first one stores the form token in it) still writes the cookie.
+    assert page.status_code == 200 and "Set-Cookie" in page.headers

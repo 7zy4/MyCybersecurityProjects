@@ -7,9 +7,8 @@ from datetime import timedelta
 
 import pytest
 
-from scripts.bootstrap_team import create_manager
 from socify.timeutils import iso_now, utc_now
-from tests.conftest import DEMO_LOGIN_VALUE, issue_session
+from tests.conftest import DEMO_LOGIN_VALUE, create_team, issue_session
 
 
 def _stamp(moment):
@@ -19,7 +18,7 @@ def _stamp(moment):
 @pytest.fixture
 def new_team(app, client, database):
     """A team created by scripts.bootstrap_team, with its manager signed in; it has no cases yet."""
-    manager = create_manager(app, "owner@new-team.example.test", "Team Owner", "New Response Team", DEMO_LOGIN_VALUE)
+    manager = create_team(app, "owner@new-team.example.test", "Team Owner", "New Response Team", DEMO_LOGIN_VALUE)
     workspace = database.execute("SELECT workspace_id FROM users WHERE id = ?", (manager,)).fetchone()[0]
 
     def sign_in(user_id=manager, role="soc_manager"):

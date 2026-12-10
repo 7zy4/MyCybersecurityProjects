@@ -2,10 +2,13 @@
    Two families only: Kufam for headings and the SOCify wordmark, IBM Plex Sans Arabic for everything else. Kufam is an
    Arabic display face, so headings use "Kufam Arabic", the same file limited to the Arabic script: a Latin word in a
    heading or case title (a reference, a host name, an English title) is drawn by IBM Plex Sans Arabic, next in the
-   stack. Only the wordmark uses the whole Kufam face, Latin letters included. */
-@font-face { font-family:"IBM Plex Sans Arabic"; font-style:normal; font-weight:400; font-display:swap; src:url("fonts/IBMPlexSansArabic-Regular.woff2") format("woff2"); }
-@font-face { font-family:"IBM Plex Sans Arabic"; font-style:normal; font-weight:500; font-display:swap; src:url("fonts/IBMPlexSansArabic-Medium.woff2") format("woff2"); }
-@font-face { font-family:"IBM Plex Sans Arabic"; font-style:normal; font-weight:600; font-display:swap; src:url("fonts/IBMPlexSansArabic-SemiBold.woff2") format("woff2"); }
-@font-face { font-family:"IBM Plex Sans Arabic"; font-style:normal; font-weight:700; font-display:swap; src:url("fonts/IBMPlexSansArabic-Bold.woff2") format("woff2"); }
-@font-face { font-family:"Kufam"; font-style:normal; font-weight:400 900; font-display:swap; src:url("fonts/Kufam.woff2") format("woff2"); }
-@font-face { font-family:"Kufam Arabic"; font-style:normal; font-weight:400 900; font-display:swap; src:url("fonts/Kufam.woff2") format("woff2"); unicode-range:U+0600-06FF, U+0750-077F, U+0870-08FF, U+FB50-FDFF, U+FE70-FEFF, U+200C-200D; }
+   stack. Only the wordmark uses the whole Kufam face, Latin letters included.
+   Each file is linked with its content fingerprint (?v=, the first 16 hex digits of its SHA-256, as url_for adds to
+   every static link), so a browser keeps it for a year and the preload in the page heads is the very request this sheet
+   makes. A font file that changes needs its new fingerprint here (tests/unit/test_interface_static_rules.py checks). */
+@font-face { font-family:"IBM Plex Sans Arabic"; font-style:normal; font-weight:400; font-display:swap; src:url("fonts/IBMPlexSansArabic-Regular.woff2?v=f9954569d8698b5c") format("woff2"); }
+@font-face { font-family:"IBM Plex Sans Arabic"; font-style:normal; font-weight:500; font-display:swap; src:url("fonts/IBMPlexSansArabic-Medium.woff2?v=fc3393a902cd866e") format("woff2"); }
+@font-face { font-family:"IBM Plex Sans Arabic"; font-style:normal; font-weight:600; font-display:swap; src:url("fonts/IBMPlexSansArabic-SemiBold.woff2?v=740aeadfb7cb4f78") format("woff2"); }
+@font-face { font-family:"IBM Plex Sans Arabic"; font-style:normal; font-weight:700; font-display:swap; src:url("fonts/IBMPlexSansArabic-Bold.woff2?v=c0095af81488b6d3") format("woff2"); }
+@font-face { font-family:"Kufam"; font-style:normal; font-weight:400 900; font-display:swap; src:url("fonts/Kufam.woff2?v=acfc67e6089b4bb7") format("woff2"); }
+@font-face { font-family:"Kufam Arabic"; font-style:normal; font-weight:400 900; font-display:swap; src:url("fonts/Kufam.woff2?v=acfc67e6089b4bb7") format("woff2"); unicode-range:U+0600-06FF, U+0750-077F, U+0870-08FF, U+FB50-FDFF, U+FE70-FEFF, U+200C-200D; }

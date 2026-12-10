@@ -4,12 +4,14 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, boolean, either, identifier, integer, query, request_body, text
 from .api_tokens import accepts_token
-from .autopsy_domain import KINDS, canonical, custody, member_has_open_work, text_value, touch_case, validate_record
+from .audit import record_audit
+from .autopsy_domain import KINDS, RECORD_SCHEMAS, canonical, custody, member_has_open_work, text_value, touch_case, validate_record
 from .case_counts import cached_case_count, consistent_read
 from .case_policy import case_policy
 from .case_states import NO_NEW_WORK, SQL_NO_NEW_WORK
-from .cases import _case_row, _case_view, create_case, list_cases
+from .cases import CASE_CREATION, CASE_LIST_QUERY, _case_row, _case_view, _history, create_case, list_cases, set_case_owner
 from .db import contains, get_db, inserted_id, transaction
 from .security import actor_id, current_user, error_response, has_permission, require_permission, workspace_id
 from .task_titles import task_view
@@ -20,7 +22,7 @@ autopsy_api = Blueprint("autopsy", __name__)
 
 
 def manager() -> bool:
-    """True when the signed-in user is a Cybersecurity Manager (soc_manager) or a platform administrator."""
+    """True when the signed-in user is a Cybersecurity Manager (soc_manager) or a team administrator (admin)."""
     return (current_user() or {}).get("role") in {"admin", "soc_manager"}
 
 
@@ -131,9 +133,12 @@ def case_summary(case_id: int):
     result = _case_view(case)
     from flask import current_app
 
-    from .autopsy_workspace import can_review, case_approved, selected_ids
+    from .autopsy_workspace import awaits_another_reviewer, can_review, case_approved, selected_ids
 
     result["can_review_request"] = can_review()
+    # A manager's own request is approved by another of the team's managers when there is one: the page says so rather
+    # than offer an approval the server refuses. Withdrawing it by rejecting it stays open.
+    result["own_request_awaits_review"] = result["can_review_request"] and awaits_another_reviewer(result["approval"])
     result["approval_enforced"] = current_app.config["REQUIRE_CASE_APPROVAL"]
     result["selection_required"] = current_app.config["REQUIRE_INVESTIGATION_SELECTION"] and case_id not in selected_ids()
     if not case_approved(case_id) or result["selection_required"]:
@@ -237,6 +242,15 @@ def case_summary(case_id: int):
 
 
 @autopsy_api.get("/api/cases/<int:case_id>/tasks")
+@answers(200, 404, 422)
+@query(
+    {
+        "q": text(200, description="Literal text in the task title"),
+        "status": text(choices=("", "pending", "in_progress", "completed", "reviewed")),
+        "page": integer(1, 1000000, default=1),
+        "focus": identifier(description="A task whose page is returned, within the current filters"),
+    }
+)
 @require_permission("cases.read")
 @consistent_read
 def case_task_list(case_id: int):
@@ -289,6 +303,8 @@ def case_task_list(case_id: int):
 
 
 @autopsy_api.get("/api/cases")
+@answers(200, 422)
+@query(CASE_LIST_QUERY)
 @accepts_token("cases:read")
 @require_permission("cases.read")
 def cases_list():
@@ -296,13 +312,16 @@ def cases_list():
 
 
 @autopsy_api.post("/api/cases")
+@answers(201, 400, 403, 404, 409, 422)
 @accepts_token("cases:write")
 @require_permission("cases.create")
+@request_body(CASE_CREATION, required=("title",))
 def cases_create():
     return create_case()
 
 
 @autopsy_api.get("/api/cases/claimable")
+@answers(200)
 @require_permission("cases.update")
 def cases_claimable():
     from .autopsy_workspace import case_approved
@@ -331,11 +350,10 @@ def cases_claimable():
 
 
 @autopsy_api.post("/api/cases/<int:case_id>/claim")
+@answers(200, 404, 409)
 @require_permission("cases.update")
 def case_claim(case_id: int):
-    from .audit import record_audit
     from .autopsy_workspace import case_approved
-    from .cases import _history
 
     with transaction():
         row = (
@@ -361,16 +379,19 @@ def case_claim(case_id: int):
         now = iso_now()
         new_status = "investigating" if row["status"] in {"new", "open"} else row["status"]
         updated = get_db().execute(
-            "UPDATE incident_cases SET assignee = ?, status = ?, updated_at = ?, version = version + 1 WHERE id = ? AND workspace_id = ? AND (assignee IS NULL OR assignee = ?)",
-            (current_actor, new_status, now, case_id, workspace_id(), current_actor),
+            "UPDATE incident_cases SET assignee = ?, updated_at = ?, version = version + 1 WHERE id = ? AND workspace_id = ? AND (assignee IS NULL OR assignee = ?)",
+            (current_actor, now, case_id, workspace_id(), current_actor),
         )
         if updated.rowcount != 1:
             return error_response("CASE_ALREADY_CLAIMED", "تم استلام ملكية هذه القضية بالفعل من محلل آخر", 409)
-        get_db().execute(
-            "INSERT INTO autopsy_case_members(case_id, user_id, responsibility, assigned_by, assigned_at) VALUES (?, ?, 'owner', ?, ?) ON CONFLICT(case_id, user_id) DO UPDATE SET responsibility = 'owner', assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at",
-            (case_id, current_actor, current_actor, now),
-        )
+        set_case_owner(get_db(), case_id, current_actor, current_actor, now)
         get_db().execute("UPDATE case_tasks SET assignee = ? WHERE case_id = ? AND assignee IS NULL", (current_actor, case_id))
+        if new_status != row["status"]:
+            from .autopsy_reports import record_case_transition
+
+            # The status part of a claim is a transition like any other: the same history entry, custody entry and
+            # notification as a move made from the case page.
+            record_case_transition(case_id, _case_row(case_id), new_status, "Claimed case ownership")
         _history(
             get_db(),
             case_id,
@@ -385,6 +406,7 @@ def case_claim(case_id: int):
 
 
 @autopsy_api.get("/api/cases/<int:case_id>")
+@answers(200, 404)
 @accepts_token("cases:read")
 @case_policy(before_approval={"GET"}, batch_member={"GET"})
 @require_permission("cases.read")
@@ -393,6 +415,7 @@ def case_get(case_id: int):
 
 
 @autopsy_api.get("/api/autopsy/catalog")
+@answers(200)
 @require_permission("cases.read")
 def catalog():
     from zoneinfo import available_timezones
@@ -435,12 +458,26 @@ def catalog():
     )
 
 
+# The case context a member edits (with the case version they saw); the choices are those the check below allows.
+CASE_CONTEXT = {
+    "reason": text(500, min_length=1),
+    "objective": text(2000, min_length=1),
+    "classification": text(choices=("internal", "confidential", "restricted"), description="Only a manager lifts restricted"),
+    "attack_outcome": text(choices=("successful", "blocked", "partial", "unknown")),
+    "alert_verdict": text(choices=("malicious", "benign", "false_positive", "undetermined")),
+    "legal_hold": boolean(description="Managers only"),
+    "retention_until": text(format="date-time", description="Managers only"),
+}
+
+
 @autopsy_api.patch("/api/cases/<int:case_id>/context")
+@answers(200, 404, 409, 422)
 @require_permission("cases.update")
+@request_body({**CASE_CONTEXT, "version": integer(1, description="The case version the change was made on")}, required=("version",))
 def update_context(case_id: int):
     data = request.get_json(silent=True)
-    fields = {"reason", "objective", "classification", "attack_outcome", "alert_verdict", "legal_hold", "retention_until"}
-    if not isinstance(data, dict) or set(data) - (fields | {"version"}) or type(data.get("version")) is not int:
+    fields = CASE_CONTEXT.keys()
+    if not isinstance(data, dict) or type(data.get("version")) is not int:
         return error_response("INVALID_CASE_CONTEXT", "أرسل إصدار القضية والحقول المعروفة فقط", 422)
     with transaction():
         case = _case_row(case_id)
@@ -488,6 +525,9 @@ def update_context(case_id: int):
             }
             if any(result[key] not in allowed for key, allowed in choices.items()) or not result["reason"] or not result["objective"]:
                 raise ValidationError("سبب القضية وهدفها واختياراتها مطلوبة وصالحة")
+            # "Restricted" narrows who handles the case; only a manager lifts it, as only a manager sets a legal hold.
+            if old is not None and old["classification"] == "restricted" and result["classification"] != "restricted" and not manager():
+                raise ValidationError("رفع تصنيف «مقيد» عن القضية للمدير فقط")
         except ValueError as exc:
             return error_response("INVALID_CASE_CONTEXT", public_error_message(exc, "تحقق من حقول القضية"), 422)
         get_db().execute(
@@ -500,6 +540,16 @@ def update_context(case_id: int):
 
 
 @autopsy_api.get("/api/cases/<int:case_id>/records")
+@answers(200, 404, 422)
+@query(
+    {
+        "kind": text(choices=(*KINDS, "playbook", "reputation", "analysis")),
+        "q": text(200, description="Literal text in the record title, conclusion or name"),
+        "limit": integer(1, 100, default=50),
+        "before": identifier(description="The next_before cursor of the previous page"),
+        "focus": identifier(description="One record, returned when it is accessible"),
+    }
+)
 @require_permission("cases.read")
 @consistent_read
 def records_list(case_id: int):
@@ -529,7 +579,9 @@ def records_list(case_id: int):
 
 
 @autopsy_api.post("/api/cases/<int:case_id>/records/<kind>")
+@answers(201, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(variants=RECORD_SCHEMAS, description="The record's fields, as the kind named in the path defines them")
 def record_create(case_id: int, kind: str):
     with transaction():
         case = _case_row(case_id)
@@ -559,10 +611,18 @@ def record_create(case_id: int, kind: str):
 
 
 @autopsy_api.patch("/api/cases/<int:case_id>/records/<int:record_id>")
+@answers(200, 403, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    {
+        "version": integer(1, description="The record version the change was made on"),
+        "payload": either(*RECORD_SCHEMAS.values(), description="The record's full fields, as its kind defines them"),
+    },
+    required=("version", "payload"),
+)
 def record_update(case_id: int, record_id: int):
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or set(data) != {"version", "payload"} or type(data["version"]) is not int:
+    if not isinstance(data, dict) or not {"version", "payload"} <= data.keys() or type(data["version"]) is not int:
         return error_response("INVALID_RECORD", "أرسل إصدار السجل وبياناته فقط", 422)
     with transaction():
         case = _case_row(case_id)
@@ -602,6 +662,11 @@ def record_update(case_id: int, record_id: int):
                     payload.setdefault("responded_at", iso_now())
         except (ValueError, UnicodeError) as exc:
             return error_response("INVALID_RECORD", public_error_message(exc, "تحقق من حقول السجل"), 422)
+        # Who sees a record is its author's choice, or a manager's: anyone else could make a colleague's bookmark, view or
+        # war-room note private (then only its author and the managers see it) or publish one meant to stay private.
+        visibility, previous_visibility = payload.get("visibility") or "team", previous.get("visibility") or "team"
+        if visibility != previous_visibility and row["created_by"] != actor_id() and not manager():
+            return error_response("PERMISSION_DENIED", "تغيير ظهور السجل لكاتبه أو للمدير", 403)
         duplicate = duplicate_record(case_id, row["kind"], payload, excluding=record_id)
         if duplicate is not None:
             code, message = DUPLICATE_ERRORS[row["kind"]]
@@ -626,18 +691,30 @@ def record_update(case_id: int, record_id: int):
             "INSERT INTO autopsy_record_revisions(record_id, version, payload, actor_id, created_at) VALUES (?, ?, ?, ?, ?)",
             (record_id, version, serialized, actor_id(), iso_now()),
         )
-        custody(case_id, "record_updated", {"record_id": record_id, "version": version, "sha256": hashlib.sha256(serialized.encode()).hexdigest()})
+        details: dict[str, Any] = {"record_id": record_id, "version": version, "sha256": hashlib.sha256(serialized.encode()).hexdigest()}
+        if visibility != previous_visibility:
+            # The custody chain says who changed who could see the record, not only that it changed.
+            details.update(visibility=visibility, previous_visibility=previous_visibility)
+        custody(case_id, "record_updated", details)
         touch_case(case_id)
     return jsonify({"id": record_id, "payload": payload, "version": version})
 
 
 @autopsy_api.post("/api/cases/<int:case_id>/members")
+@answers(200, 404, 409, 422)
 @require_permission("cases.assign")
+@request_body(
+    {
+        "user_id": identifier(description="An active member of the team"),
+        "responsibility": text(choices=("monitoring", "l1", "l2", "investigator", "reviewer", "owner")),
+        "version": identifier(description="The case version the assignment was prepared on; older clients may leave it out"),
+    },
+    required=("user_id", "responsibility"),
+)
 def case_member(case_id: int):
     data = request.get_json(silent=True)
     if (
         not isinstance(data, dict)
-        or set(data) - {"user_id", "responsibility", "version"}
         or type(data.get("user_id")) is not int
         or not 1 <= data["user_id"] <= 9223372036854775807
         or ("version" in data and (type(data["version"]) is not int or not 1 <= data["version"] <= 9223372036854775807))
@@ -657,12 +734,22 @@ def case_member(case_id: int):
         if data["responsibility"] == "owner" and case["status"] in NO_NEW_WORK:
             # Ownership is open work; a closed, cancelled or false-positive case is reopened before it is handed over.
             return error_response("CASE_CLOSED", "لا يمكن استلام ملكية قضية مغلقة أو ملغاة", 409)
-        get_db().execute(
-            "INSERT INTO autopsy_case_members(case_id, user_id, responsibility, assigned_by, assigned_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(case_id, user_id) DO UPDATE SET responsibility = excluded.responsibility, assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at",
-            (case_id, data["user_id"], data["responsibility"], actor_id(), iso_now()),
-        )
         if data["responsibility"] == "owner":
-            get_db().execute("UPDATE incident_cases SET assignee = ? WHERE id = ?", (data["user_id"], case_id))
+            set_case_owner(get_db(), case_id, data["user_id"], actor_id(), iso_now())
+            if case["assignee"] != data["user_id"]:
+                # A reassignment, recorded as one made from the case form is: in the case history and the audit log.
+                get_db().execute("UPDATE incident_cases SET assignee = ? WHERE id = ?", (data["user_id"], case_id))
+                _history(get_db(), case_id, "case_updated", {"assignee": case["assignee"]}, {"assignee": data["user_id"]}, None)
+                record_audit(get_db(), "update", "case", case_id, details={"fields": ["assignee"]})
+        elif case["assignee"] == data["user_id"]:
+            # The owner is the assignee; another responsibility would leave the case assigned with no owner member. The
+            # case is handed to someone else first (reassignment, claim or shift handoff, each of which records it).
+            return error_response("CASE_OWNER_UNCHANGED", "هذا العضو هو مسؤول القضية الحالي؛ أسند القضية إلى عضو آخر أولًا", 409)
+        else:
+            get_db().execute(
+                "INSERT INTO autopsy_case_members(case_id, user_id, responsibility, assigned_by, assigned_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(case_id, user_id) DO UPDATE SET responsibility = excluded.responsibility, assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at",
+                (case_id, data["user_id"], data["responsibility"], actor_id(), iso_now()),
+            )
         custody(case_id, "member_assigned", {"user_id": data["user_id"], "responsibility": data["responsibility"]})
         touch_case(case_id)
         from .notifications import notify
@@ -673,13 +760,15 @@ def case_member(case_id: int):
 
 
 @autopsy_api.delete("/api/cases/<int:case_id>/members/<int:user_id>")
+@answers(200, 403, 404, 409, 422)
 @require_permission("cases.assign")
+@request_body({"version": identifier(), "reason": text(1000, min_length=1)}, required=("version", "reason"))
 def remove_case_member(case_id: int, user_id: int):
     if not manager():
         return error_response("PERMISSION_DENIED", "سحب وصول القضية للمدير المخول فقط", 403)
     data = request.get_json(silent=True)
     try:
-        if not isinstance(data, dict) or set(data) != {"version", "reason"}:
+        if not isinstance(data, dict) or not {"version", "reason"} <= data.keys():
             raise ValidationError("حدد سبب سحب الوصول وحالة القضية الحالية")
         if type(data["version"]) is not int or not 1 <= data["version"] <= 9223372036854775807:
             raise ValidationError("حدد سبب سحب الوصول وحالة القضية الحالية")
@@ -706,7 +795,8 @@ def remove_case_member(case_id: int, user_id: int):
             return jsonify({"removed": True, "user_id": user_id})
         if case["version"] != data["version"]:
             return error_response("CASE_VERSION_CONFLICT", "تغيرت القضية؛ حدّث قبل الحفظ", 409)
-        owns_open_case = case["status"] != "closed" and (case["assignee"] == user_id or member["responsibility"] == "owner")
+        # Ownership is the case's assignee; a membership still marked owner from before is not work the person holds.
+        owns_open_case = case["status"] != "closed" and case["assignee"] == user_id
         if member_has_open_work(case_id, user_id) or owns_open_case:
             return error_response("CASE_MEMBER_HAS_WORK", "سلّم مسؤوليات العضو عبر تسليم المناوبة قبل سحب وصوله", 409)
         get_db().execute("DELETE FROM autopsy_batch_members WHERE user_id=? AND job_id IN (SELECT id FROM ingestion_jobs WHERE case_id=?)", (user_id, case_id))
@@ -717,6 +807,7 @@ def remove_case_member(case_id: int, user_id: int):
 
 
 @autopsy_api.get("/api/cases/<int:case_id>/custody")
+@answers(200, 404)
 @require_permission("cases.read")
 def case_custody(case_id: int):
     if not _case_row(case_id):

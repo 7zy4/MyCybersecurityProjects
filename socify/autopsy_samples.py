@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from cryptography.fernet import InvalidToken
 from flask import Blueprint, Response, current_app, jsonify, request
 
+from .api_contract import answers, form, identifier, integer, query, request_body, text, upload
 from .autopsy_api import insert_record, manager
 from .autopsy_domain import canonical, custody, text_value
 from .case_states import NO_NEW_WORK
@@ -19,22 +20,35 @@ from .validation import ValidationError, ascii_integer, public_error_message
 from .zip_crypto import SAMPLE_ARCHIVE_PASSWORD, encrypted_zip
 
 autopsy_samples_api = Blueprint("autopsy_samples", __name__)
+# The largest sample a case holds, uploaded or restored from a capsule: the isolated analysis refuses anything larger.
+MAX_SAMPLE_BYTES = 10 * 1024 * 1024
 
 
 @autopsy_samples_api.get("/api/cases/<int:case_id>/samples")
+@answers(200, 404, 422)
+@query({"limit": integer(1, 200, default=200), "before": identifier(description="The next_before cursor of the previous page")})
 @require_permission("cases.read")
 def list_samples(case_id: int):
     case = _case_row(case_id)
     if not case:
         return error_response("CASE_NOT_FOUND", "القضية غير متاحة", 404)
-    rows = (
+    try:
+        limit = int(request.args.get("limit", 200))
+        before = int(request.args["before"]) if "before" in request.args else 2**63 - 1
+        if not 1 <= limit <= 200 or not 1 <= before <= 2**63 - 1 or set(request.args) - {"limit", "before"}:
+            raise ValueError
+    except ValueError:
+        return error_response("INVALID_PAGINATION", "قيم الترقيم غير صالحة", 422)
+    # Newest first, a page at a time: the next page starts before the last sample listed.
+    found = (
         get_db()
         .execute(
-            "SELECT id, evidence_id, filename, sha256, size, created_by, created_at FROM autopsy_samples WHERE case_id = ? ORDER BY id DESC LIMIT 200",
-            (case_id,),
+            "SELECT id, evidence_id, filename, sha256, size, created_by, created_at FROM autopsy_samples WHERE case_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+            (case_id, before, limit + 1),
         )
         .fetchall()
     )
+    rows = found[:limit]
     jobs = (
         get_db()
         .execute(
@@ -44,7 +58,14 @@ def list_samples(case_id: int):
         .fetchall()
     )
     latest = {json.loads(job["parameters"])["sample_id"]: sample_job_view(job, case) for job in jobs}
-    return jsonify({"items": [{**dict(row), "last_job": latest.get(row["id"])} for row in rows], "policy": "quarantined; never executed"})
+    return jsonify(
+        {
+            "items": [{**dict(row), "last_job": latest.get(row["id"])} for row in rows],
+            "has_more": len(found) > limit,
+            "next_before": rows[-1]["id"] if len(found) > limit else None,
+            "policy": "quarantined; never executed",
+        }
+    )
 
 
 def sample_job_view(job, case):
@@ -65,16 +86,18 @@ def sample_job_view(job, case):
 
 
 @autopsy_samples_api.post("/api/cases/<int:case_id>/samples")
+@answers(200, 201, 404, 409, 422)
 @require_permission("evidence.add")
+@request_body(form({"file": upload("The sample, at most 10 MiB; it is kept quarantined and never run")}, required=("file",)))
 def upload_sample(case_id: int):
     upload = request.files.get("file")
     try:
-        if not upload or set(request.files) != {"file"} or request.form:
+        if not upload:
             raise ValidationError("أرفق العينة فقط في حقل file")
         name = text_value(upload.filename, 255, True)
         if any(char in name for char in ("/", "\\")):
             raise ValidationError("أرسل اسم ملف دون مسار")
-        maximum = min(int(current_app.config["MAX_CONTENT_LENGTH"]), 10 * 1024 * 1024)
+        maximum = min(int(current_app.config["MAX_CONTENT_LENGTH"]), MAX_SAMPLE_BYTES)
         content = upload.stream.read(maximum + 1)
         if not content or len(content) > maximum:
             raise ValidationError("العينة فارغة أو تتجاوز الحد المسموح")
@@ -117,6 +140,7 @@ def upload_sample(case_id: int):
 
 
 @autopsy_samples_api.get("/api/cases/<int:case_id>/samples/<int:sample_id>/download")
+@answers(200, 404, 409)
 @require_permission("samples.download")
 def download_sample(case_id: int, sample_id: int):
     if not _case_row(case_id):
@@ -164,14 +188,15 @@ def _member_name(filename: object, sample_id: int) -> str:
 
 
 @autopsy_samples_api.post("/api/cases/<int:case_id>/samples/<int:sample_id>/analyze")
+@answers(200, 202, 404, 409, 422, 429)
 @require_permission("cases.update")
+@request_body(
+    {"yara_pack_id": identifier(description="A published local YARA package of the team; the built-in rules when left out")},
+    description="An empty object, or the YARA package to scan with",
+)
 def queue_analysis(case_id: int, sample_id: int):
     data = request.get_json(silent=True)
-    if (
-        not isinstance(data, dict)
-        or set(data) - {"yara_pack_id"}
-        or ("yara_pack_id" in data and (type(data["yara_pack_id"]) is not int or data["yara_pack_id"] < 1))
-    ):
+    if not isinstance(data, dict) or ("yara_pack_id" in data and (type(data["yara_pack_id"]) is not int or data["yara_pack_id"] < 1)):
         return error_response("INVALID_ANALYSIS", "أرسل كائنًا فارغًا أو رقم حزمة YARA محلية منشورة", 422)
     with transaction():
         case = _case_row(case_id)
@@ -268,11 +293,23 @@ def parse_vt_report(content, expected_hash):
 
 
 @autopsy_samples_api.post("/api/cases/<int:case_id>/reputation/virustotal")
+@answers(200, 201, 404, 409, 422)
 @require_permission("cases.update")
+@request_body(
+    form(
+        {
+            "file": upload("A VirusTotal file report (JSON), at most 1 MiB"),
+            "sample_id": text(pattern="^[0-9]+$", description="The case sample the report is about"),
+            "indicator_id": text(pattern="^[0-9]+$", description="The SHA-256 indicator of the case the report is about"),
+        },
+        required=("file",),
+        description="The report, with exactly one of sample_id and indicator_id",
+    )
+)
 def import_virustotal(case_id: int):
     upload = request.files.get("file")
     try:
-        if not upload or set(request.files) != {"file"} or set(request.form) not in ({"sample_id"}, {"indicator_id"}):
+        if not upload or set(request.form) not in ({"sample_id"}, {"indicator_id"}):
             raise ValidationError("حدد عينة أو مؤشر SHA-256 وأرفق تقرير JSON فقط")
         field = next(iter(request.form))
         raw_id = request.form[field]
@@ -416,7 +453,17 @@ def _retain_triage(case_id, sample_id, evidence_id, triage, duplicate_sample=Tru
 
 
 @autopsy_samples_api.post("/api/cases/<int:case_id>/quick-file-triage")
+@answers(200, 201, 404, 409, 422, 503)
 @require_permission("evidence.add")
+@request_body(
+    form(
+        {
+            "file": upload("The suspect file, at most 10 MiB; it is inspected without being run"),
+            "yara_pack_id": text(pattern="^[0-9]+$", description="A published local YARA package of the team"),
+        },
+        required=("file",),
+    )
+)
 def quick_file_triage(case_id: int):
     from .analysis_transport import AnalysisUnavailableError
     from .autopsy_worker import compute_triage
@@ -461,7 +508,12 @@ def quick_file_triage(case_id: int):
 
 
 @autopsy_samples_api.post("/api/cases/<int:case_id>/samples/<int:sample_id>/quick-triage")
+@answers(200, 201, 404, 409, 422, 503)
 @require_permission("cases.update")
+@request_body(
+    {"yara_pack_id": identifier(description="A published local YARA package of the team; the built-in rules when left out")},
+    description="An empty object, or the YARA package to scan with",
+)
 def quick_triage_existing_sample(case_id: int, sample_id: int):
     from .analysis_transport import AnalysisUnavailableError
     from .autopsy_worker import compute_triage
@@ -472,7 +524,7 @@ def quick_triage_existing_sample(case_id: int, sample_id: int):
     if case["status"] == "closed":
         return error_response("CASE_CLOSED", "القضية مغلقة", 409)
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or set(data) - {"yara_pack_id"}:
+    if not isinstance(data, dict):
         return error_response("INVALID_ANALYSIS", "أرسل كائنًا فارغًا أو رقم حزمة YARA محلية منشورة", 422)
     try:
         pack = _triage_pack(case, data.get("yara_pack_id"))

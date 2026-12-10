@@ -1,10 +1,9 @@
-"""Calendar-aware operational decisions, not simulated human research.
+"""Calendar-aware operational decisions.
 
 Historical timestamps and records are explicit setup. Decisions, corrections,
 follow-ups and report approvals use the interface; setup never counts as closure.
 """
 
-import hashlib
 import json
 import sys
 from contextlib import nullcontext
@@ -17,7 +16,7 @@ from playwright.sync_api import expect
 from scripts.local_services import local_worker_services
 from socify.timeutils import utc_now
 from tests.e2e import test_review_workflow as review_module
-from tests.e2e.browser_helpers import assert_accessible
+from tests.e2e.browser_helpers import assert_accessible, next_frames
 from tests.e2e.test_case_continuity_journeys import workflow
 from tests.e2e.test_closed_performance_journeys import select_queue
 from tests.e2e.test_followup_handoff_journeys import edit
@@ -28,39 +27,15 @@ from tests.e2e.test_performance_goal_journeys import counter, period
 from tests.e2e.test_report_recovery_journeys import report, report_path
 from tests.e2e.test_review_workflow import review_session
 from tests.e2e.test_timeline_decision_journeys import local_input
+from tests.waiting import playwright_pause, wait_until
 
 ARTIFACTS = Path("artifacts/e2e/calendar")
 SCENARIOS = {
-    "NEXT-13-cancelled-not-delivered": {
-        "goal": "Assess delivery after a withdrawn request and advance the remaining active case.",
-        "interpretation": "Cancellation is not successful delivery; one closed and one active operational case mean half complete.",
-        "nearest": "test_performance_goal_journeys.py:performance-completed-credit; test_closed_performance_journeys.py:performance-closed-empty",
-        "novelty": "Prior bodies count assignment completion or an empty closure queue, not cancelled-case exclusion from the creation cohort.",
-    },
-    "NEXT-14-calendar-aware-speed-choice": {
-        "goal": "Choose the truly late case before assigning corrective work.",
-        "interpretation": "A long weekend interval can meet business-hours SLA while a shorter continuous interval misses its target.",
-        "nearest": "test_case_continuity_journeys.py:sla-business-calendar; test_investigation_link_journeys.py:corrective-closed-case-followup",
-        "novelty": "Prior bodies save a calendar or edit an already chosen follow-up; this compares two calendars before choosing the appropriate case.",
-    },
-    "NEXT-15-closure-during-pause": {
-        "goal": "Compare paused and unpaused closures and follow up only on the actual breach.",
-        "interpretation": "A documented pause without resume ends at closure; later wall time cannot make that closed case late.",
-        "nearest": "test_case_continuity_journeys.py:sla-pause-resume; test_performance_goal_journeys.py:performance-deadline-crossing",
-        "novelty": "Prior pause is resumed on an active case; this has no resume before closure and checks a real retrospective decision.",
-    },
-    "NEXT-16-dst-repeated-hour": {
-        "goal": "Review a response spanning a repeated local hour without losing the distinct instants.",
-        "interpretation": "01:15 at -04:00 to 01:45 at -05:00 is ninety minutes, not thirty or zero.",
-        "nearest": "test_case_continuity_journeys.py:sla-business-calendar; source clock offset ingestion tests",
-        "novelty": "Calendar configuration and fixed-offset parsing do not exercise a user comparing repeated-hour evidence with measured SLA.",
-    },
-    "NEXT-33-impossible-response-chronology": {
-        "goal": "Return an impossible response chronology for correction, then approve only the supported report.",
-        "interpretation": "Containment before detection is unmeasured, not zero-speed success; inspect the retained evidence before correction.",
-        "nearest": "test_report_review_journeys.py:test_report_review_has_meaningful_sections_and_identifiable_evidence; test_performance_decision_journeys.py:NEXT-12",
-        "novelty": "Prior bodies inspect readable report sections or a missing closure timestamp, not negative cross-milestone chronology and independent corrective review.",
-    },
+    "cancelled-not-delivered": "Assess delivery after a withdrawn request and advance the remaining active case.",
+    "calendar-aware-speed-choice": "Choose the truly late case before assigning corrective work.",
+    "closure-during-pause": "Compare paused and unpaused closures and follow up only on the actual breach.",
+    "dst-repeated-hour": "Review a response spanning a repeated local hour without losing the distinct instants.",
+    "impossible-response-chronology": "Return an impossible response chronology for correction, then approve only the supported report.",
 }
 
 
@@ -202,27 +177,16 @@ def verify_metric_layout(j, result, state):
 def test_calendar_decisions_preserve_evidenced_work(app, database, monkeypatch, language, scenario):
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", ARTIFACTS)
-    native_approval_blocked = scenario.startswith("NEXT-33") and sys.platform == "win32"
-    service = local_worker_services(app.config) if scenario.startswith("NEXT-33") and not native_approval_blocked else nullcontext()
+    native_approval_blocked = scenario == "impossible-response-chronology" and sys.platform == "win32"
+    service = local_worker_services(app.config) if scenario == "impossible-response-chronology" and not native_approval_blocked else nullcontext()
     with service, review_session(app, language, scenario) as (analyst, manager, result):
-        result.update(
-            human_participants=0,
-            condition=SCENARIOS[scenario],
-            initial_interpretation=SCENARIOS[scenario]["interpretation"],
-            interpretation_kind="Scripted decision hypothesis based on visible labels; not observed human comprehension",
-            setup_provenance="Authenticated API and database historical fixtures only; no simulated native report approval or closure",
-            product_sha256={
-                p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
-                for p in ("socify/autopsy_workflow.py", "socify/soc_insights.py", "static/autopsy_operations.js", "static/soc-insights.js")
-            },
-            difficulties=[],
-        )
+        result["goal"] = SCENARIOS[scenario]
         manager.login("manager@socify.local")
         context(manager, analyst.case_id)
         now = utc_now().replace(second=0, microsecond=0)
         continuous = {"mode": "24x7", "timezone": "UTC"}
         subject = manager
-        if scenario.startswith("NEXT-13"):
+        if scenario == "cancelled-not-delivered":
             active = analyst.case_id
             cancelled = setup_case(manager, database, "Withdrawn duplicate request", now - timedelta(days=2))
             database.execute("UPDATE incident_cases SET status='cancelled' WHERE id=?", (cancelled,))
@@ -244,9 +208,9 @@ def test_calendar_decisions_preserve_evidenced_work(app, database, monkeypatch, 
             period(manager, "all")
             assert plain(manager.page.locator("[data-completion-value]").inner_text()) == "50%"
             assert database.execute("SELECT status FROM incident_cases WHERE id=?", (cancelled,)).fetchone()[0] == "cancelled"
-        elif scenario.startswith(("NEXT-14", "NEXT-15")):
+        elif scenario in ("calendar-aware-speed-choice", "closure-during-pause"):
             cause = "Response ownership requires review after the agreed target was missed"
-            if scenario.startswith("NEXT-14"):
+            if scenario == "calendar-aware-speed-choice":
                 friday = (now - timedelta(days=(now.weekday() - 4) % 7 + 7)).replace(hour=16, minute=30)
                 long_start, long_end = friday, friday + timedelta(days=2, hours=17)
                 business = {"mode": "business", "timezone": "UTC", "weekdays": [0, 1, 2, 3, 4], "start_hour": 9, "end_hour": 17, "holidays": []}
@@ -296,7 +260,7 @@ def test_calendar_decisions_preserve_evidenced_work(app, database, monkeypatch, 
             manager.nav("الأداء")
             period(manager, "all")
             assert plain(manager.page.locator("[data-speed-value]").inner_text()) == "50%"
-        elif scenario.startswith("NEXT-16"):
+        elif scenario == "dst-repeated-hour":
             start = datetime.fromisoformat("2026-11-01T01:15:00-04:00")
             end = datetime.fromisoformat("2026-11-01T01:45:00-05:00")
             events = [
@@ -446,9 +410,6 @@ def test_calendar_decisions_preserve_evidenced_work(app, database, monkeypatch, 
             }
             subject = manager
         result["actual_outcome"] = result["persisted_action"]
-        result["completion_claim"] = (
-            "One scripted task completed in this language; historical fixture rows and intermediate clicks are not users or separate completions."
-        )
         assert_accessible(subject.page)
         for width in (1440, 390):
             subject.page.set_viewport_size({"width": width, "height": 1000})
@@ -456,7 +417,6 @@ def test_calendar_decisions_preserve_evidenced_work(app, database, monkeypatch, 
             shot(subject, result, f"outcome-{width}")
     if native_approval_blocked:
         result["status"] = "partial_native_approval_blocked"
-        result["completion_claim"] = "UI review and correction verified; full task remains incomplete until real native report approval succeeds on Linux."
         (ARTIFACTS / f"{scenario}-{language}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         pytest.skip("UI correction and snapshots verified; native report approval requires the isolated Linux renderer")
 
@@ -464,11 +424,9 @@ def test_calendar_decisions_preserve_evidenced_work(app, database, monkeypatch, 
 @pytest.mark.e2e
 @pytest.mark.parametrize("language", ["ar", "en"])
 def test_response_metric_rendering_preserves_zero_missing_and_invalid_values(app, monkeypatch, language):
-    """Component contracts are not additional user tasks or decision scenarios."""
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", ARTIFACTS)
     with review_session(app, language, "response-metric-render-contract", create_case=False) as (j, _manager, result):
-        result.update(kind="isolated rendering contract", human_participants=0, count_as_new_semantic_condition=False)
         j.page.evaluate(
             """() => {
                 const metrics = autopsyResponseMetrics({
@@ -496,10 +454,42 @@ def test_response_metric_rendering_preserves_zero_missing_and_invalid_values(app
         expect(j.page.locator(".response-metrics")).to_have_js_property("open", False)
         summary.press("Enter")
         expect(j.page.locator(".response-metrics")).to_have_js_property("open", True)
+        # The table fits its frame (desktop and phone): the frame is no keyboard stop, no region and no name, and Tab
+        # from the summary goes past it to the next real control.
+        frame = j.page.locator(".response-metric-durations")
+        for width in (1440, 390):
+            j.page.set_viewport_size({"width": width, "height": 1000})
+            # The frame's attributes are set by a resize observer, which has reported for the new width two frames on.
+            next_frames(j.page)
+            assert frame.evaluate("element => ['tabindex', 'role', 'aria-label'].every(name => !element.hasAttribute(name))"), frame.evaluate(
+                "e => e.outerHTML.slice(0, 160)"
+            )
+            summary.focus()
+            summary.press("Tab")
+            assert not j.page.evaluate("document.activeElement.classList.contains('table-wrap')"), j.page.evaluate(
+                "document.activeElement.outerHTML.slice(0, 160)"
+            )
+        # A table that does scroll inside its frame (forced here: this one is laid out never to) makes the frame a named
+        # region that Tab reaches and the arrow keys scroll.
+        frame.evaluate("element => { element.style.overflow = 'auto'; element.querySelector('table').style.minWidth = '1400px'; }")
+        expect(frame).to_have_attribute("role", "region")
+        expect(frame).to_have_attribute("tabindex", "0")
+        assert frame.get_attribute("aria-label")
+        summary.focus()
         summary.press("Tab")
-        expect(j.page.locator(".response-metric-durations")).to_be_focused()
+        expect(frame).to_be_focused()
+        before = frame.evaluate("element => element.scrollLeft")
+        j.page.keyboard.press("ArrowLeft" if language == "ar" else "ArrowRight")
+        wait_until(
+            lambda: frame.evaluate("element => element.scrollLeft") != before,
+            10,
+            pause=playwright_pause(j.page),
+            message="the arrow key did not scroll the table",
+        )
+        frame.evaluate("element => { element.style.overflow = ''; element.querySelector('table').style.minWidth = ''; element.scrollLeft = 0; }")
+        j.page.set_viewport_size({"width": 1440, "height": 1000})
         j.page.evaluate("document.activeElement?.blur()")
-        result["keyboard"] = "Enter closes and opens the metric details; Tab reaches the labelled table region."
+        result["keyboard"] = "Enter closes and opens the metric details; a table frame is a labelled keyboard stop only while its table scrolls."
         verify_metric_layout(j, result, "boundary-contract")
         assert_accessible(j.page)
         result["outcomes"] = [

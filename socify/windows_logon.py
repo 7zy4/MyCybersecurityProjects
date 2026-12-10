@@ -4,6 +4,7 @@ import ipaddress
 import json
 from datetime import UTC, datetime, timedelta
 
+from .chronology_time import sql_utc_key
 from .timeutils import parse_timestamp
 
 RULE_NAME = "[SOCify] Successful Windows Logon After Repeated Failures"
@@ -98,9 +99,9 @@ def reconcile_logons(connection, job):
         WHERE e.workspace_id=? AND e.owner_case_id=? AND e.autopsy_active=1
         AND e.source_type='windows' AND e.outcome='success' AND e.event_time>=? AND e.event_time<=?
         AND EXISTS (SELECT 1 FROM security_events f WHERE {job_event_sql("f")} AND f.autopsy_active=1
-            AND f.outcome='failed' AND f.event_time<=e.event_time AND julianday(f.event_time)>=julianday(e.event_time)-600.0/86400
+            AND f.outcome='failed' AND julianday(f.event_time)<=julianday(e.event_time) AND julianday(f.event_time)>=julianday(e.event_time)-600.0/86400
             AND f.source_ip=e.source_ip AND json_extract(f.normalized_fields,'$.auth_target')=json_extract(e.normalized_fields,'$.auth_target'))
-        ORDER BY e.event_time,e.id""",
+        ORDER BY {sql_utc_key("e.event_time")},e.id""",
         (job["workspace_id"], job["case_id"], bounds[0], end, job["id"], job["id"]),
     )
     for row in candidates:
@@ -142,8 +143,8 @@ def _reconcile_failed_logons(connection, job):
             AND EXISTS (SELECT 1 FROM security_events f WHERE {job_event_sql("f")} AND f.autopsy_active=1
                 AND f.event_type='failed_login' AND f.id>e.id AND f.source_ip=e.source_ip
                 AND json_extract(f.normalized_fields,'$.event_time_known')=1
-                AND f.event_time<=e.event_time AND julianday(f.event_time)>=julianday(e.event_time)-?/86400.0)
-            ORDER BY e.event_time,e.id""",
+                AND julianday(f.event_time)<=julianday(e.event_time) AND julianday(f.event_time)>=julianday(e.event_time)-?/86400.0)
+            ORDER BY {sql_utc_key("e.event_time")},e.id""",
             (job["workspace_id"], job["case_id"], bounds[0], end, job["id"], job["id"], seconds),
         )
         for row in candidates:

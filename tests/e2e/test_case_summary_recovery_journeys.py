@@ -137,7 +137,9 @@ def test_independent_case_work_survives_refresh_review_and_recovery(app, languag
             evidence_images(j, result)
             result["outcomes"] = [scenario, "Draft retained while editing permission was unavailable, then saved after restoration"]
             return
-        if scenario == "summary-revoke-refresh-failure":
+        # The owner's responsibility changes only by a handover: where the manager gives the analyst who opened the case
+        # another responsibility or removes them, the case is first handed to the manager.
+        if scenario in {"summary-revoke-refresh-failure", "summary-grant-draft", "summary-context-member", "summary-pending-independent-draft"}:
             transferred(j, manager, person)
         section = context_form(manager)
         seen = retain_prompts(manager, result)

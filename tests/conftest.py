@@ -4,21 +4,23 @@ import secrets
 import shutil
 import sqlite3
 import sys
+import time
 import zlib
 from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from flask import Flask
 from flask.testing import FlaskClient
 
-from socify import create_app
+from socify import create_app, security
 from socify.db import connect_path, get_db, transaction
 from socify.events import ingest_event
 from socify.schema import ensure_schema
 from socify.seeding import seed_demo_data
-from socify.timeutils import utc_now
+from socify.timeutils import iso_stamp, utc_now
 
 DEMO_LOGIN_VALUE = "Demo-Safe-Password-2026!"
 
@@ -80,6 +82,55 @@ def issue_session(app: Flask, user_id: int, workspace_id: int = 1) -> str:
     finally:
         connection.close()
     return raw
+
+
+def create_team(app: Flask, email: str, name: str, team: str, password: str) -> int:
+    """A team made by ``scripts.bootstrap_team`` whose administrator has already replaced the temporary password, as its
+    owner does at the first sign-in; the account then works without the password-change restriction."""
+    from scripts.bootstrap_team import create_manager
+
+    user = create_manager(app, email, name, team, password)
+    connection = sqlite3.connect(str(app.config["DATABASE"]))
+    try:
+        connection.execute("UPDATE users SET must_change_password = 0 WHERE id = ?", (user,))
+        connection.commit()
+    finally:
+        connection.close()
+    return user
+
+
+def refusal(response: Any) -> tuple[int, str]:
+    """A refused request's status and error code, compared together: a route may answer one status for several reasons,
+    and the status alone cannot tell which of its rules refused."""
+    return response.status_code, response.json["error"]["code"]
+
+
+class _PinnedTime:
+    """The time module as socify.security sees it, with time() held at one moment; everything else is the real module."""
+
+    def __init__(self, moment: int) -> None:
+        self.moment = moment
+
+    def time(self) -> float:
+        return float(self.moment)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+@pytest.fixture
+def totp_moment(monkeypatch: pytest.MonkeyPatch) -> int:
+    """Hold the clock the one-time codes read (socify.security) in the middle of the current 30-second window, and return
+    that moment.
+
+    A test that enrols with the previous window's code, so that the current window's code is still unused for a later
+    sign-in, sends a code the server accepts only while the server's own clock is in the same window as the moment the
+    test built the code from. Read twice on the real clock, a window boundary can fall between the two reads. Held, the
+    codes for moment - 30, moment and moment + 30 are always the server's previous, current and next windows, and
+    totp_code(secret) without a moment builds the current one."""
+    moment = int(time.time()) // 30 * 30 + 15
+    monkeypatch.setattr(security, "time", _PinnedTime(moment))
+    return moment
 
 
 @pytest.fixture
@@ -177,7 +228,7 @@ def invite(app: Flask, user_ids: dict[str, int]) -> Callable[..., str]:
                     role,
                     hashlib.sha256(token.encode()).hexdigest(),
                     user_ids["soc_manager"],
-                    (utc_now() + timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+                    iso_stamp(utc_now() + timedelta(days=1)),
                 ),
             )
             connection.commit()

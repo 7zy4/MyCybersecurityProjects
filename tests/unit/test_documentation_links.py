@@ -1,6 +1,6 @@
 """The published documents link only to files that exist and to headings that exist, the Arabic and English READMEs
-stay in step, and the Arabic guides keep GitHub's right-to-left layout: left-to-right code, list items that start in
-Arabic, and isolated code that starts with punctuation."""
+stay in step, and the Arabic guides keep GitHub's right-to-left layout: left-to-right code, list items, paragraphs and
+headings that start in Arabic, and isolated code that starts with punctuation."""
 
 import re
 import subprocess  # nosec B404  # git ls-files with fixed arguments
@@ -11,6 +11,7 @@ from urllib.parse import unquote
 
 import pytest
 
+pytestmark = pytest.mark.documentation
 ROOT = Path(__file__).resolve().parents[2]
 ARABIC = re.compile("[\u0600-\u06ff]")
 MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -20,6 +21,11 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 
 @cache
 def _tracked() -> frozenset[str]:
+    """The repository's files: git's list in a checkout; in the test container, which receives the working tree without
+    the repository, the list tools/test_snapshot.py writes beside it."""
+    manifest = ROOT / ".socify-snapshot-files"
+    if not (ROOT / ".git").exists() and manifest.is_file():
+        return frozenset(manifest.read_text(encoding="utf-8").splitlines())
     output = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True).stdout  # noqa: S607 # nosec B603 B607
     return frozenset(output.splitlines())
 
@@ -150,21 +156,141 @@ def test_list_items_in_arabic_documents_start_with_an_arabic_word(path):
     assert latin == []
 
 
+INLINE_TAGS = {"a", "b", "bdi", "code", "em", "i", "kbd", "span", "strong"}
+LINK_DEFINITION = re.compile(r"\[[^\]]+\]:\s")
+
+
+def _paragraphs_and_headings(path: Path) -> list[str]:
+    """The text of each heading, and the first line of each paragraph (in a quote too), that sits in a right-to-left
+    block: not inside an element marked dir="ltr", and not a list, a table, an HTML block or a link definition."""
+    found, directions, blank = [], [], True
+    for line in _prose(path):
+        stripped = line.strip()
+        if re.fullmatch(r"<div\b[^>]*>", stripped):
+            direction = re.search(r'\bdir="(\w+)"', stripped)
+            directions.append(direction.group(1) if direction else None)
+            blank = True
+            continue
+        if stripped == "</div>":
+            if directions:
+                directions.pop()
+            blank = True
+            continue
+        text = re.sub(r"^(?:>\s*)+", "", stripped)
+        starts, blank = blank, not text
+        if not text or next((value for value in reversed(directions) if value), None) != "rtl":
+            continue
+        heading = HEADING.match(text)
+        if heading:
+            blank = True
+            # Keep a Changelog's release headings ("[Unreleased]", "[1.0.0] - date") stay as tools read them.
+            if not heading.group(2).startswith("["):
+                found.append(heading.group(2))
+            continue
+        tag = re.match(r"</?(\w+)", text)
+        if starts and not (text.startswith("|") or LIST_ITEM.match(text) or LINK_DEFINITION.match(text) or (tag and tag.group(1).lower() not in INLINE_TAGS)):
+            found.append(text)
+    return found
+
+
 @pytest.mark.parametrize("path", _right_to_left_documents(), ids=lambda path: path.relative_to(ROOT).as_posix())
-def test_code_that_starts_with_punctuation_is_isolated_left_to_right_in_arabic_documents(path):
+def test_paragraphs_and_headings_in_arabic_documents_start_with_an_arabic_word(path):
+    """GitHub gives paragraphs and headings dir="auto" too, so one whose first letter is Latin ("Splunk: ...", a heading
+    that opens with a product name) is laid out left to right inside the Arabic page, aligned to the wrong side."""
+    latin = [text[:80] for text in _paragraphs_and_headings(path) if (first := _first_letter(text)) and not ARABIC.match(first)]
+    assert latin == []
+
+
+def _holds_its_place(code: str) -> bool:
+    """Whether plain inline code keeps both ends where they are in right-to-left text: it starts and ends with a letter,
+    a digit or an underscore (or starts with $), or is wrapped in a bracket pair, or ends with a closing bracket whose
+    opener is inside it ("exited (0)"): such a pair takes the direction of its left-to-right content."""
+    wrapped = MIRRORED.get(code[0]) == code[-1]
+    first = code[0].isalnum() or code[0] in "_$" or wrapped
+    closes_inside = any(code[-1] == close and opener in code[:-1] for opener, close in MIRRORED.items() if opener != "<")
+    last = code[-1].isalnum() or code[-1] == "_" or wrapped or closes_inside
+    return first and last
+
+
+@pytest.mark.parametrize("path", _right_to_left_documents(), ids=lambda path: path.relative_to(ROOT).as_posix())
+def test_code_that_starts_or_ends_with_punctuation_is_isolated_left_to_right_in_arabic_documents(path):
     """In right-to-left text the leading dot, slash, hyphen or quote of plain inline code moves to its far end (a dotfile
-    reads "env."), so that code is written <code dir="ltr">…</code> or sits inside an element with dir="ltr". Brackets
-    that open and close the code mirror back by themselves."""
+    reads "env."), and a trailing colon, equals sign or angle bracket moves to its start ("outbox:" reads ":outbox"), so
+    that code is written <code dir="ltr">…</code> or sits inside an element with dir="ltr". Brackets that open and close
+    the code mirror back by themselves; angle brackets are no such pair inside text, so "<id>" at the end drifts."""
     drifting = []
     for line in _prose(path):
         for match in CODE_SPAN.finditer(LEFT_TO_RIGHT.sub("", line)):
-            code = match.group(1)
-            if not (code[0].isalnum() or code[0] in "_$" or MIRRORED.get(code[0]) == code[-1]):
-                drifting.append(code)
+            if not _holds_its_place(match.group(1)):
+                drifting.append(match.group(1))
     assert drifting == []
+
+
+def test_the_isolation_rule_reads_both_ends_of_the_code():
+    held = ["SOCIFY_PORT", "socify/roles.py", "<time>", "[Unreleased]", "exited (0)", "f(x)", "$HOME", "_private"]
+    drifting = [".env", "outbox:", "deprecated=", "PATCH /api/incidents/<id>", "socify/compliance_data/", "--once", "value >", "x)"]
+    assert [code for code in held if not _holds_its_place(code)] == []
+    assert [code for code in drifting if _holds_its_place(code)] == []
 
 
 def test_no_document_points_at_a_root_fixtures_folder():
     assert not (ROOT / "fixtures").exists()
     for path in _documents():
         assert not re.search(r"(?<![\w/])fixtures/(import|windows)", path.read_text(encoding="utf-8")), path
+
+
+# The documents name what the product shows in the words the interface and the reports use: one name for the chain of
+# custody, for the false_positive state and verdict, and for the admin role (the server administrator is someone else),
+# and the labels the screens actually carry. Each retired wording maps to the wording that replaced it.
+RETIRED_WORDING = {
+    "عهدة": "سلسلة الحيازة",
+    "إنذار كاذب": "إيجابي كاذب",
+    "مسؤول النظام": "مسؤول الفريق",
+    "مسؤول نظام": "مسؤول الفريق",
+    "المديرين والمسؤولين": "المديرين ومسؤولي الفرق",
+    "managers and administrators": "managers and team administrators",
+    "قضايا تنتظر الاستلام": "قضايا متاحة لاستلام الملكية",
+    "«الساعات الموفرة»": "ساعات موفرة تقديرًا",
+    "«تمت مراجعتها»": "تمت المراجعة",
+    "«قيد الانتظار»": "لم تبدأ",
+    "«متأخرة»": "تجاوز المهلة",
+    "«متجاوزة»": "تجاوزت موعد القضية",
+    "«بانتظار أدلة»": "غير محدد بانتظار أدلة إضافية",
+    # «الاستعادة» is the restore of a backup or a case bundle; the MFA codes are recovery codes.
+    "رموز استعادة": "رموز الاسترداد",
+    "رموز الاستعادة": "رموز الاسترداد",
+}
+
+
+@pytest.mark.parametrize("path", _documents(), ids=lambda path: path.relative_to(ROOT).as_posix())
+def test_documents_use_the_names_the_product_shows(path):
+    text = path.read_text(encoding="utf-8")
+    assert [retired for retired in RETIRED_WORDING if retired in text] == []
+
+
+def test_the_names_the_documents_use_are_the_ones_the_product_shows():
+    sources = [ROOT / "static", ROOT / "templates", ROOT / "socify"]
+    shown = "\n".join(file.read_text(encoding="utf-8") for folder in sources for file in sorted(folder.rglob("*")) if file.suffix in {".js", ".html", ".py"})
+    assert [name for name in RETIRED_WORDING.values() if name not in shown] == []
+
+
+# Set by the code for its own processes, or shared between its own launchers; an operator never sets them.
+INTERNAL_VARIABLES = {
+    "SOCIFY_ANALYSIS_CONTAINER_NAME",  # the demo launcher and scripts/start_analysis.sh agree on the container's name
+    "SOCIFY_ANALYSIS_OPERATION",  # the autopsy worker hands the operation to the sandboxed analysis process
+    "SOCIFY_ANALYSIS_OUTPUT",  # and the folder it writes to
+    "SOCIFY_ISOLATED_ANALYSIS_CONTAINER",  # set by the analysis image and the Compose files
+}
+ENVIRONMENT_READ = re.compile(r"""(?:environ\.get\(|environ\[|getenv\(|environ\.pop\(|environ\.setdefault\()\s*["'](SOCIFY_[A-Z0-9_]+)["']""")
+# A shell script reads a setting as $NAME or ${NAME...}; a PowerShell script as $env:NAME.
+SHELL_READ = re.compile(r"\$(?:\{|env:)?(SOCIFY_[A-Z0-9_]+)")
+
+
+def test_every_variable_the_code_reads_from_the_environment_is_documented():
+    """An operator finds a SOCIFY_* setting in the guides, the READMEs or .env.example; one the code or a shell script
+    reads and no document names can only be found by reading the code."""
+    shipped = [ROOT / name for name in sorted(_tracked()) if not name.startswith("tests/") and (ROOT / name).exists()]
+    read = {variable for source in shipped if source.suffix == ".py" for variable in ENVIRONMENT_READ.findall(source.read_text(encoding="utf-8"))}
+    read |= {variable for source in shipped if source.suffix in {".sh", ".ps1"} for variable in SHELL_READ.findall(source.read_text(encoding="utf-8"))}
+    documented = "\n".join(path.read_text(encoding="utf-8") for path in [*_documents(), ROOT / ".env.example"])
+    assert sorted(name for name in read - INTERNAL_VARIABLES if not re.search(rf"\b{name}\b", documented)) == []

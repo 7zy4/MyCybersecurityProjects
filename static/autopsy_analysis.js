@@ -65,7 +65,7 @@ function autopsyEmailView(mail, watch = () => null) {
   if (mail.email_verdict) body.append(node("p", { class: "notice" }, metaLine([metaPair(t("الحكم الساكن"), autopsyStaticVerdict(mail.email_verdict)), node("bdi", { dir: "ltr", text: `${mail.email_risk_score || 0}/100` })], "")));
   const summary = [];
   for (const [label, value] of [["المرسل", mail.sender_email || mail.headers?.From], ["عنوان الرد", mail.reply_to_email || mail.headers?.["Reply-To"]]]) {
-    if (value) summary.push({ label: t(label), value: node("div", { class: "action-row" }, [node("bdi", { dir: "ltr", "data-user-content": "true", text: value }), watch("email", value, "Retained email address")]) });
+    if (value) summary.push({ label: t(label), value: node("div", { class: "action-row" }, [node("bdi", { dir: "ltr", "data-user-content": "true", text: value }), watch("email", value, "retained_email_address")]) });
   }
   if (summary.length) body.append(table([{ label: t("الحقل"), value: "label" }, { label: t("القيمة"), value: "value" }], summary));
   const flags = { reply_to_domain_mismatch: "نطاق الرد يختلف عن نطاق المرسل", return_path_domain_mismatch: "نطاق مسار العودة يختلف عن نطاق المرسل", auth_failure_claimed: "رأس المصادقة يذكر فشلًا؛ لم يُتحقق منه مستقلًا", urgent_lure_subject: "صياغة استعجال في عنوان الرسالة", suspicious_url_host: "رابط بعنوان IP مباشر أو نطاق Punycode" };
@@ -75,13 +75,13 @@ function autopsyEmailView(mail, watch = () => null) {
   body.append(node("details", {}, [node("summary", { text: t("رؤوس الرسالة") }), headers, node("p", { class: "cell-meta" }, [node("bdi", { dir: "ltr", text: `SHA-256: ${mail.sha256}` })])]));
   body.append(node("h4", { text: t("نص الرسالة") }), node("pre", { class: "email-body", tabindex: 0, "data-user-content": "true", text: mail.body || t("لا يوجد نص متاح") }));
   if (mail.body_truncated) body.append(node("p", { class: "notice", text: t("النص المعروض مختصر؛ الأصل محفوظ في الحجر.") }));
-  if (mail.urls?.length) body.append(node("details", {}, [node("summary", {}, metaLine([t("الروابط المرصودة"), String(mail.urls.length)], "")), node("ul", { class: "email-links" }, mail.urls.map(value => node("li", {}, [node("bdi", { dir: "ltr", "data-user-content": "true", text: value }), watch("url", value, "Retained email URL")])))]));
+  if (mail.urls?.length) body.append(node("details", {}, [node("summary", {}, metaLine([t("الروابط المرصودة"), String(mail.urls.length)], "")), node("ul", { class: "email-links" }, mail.urls.map(value => node("li", {}, [node("bdi", { dir: "ltr", "data-user-content": "true", text: value }), watch("url", value, "retained_email_url")])))]));
   if (mail.attachments?.length) body.append(table([
     { label: t("المرفق"), value: item => item.original_filename || item.filename },
     { label: t("النوع المعلن"), value: "content_type" },
     { label: t("الفحص الساكن (بدون تشغيل)"), value: item => item.triage ? metaLine([autopsyStaticVerdict(item.triage.verdict), node("bdi", { dir: "ltr", text: `${item.triage.risk_score}/100` }), autopsyStaticFileType(item.triage.detected_magic), item.triage.extension_mismatch ? t("تعارض امتداد") : null], "") : t("بصمة فقط") },
     { label: t("الحجم"), value: "size" },
-    { label: "SHA-256", value: item => node("div", {}, [node("bdi", { dir: "ltr", text: item.sha256 }), watch("sha256", item.sha256, `Attachment ${item.original_filename || item.filename}`)]) },
+    { label: "SHA-256", value: item => node("div", {}, [node("bdi", { dir: "ltr", text: item.sha256 }), watch("sha256", item.sha256, `email_attachment:${item.original_filename || item.filename}`)]) },
   ], mail.attachments));
   return body;
 }
@@ -115,38 +115,21 @@ function autopsySampleView(result) {
   return root;
 }
 
+// A sample's analysis followed where it was started (autopsyJobView): its state, why it paused or stopped, and its result.
 function autopsySampleJob(caseId, initial) {
   const t=SOCifyLocale.text;
-  const root=node("div",{class:"sample-job"});
-  let signature=null;
-  let timer;
-  async function refresh() {
-    if(!root.isConnected)return;
-    try{render(await api(`/api/cases/${caseId}/jobs/${initial.id}`,{background:true}));}
-    catch(error){root.replaceChildren(node("p",{role:"status",text:error.message}),button(t("تحديث النتيجة"),refresh));}
-  }
-  function render(job) {
-    clearTimeout(timer);
-    const next=JSON.stringify(job);
-    if(next!==signature) {
-      signature=next;
-      const labels={queued:"بانتظار المعالجة",processing:"تجري المعالجة",completed:"اكتمل التحليل",failed:"تعذرت المعالجة",cancelled:"أُلغيت المعالجة"};
-      root.replaceChildren(node("p",{class:"sample-job-state",role:"status",text:t(labels[job.state]||"غير متاحة")}));
-      if(job.error_code&&!["completed","cancelled"].includes(job.state))root.append(node("p",{class:"notice",text:t(job.state==="queued"?"التحليل متوقف مؤقتًا. ستتم إعادة المحاولة تلقائيًا.":job.error_code==="ACCESS_REVOKED"?"تغيرت صلاحيات التحليل أو أُغلقت القضية.":"تعذر إكمال التحليل. العينة محفوظة.")}));
-      if(job.state==="failed"&&job.attempts>=3)root.append(node("p",{text:t("انتهت محاولات التحليل. يمكنك طلب فحص جديد لاحقًا.")}));
-      const action=(label,route)=>button(t(label),async()=>{await api(`/api/cases/${caseId}/jobs/${job.id}/${route}`,{method:"POST",body:{}});await refresh();});
-      if(job.can_cancel)root.append(action("إلغاء المعالجة","cancel"));
-      if(job.can_retry)root.append(action("إعادة المحاولة","retry"));
-      if(job.state==="completed"&&job.result_record_id)root.append(button(t("عرض النتيجة"),async()=>{
-        const records=await api(`/api/cases/${caseId}/records?kind=analysis&limit=1&before=${job.result_record_id+1}`);
-        const record=records.items.find(item=>item.id===job.result_record_id);
-        if(record){root.closest("dialog")?.close();autopsyModal(t("نتيجة الفحص"),autopsySampleView(record.payload));}
-      }));
-    }
-    if(["queued","processing"].includes(job.state))timer=setTimeout(refresh,1500);
-  }
-  render(initial);
-  return root;
+  const labels={queued:"بانتظار المعالجة",processing:"تجري المعالجة",completed:"اكتمل التحليل",failed:"تعذرت المعالجة",cancelled:"أُلغيت المعالجة"};
+  return autopsyJobView(caseId, initial, {
+    classes: { root: "sample-job", status: "sample-job-state", body: "sample-job-body" },
+    state: (job) => t(labels[job.state]||"غير متاحة"),
+    notices: (job) => {
+      const lines=[];
+      if(job.error_code&&!["completed","cancelled"].includes(job.state))lines.push(node("p",{class:"notice",text:t(job.state==="queued"?"التحليل متوقف مؤقتًا. ستتم إعادة المحاولة تلقائيًا.":job.error_code==="ACCESS_REVOKED"?"تغيرت صلاحيات التحليل أو أُغلقت القضية.":"تعذر إكمال التحليل. العينة محفوظة.")}));
+      if(job.state==="failed"&&job.attempts>=3)lines.push(node("p",{text:t("انتهت محاولات التحليل. يمكنك طلب فحص جديد لاحقًا.")}));
+      return lines;
+    },
+    result: { title: t("نتيجة الفحص"), view: (record) => autopsySampleView(record.payload) },
+  });
 }
 
 window.SOCifyAutopsy.analysis = async (caseId) => {
@@ -215,7 +198,10 @@ window.SOCifyAutopsy.analysis = async (caseId) => {
     });
     body.append(emlForm);
   }
-  body.append(table([{ label: SOCifyLocale.text("العينة"), value: row=>{
+  // Samples come newest first, a page at a time: older ones load under the table on request.
+  let before = samples.next_before;
+  const olderSamples = async () => { const page = await api(`/api/cases/${caseId}/samples?before=${before}`); before = page.next_before; return { items: page.items, more: page.has_more }; };
+  body.append(pagedList((items) => table([{ label: SOCifyLocale.text("العينة"), value: row=>{
     const progress=node("div",{},row.last_job?autopsySampleJob(caseId,row.last_job):null);
     jobViews.set(row.id,progress);
     return node("div",{class:"sample-identity"},[node("bdi",{dir:"auto",text:row.filename}),progress]);
@@ -234,7 +220,7 @@ window.SOCifyAutopsy.analysis = async (caseId) => {
       jobViews.get(row.id)?.replaceChildren(autopsySampleJob(caseId,job));
       autopsyModal(SOCifyLocale.text("التحليل المحلي"),autopsySampleJob(caseId,job));
     } catch (error) { handleError(error); }
-  }) : "—" }, { label: SOCifyLocale.text("الأصل المحجور"), value: (row) => permission("samples.download") ? node("span", { class: "cell-title" }, [linkedButton(SOCifyLocale.text("تنزيل أرشيف محمي"), `/api/cases/${caseId}/samples/${row.id}/download`), node("small", { class: "cell-meta" }, metaPair(SOCifyLocale.text("كلمة مرور الأرشيف"), node("bdi", { dir: "ltr", text: "infected" })))]) : SOCifyLocale.text("تنزيل الأصل مقيد بدور مستقل") }], samples.items));
+  }) : "—" }, { label: SOCifyLocale.text("الأصل المحجور"), value: (row) => permission("samples.download") ? node("span", { class: "cell-title" }, [linkedButton(SOCifyLocale.text("تنزيل أرشيف محمي"), `/api/cases/${caseId}/samples/${row.id}/download`), node("small", { class: "cell-meta" }, metaPair(SOCifyLocale.text("كلمة مرور الأرشيف"), node("bdi", { dir: "ltr", text: "infected" })))]) : SOCifyLocale.text("تنزيل الأصل مقيد بدور مستقل") }], items), { items: samples.items, more: samples.has_more }, olderSamples, SOCifyLocale.text("عرض عينات أقدم")));
   root.append(panel(SOCifyLocale.text("العينات والتحليل الساكن"), body, true));
   if (autopsy.current.can_update && autopsy.current.status !== "closed") {
     const choices = [...samples.items.map((sample) => ({ value: `sample_id:${sample.id}`, label: SOCifyLocale.template`عينة: ${sample.filename} | ${sample.sha256}` })), ...indicators.filter((item) => item.payload.type === "sha256").map((item) => ({ value: `indicator_id:${item.id}`, label: SOCifyLocale.template`مؤشر SHA-256: ${item.payload.value}` }))];

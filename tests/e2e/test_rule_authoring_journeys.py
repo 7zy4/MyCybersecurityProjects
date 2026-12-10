@@ -6,7 +6,7 @@ import pytest
 from conftest import DEMO_LOGIN_VALUE
 from playwright.sync_api import expect
 
-from tests.e2e.browser_helpers import assert_accessible, keep_request_interception
+from tests.e2e.browser_helpers import STATE_TIMEOUT, assert_accessible, keep_request_interception
 from tests.e2e.test_followup_handoff_journeys import evidence_images
 from tests.e2e.test_review_workflow import ARTIFACTS, review_session
 from tests.waiting import playwright_pause, wait_until
@@ -59,7 +59,10 @@ def change_author_role(manager, role):
         step_up = manager.page.locator("dialog").filter(has=manager.page.locator("input[name=current_password]"))
         step_up.locator("input[name=current_password]").fill(DEMO_LOGIN_VALUE)
         manager.click("button", "تأكيد", step_up)
-    expect(dialog).not_to_be_visible()
+    # The member's dialog and the password step-up close only once the role is stored. Both are counted: read while the
+    # confirmation is still on its way, "the dialog" would be two open dialogs, and a busy machine can end settle() that
+    # early, before the confirmation has even been sent.
+    expect(manager.page.get_by_role("dialog")).to_have_count(0, timeout=STATE_TIMEOUT)
 
 
 def capture(j, result):
@@ -79,6 +82,10 @@ def wait_held(j, held):
 def publish(j):
     with j.page.expect_response(lambda r: r.url.endswith("/sigma/publish") and r.request.method == "POST") as response:
         j.click("button", "حفظ", area(j))
+    # The answer is not the end of the save: a publication then reads the library again and puts a fresh form in place of
+    # this one. The form says it is saving until then, so whatever the journey does next goes into the form the page
+    # keeps, not into one about to be replaced.
+    expect(area(j).locator("form[data-saving]")).to_have_count(0, timeout=STATE_TIMEOUT)
     return response.value
 
 

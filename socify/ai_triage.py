@@ -15,6 +15,7 @@ whole case (cases.read, case membership and every restricted batch in it), becau
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -24,8 +25,10 @@ from typing import Any
 from flask import Blueprint, current_app, jsonify, request
 
 from . import ai_provider
+from .api_contract import answers, boolean, identifier, integer, query, request_body, text
 from .audit import record_audit
 from .case_states import NO_NEW_WORK
+from .chronology_time import sql_utc_key
 from .db import get_db, inserted_id, transaction
 from .security import (
     actor_id,
@@ -38,7 +41,7 @@ from .security import (
     require_permission,
     workspace_id,
 )
-from .timeutils import iso_now, utc_now
+from .timeutils import iso_now, iso_stamp, utc_now
 from .validation import BIDI_CONTROL_CHARS, TECHNIQUE_ID, TECHNIQUE_IN_TEXT, ValidationError
 
 ai_triage_api = Blueprint("ai_triage", __name__)
@@ -51,9 +54,23 @@ PACK_LIMIT = 96 * 1024
 ITEM_TEXT = 400
 MAX_ITEMS = 140
 LEASE_SECONDS = 300
+# A run's lease outlasts the model call it waits for (SOCIFY_AI_TIMEOUT_SECONDS, up to 600 s) with room to read the
+# pack and write the result: a lease that ended first would let a second worker send the same evidence again, and the
+# first worker's finished result would be thrown away.
+LEASE_MARGIN_SECONDS = 60
+
+
+def lease_seconds(config) -> int:
+    return max(LEASE_SECONDS, int(config.get("AI_TIMEOUT_SECONDS") or 90) + LEASE_MARGIN_SECONDS)
+
+
 MAX_ATTEMPTS = 3
 QUEUE_LIMIT = 50
-CONTROL = re.compile(rf"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f{BIDI_CONTROL_CHARS}]")
+# Runs queued or running that automatic triage after intake fills a team's queue to at most: the other half stays free
+# for the analysts' own requests, so an alert storm never locks them out.
+AUTO_QUEUE_LIMIT = QUEUE_LIMIT // 2
+# Control and direction characters, and unpaired surrogates (a model's "\ud800" escape), which no text column can store.
+CONTROL = re.compile(rf"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f{BIDI_CONTROL_CHARS}\ud800-\udfff]")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ai_settings (
@@ -116,6 +133,17 @@ def _clean(value: object, limit: int = ITEM_TEXT) -> str:
     return CONTROL.sub(" ", str(value if value is not None else "")).strip()[:limit]
 
 
+def _stored_result(text: str) -> dict[str, Any]:
+    """A completed run's stored answer as the views and decisions read it. A run completed before a confidence that is
+    not a finite number was refused may hold NaN, which no browser's JSON reader accepts and no percentage can be made
+    of: it reads as 0, as such a confidence is now stored."""
+    result = json.loads(text)
+    confidence = result.get("confidence")
+    if not isinstance(confidence, (int, float)) or not math.isfinite(confidence):
+        result["confidence"] = 0.0
+    return result
+
+
 # Settings -------------------------------------------------------------------------------------------------------
 
 
@@ -131,6 +159,7 @@ def _available(workspace: int) -> bool:
 
 
 @ai_triage_api.get("/api/ai/settings")
+@answers(200)
 @login_required
 def read_settings():
     user = current_user() or {}
@@ -144,7 +173,18 @@ def read_settings():
 
 
 @ai_triage_api.put("/api/ai/settings")
+@answers(200, 403, 422)
 @require_permission("cases.assign")
+@request_body(
+    {
+        "enabled": boolean(),
+        "auto_intake_min_severity": text(
+            choices=("critical", "high", "medium", "low"), nullable=True, description="Lowest severity of an incoming alert triaged on arrival; null for none"
+        ),
+        "manual_minutes": integer(1, 480, description="Minutes a requested triage may run"),
+    },
+    required=("enabled", "auto_intake_min_severity", "manual_minutes"),
+)
 def save_settings():
     user = current_user() or {}
     if user.get("role") not in MANAGER_ROLES:
@@ -152,7 +192,7 @@ def save_settings():
     data = request.get_json(silent=True)
     if (
         not isinstance(data, dict)
-        or set(data) != {"enabled", "auto_intake_min_severity", "manual_minutes"}
+        or not {"enabled", "auto_intake_min_severity", "manual_minutes"} <= data.keys()
         or type(data["enabled"]) is not bool
         or not (
             data["auto_intake_min_severity"] is None
@@ -373,7 +413,7 @@ def case_pack(case: sqlite3.Row) -> dict[str, Any]:
         get_db()
         .execute(
             f"""SELECT e.id, e.event_time, e.severity, e.event_type, e.title, e.source_ip, e.destination_ip, e.username, e.hostname, e.process_name
-            FROM case_events ce JOIN security_events e ON e.id = ce.event_id WHERE {where} ORDER BY ce.event_time DESC, ce.event_id DESC LIMIT 60""",
+            FROM case_events ce JOIN security_events e ON e.id = ce.event_id WHERE {where} ORDER BY {sql_utc_key("ce.event_time")} DESC, ce.event_id DESC LIMIT 60""",
             args,
         )
         .fetchall()
@@ -473,13 +513,18 @@ def validate(raw: dict[str, Any], pack: dict[str, Any]) -> tuple[dict[str, Any],
             return None
         return {"ar": ar, "en": en, "citations": citations}
 
-    findings = [entry for entry in (statement(item) for item in (raw.get("findings") or [])[:12] if isinstance(raw.get("findings"), list)) if entry]
+    findings_value = raw.get("findings")
+    listed = findings_value if isinstance(findings_value, list) else []
+    findings = [entry for entry in (statement(item) for item in listed[:12]) if entry]
     summary, hypothesis = statement(raw.get("summary")), statement(raw.get("hypothesis"))
     verdict = raw.get("verdict") if raw.get("verdict") in VERDICTS else "needs_investigation"
     try:
-        confidence = min(max(float(raw.get("confidence", 0)), 0.0), 1.0)
-    except (TypeError, ValueError):
+        confidence = float(raw.get("confidence", 0))
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an integer too long for a float
         confidence = 0.0
+    # NaN passes both comparisons of a clamp unchanged, and the stored answer would then hold a token no JSON reader
+    # accepts; a confidence that is not a finite number is no confidence at all.
+    confidence = min(max(confidence, 0.0), 1.0) if math.isfinite(confidence) else 0.0
     if not findings and verdict != "needs_investigation":
         # A verdict without one supported finding is not a verdict.
         verdict, confidence = "needs_investigation", min(confidence, 0.3)
@@ -490,7 +535,8 @@ def validate(raw: dict[str, Any], pack: dict[str, Any]) -> tuple[dict[str, Any],
     )
     attack_ids = [entry["id"] for entry in _techniques(sorted(set(candidates)))]
     playbook_ids = {entry["id"] for entry in pack.get("playbooks", [])}
-    playbook = raw.get("playbook") if raw.get("playbook") in playbook_ids else None
+    # Only text is looked up: a list or an object cannot be hashed for the set lookup at all.
+    playbook = raw.get("playbook") if isinstance(raw.get("playbook"), str) and raw.get("playbook") in playbook_ids else None
     options = pack.get("quick_report_options", {})
     quick_report = (
         {key: value for key, value in (raw.get("quick_report") or {}).items() if key in options and value in options[key]}
@@ -554,7 +600,7 @@ def _queue_refusal(subject_type: str, subject_id: int, workspace: int):
 def run_once(identity: str, now=None) -> int | None:
     """Process one queued run (or one whose worker lease expired); returns its id, or None when the queue is empty."""
     now = now or utc_now()
-    stamp = now.isoformat().replace("+00:00", "Z")
+    stamp = iso_stamp(now)
     with transaction():
         # A run whose worker died MAX_ATTEMPTS times (a poison pill: it crashes every worker that takes it) is failed
         # with a code instead of being leased again for ever and holding a place in the team's queue.
@@ -573,7 +619,7 @@ def run_once(identity: str, now=None) -> int | None:
         )
         if row is None:
             return None
-        lease = (now + timedelta(seconds=LEASE_SECONDS)).isoformat().replace("+00:00", "Z")
+        lease = iso_stamp(now + timedelta(seconds=lease_seconds(current_app.config)))
         get_db().execute(
             "UPDATE ai_triage_runs SET state = 'running', worker_id = ?, lease_expires_at = ?, started_at = ?, attempts = attempts + 1 WHERE id = ?",
             (identity, lease, stamp, row["id"]),
@@ -602,6 +648,23 @@ def run_once(identity: str, now=None) -> int | None:
                 ("queued" if row["attempts"] + 1 < MAX_ATTEMPTS and failure.code in {"AI_ENDPOINT_UNREACHABLE", "AI_ENDPOINT_ERROR"} else "failed"),
                 failure.code,
             )
+        except Exception as failure:  # Any other fault reading the model's answer is the answer's, not the worker's.
+            # The model's output is steered by untrusted evidence and, at temperature 0, repeats on every retry: an answer
+            # that breaks the reading fails the run at once instead of leaving it running until its lease ends three times.
+            logger.warning("ai_triage run %s: the model's answer could not be read (%s)", row["id"], type(failure).__name__)
+            result, rejected, model = None, 0, None
+            state, error = "failed", "AI_RESPONSE_INVALID"
+    stored = None
+    if result is not None:
+        try:
+            # Strict JSON (no NaN or Infinity) in text the database can bind: what cannot be stored fails the run here,
+            # with a code, rather than inside the write below.
+            stored = json.dumps(result, ensure_ascii=False, allow_nan=False)
+            stored.encode()
+        except (ValueError, UnicodeError):
+            logger.warning("ai_triage run %s: the validated answer cannot be stored", row["id"])
+            result, rejected, model, stored = None, 0, None, None
+            state, error = "failed", "AI_RESPONSE_INVALID"
     duration = int((time.monotonic() - started) * 1000)
     with transaction():
         get_db().execute(
@@ -611,7 +674,7 @@ def run_once(identity: str, now=None) -> int | None:
                 state,
                 provider,
                 model,
-                json.dumps(result, ensure_ascii=False) if result is not None else None,
+                stored,
                 rejected,
                 error,
                 iso_now() if state != "queued" else None,
@@ -624,7 +687,10 @@ def run_once(identity: str, now=None) -> int | None:
 
 
 def auto_queue(integration: sqlite3.Row, alert_ids: list[int]) -> int:
-    """After intake: queue triage for new alerts at or above the team's automatic threshold; returns how many."""
+    """After intake: queue triage for new alerts at or above the team's automatic threshold, the most severe first, while
+    the team has fewer than AUTO_QUEUE_LIMIT runs queued or running; returns how many were queued. Alerts left out stay
+    new for a person to send to triage (none is queued later on its own: a storm's alerts would be triaged for hours
+    after it ended), and the delivery's audit record says how many were queued and left out."""
     workspace = int(integration["workspace_id"])
     settings = team_settings(workspace)
     threshold = settings["auto_intake_min_severity"]
@@ -632,15 +698,37 @@ def auto_queue(integration: sqlite3.Row, alert_ids: list[int]) -> int:
         return 0
     from .intake import ALERT_SELECT
 
-    queued = 0
+    eligible = []
     for alert_id in alert_ids:
         alert = get_db().execute(f"{ALERT_SELECT} WHERE a.id = ? AND a.status = 'new'", (alert_id,)).fetchone()
-        if alert is None or SEVERITY_RANK.get(alert["severity"], 0) < SEVERITY_RANK[threshold]:
-            continue
+        if alert is not None and SEVERITY_RANK.get(alert["severity"], 0) >= SEVERITY_RANK[threshold]:
+            eligible.append(alert)
+    eligible.sort(key=lambda alert: (-SEVERITY_RANK.get(alert["severity"], 0), int(alert["id"])))
+    queued = left_out = 0
+    for alert in eligible:
         with transaction():
-            if _active("intake_alert", alert_id) is None:
-                queue("intake_alert", alert_id, alert_pack(alert), workspace, None)
-                queued += 1
+            if _active("intake_alert", int(alert["id"])) is not None:
+                continue
+            # Counted where the run is added: another delivery or a person may have filled the queue meanwhile.
+            waiting = (
+                get_db().execute("SELECT COUNT(*) FROM ai_triage_runs WHERE workspace_id = ? AND state IN ('queued', 'running')", (workspace,)).fetchone()[0]
+            )
+            if waiting >= AUTO_QUEUE_LIMIT:
+                left_out += 1
+                continue
+            queue("intake_alert", int(alert["id"]), alert_pack(alert), workspace, None)
+            queued += 1
+    if queued or left_out:
+        with transaction():
+            record_audit(
+                get_db(),
+                "ai_triage_auto_queued",
+                "intake_integration",
+                int(integration["id"]),
+                details={"triage_queued": queued, "triage_left_out": left_out},
+                workspace=workspace,
+                system=True,
+            )
     return queued
 
 
@@ -671,7 +759,7 @@ def _view(row: sqlite3.Row, user: dict[str, Any]) -> dict[str, Any]:
         "decision": row["decision"],
         "provider": row["provider"],
         "model": row["model"],
-        "result": json.loads(row["result"]) if row["result"] else None,
+        "result": _stored_result(row["result"]) if row["result"] else None,
         "rejected_claims": row["rejected_claims"],
         "error_code": row["error_code"],
         "pack_items": row["pack_items"],
@@ -724,18 +812,21 @@ def _latest(subject_type: str, subject_id: int):
 
 
 @ai_triage_api.get("/api/intake/alerts/<int:alert_id>/ai-triage")
+@answers(200, 404)
 @require_permission("intake.read")
 def alert_latest(alert_id: int):
     return _latest("intake_alert", alert_id)
 
 
 @ai_triage_api.get("/api/cases/<int:case_id>/ai-triage")
+@answers(200, 404)
 @require_permission("cases.read")
 def case_latest(case_id: int):
     return _latest("case", case_id)
 
 
 @ai_triage_api.post("/api/intake/alerts/<int:alert_id>/ai-triage")
+@answers(202, 404, 409, 429)
 @require_permission("intake.triage")
 def alert_request(alert_id: int):
     from .intake import _alert
@@ -755,6 +846,16 @@ def alert_request(alert_id: int):
 
 
 @ai_triage_api.post("/api/cases/<int:case_id>/ai-triage")
+@answers(202, 404, 409, 422, 429)
+@query(
+    {
+        "q": text(200, description="Narrows the case logs in the evidence pack, as the case log list does"),
+        "severity": text(choices=("critical", "high", "medium", "low"), description="Narrows the case logs in the evidence pack"),
+        "start": text(description="Narrows the evidence pack to logs at or after this time (ISO 8601)"),
+        "end": text(description="Narrows the evidence pack to logs at or before this time (ISO 8601)"),
+        "job_id": identifier(description="Takes the evidence pack's logs from one import batch of the case"),
+    }
+)
 @require_permission("cases.update")
 def case_request(case_id: int):
     from .cases import _case_row
@@ -785,7 +886,18 @@ def case_request(case_id: int):
 
 
 @ai_triage_api.post("/api/ai/runs/<int:run_id>/decision")
+@answers(200, 403, 404, 409, 422)
 @login_required
+@request_body(
+    {
+        "decision": text(choices=("accepted", "dismissed")),
+        "note": text(1000, description="Why the result is dismissed (3 characters at least), or a note on accepting it"),
+        "verdict": text(choices=VERDICTS, description="An edited verdict, when accepting"),
+        "summary_ar": text(600, description="An edited Arabic summary, when accepting"),
+        "summary_en": text(600, description="An edited English summary, when accepting"),
+    },
+    required=("decision",),
+)
 def decide(run_id: int):
     """Accept (optionally edited) or dismiss a completed run. Accepting a case run applies it to the case."""
     user = current_user() or {}
@@ -796,15 +908,14 @@ def decide(run_id: int):
     if not has_permission(user, needed):
         return error_response("PERMISSION_DENIED", "ليست لديك صلاحية اعتماد نتيجة الفرز", 403)
     data = request.get_json(silent=True)
-    allowed = {"decision", "note", "verdict", "summary_ar", "summary_en"}
-    if not isinstance(data, dict) or set(data) - allowed or not isinstance(data.get("decision"), str) or data["decision"] not in {"accepted", "dismissed"}:
+    if not isinstance(data, dict) or not isinstance(data.get("decision"), str) or data["decision"] not in {"accepted", "dismissed"}:
         return error_response("INVALID_AI_DECISION", "اختر اعتماد النتيجة أو استبعادها", 422)
     note = _clean(data.get("note"), 1000)
     if data["decision"] == "dismissed" and len(note) < 3:
         return error_response("INVALID_AI_DECISION", "اكتب سبب استبعاد النتيجة", 422)
     if row["state"] != "completed" or row["decision"] is not None:
         return error_response("AI_RUN_NOT_DECIDABLE", "النتيجة غير مكتملة أو تقرر فيها مسبقًا", 409)
-    result = json.loads(row["result"])
+    result = _stored_result(row["result"])
     edited = False
     if data["decision"] == "accepted":
         if "verdict" in data:
@@ -885,7 +996,7 @@ def carry_to_case(alert_id: int, case_id: int, author: int) -> None:
         .fetchone()
     )
     if row is not None:
-        _apply_to_case(case_id, json.loads(row["result"]), author)
+        _apply_to_case(case_id, _stored_result(row["result"]), author)
 
 
 def suggested_quick_report(case_id: int) -> dict[str, str]:
@@ -897,7 +1008,7 @@ def suggested_quick_report(case_id: int) -> dict[str, str]:
         )
         .fetchone()
     )
-    return dict(json.loads(row["result"]).get("quick_report") or {}) if row else {}
+    return dict(_stored_result(row["result"]).get("quick_report") or {}) if row else {}
 
 
 # Measures for the performance page -------------------------------------------------------------------------------

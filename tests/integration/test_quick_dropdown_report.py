@@ -135,11 +135,11 @@ def test_pending_evidence_is_a_truthful_documented_decision_without_response_sid
     assert saved.status_code == 200, saved.json
     assert saved.json["report"]["answers"] == answers
     html = client.get(f"/cases/{autopsy_case}/quick-report/print", headers={"X-SOCify-Language": "en"}).text
-    assert "Classification Pending Evidence" in html
-    assert "Unauthorized Access / Brute Force" not in html
-    assert "Undetermined - Awaiting Evidence" in html
-    assert "No Containment Performed - Awaiting Evidence" in html
-    assert "Collect and Validate Evidence Before Response" in html
+    assert "Classification pending evidence" in html
+    assert "Unauthorized access / brute force" not in html
+    assert "Undetermined - awaiting evidence" in html
+    assert "No containment performed - awaiting evidence" in html
+    assert "Collect and validate evidence before response" in html
     after_case = client.get(base).json
     assert after_case["status"] == before["case"]["status"]
     assert after_case["version"] > before["case"]["version"]
@@ -149,3 +149,30 @@ def test_pending_evidence_is_a_truthful_documented_decision_without_response_sid
     assert before["context"] == tuple(
         database.execute("SELECT alert_verdict,attack_outcome FROM autopsy_case_context WHERE case_id=?", (autopsy_case,)).fetchone()
     )
+
+
+def test_the_quick_report_names_no_owner_for_an_unassigned_case_and_counts_every_watchlist_alert(autopsy_case, client, database, login_as, user_ids):
+    from socify.quick_reports import QUICK_REPORT_ALERT_LIMIT
+    from socify.watchlist import WATCHLIST_MARKER
+
+    # Nobody holds the case: the report says so, and does not name the person who opened it as its owner.
+    database.execute("UPDATE incident_cases SET assignee = NULL WHERE id = ?", (autopsy_case,))
+    database.execute("DELETE FROM autopsy_case_members WHERE case_id = ? AND responsibility = 'owner'", (autopsy_case,))
+    rule = database.execute("SELECT id, version FROM rules ORDER BY id LIMIT 1").fetchone()
+    # More watchlist alerts than the report lists, and the newest alerts of the case not from the watchlist at all.
+    reasons = [f"{WATCHLIST_MARKER} Address on the watchlist"] * (QUICK_REPORT_ALERT_LIMIT + 5) + ["Logon from a new country"] * QUICK_REPORT_ALERT_LIMIT
+    for index, reason in enumerate(reasons):
+        alert = database.execute(
+            "INSERT INTO alerts (alert_id, workspace_id, rule_id, rule_version, reason, evidence, severity, confidence, detected_at, status, dedup_key, trace) "
+            "VALUES (?, 1, ?, ?, ?, '{}', 'high', 0.9, '2026-11-20T10:01:00Z', 'untriaged', ?, '{}')",
+            (f"ALT-QUICK-{index}", rule["id"], rule["version"], reason, f"quick-{index}"),
+        ).lastrowid
+        database.execute(
+            "INSERT INTO case_alerts (case_id, alert_id, attached_by, attached_at) VALUES (?, ?, ?, '2026-11-20T10:02:00Z')",
+            (autopsy_case, alert, user_ids["analyst"]),
+        )
+    login_as("soc_manager")
+    summary = client.get(f"/api/cases/{autopsy_case}/quick-report").json["auto_summary"]
+    assert (summary["case"]["owner_name"], summary["case"]["owner_role"]) == (None, "")
+    assert summary["alerts_count"] == len(reasons) and len(summary["alerts"]) == QUICK_REPORT_ALERT_LIMIT
+    assert summary["watchlist_hits_count"] == QUICK_REPORT_ALERT_LIMIT + 5

@@ -823,6 +823,12 @@ def _normalize_existing_rows(connection: sqlite3.Connection) -> None:
         connection.execute("UPDATE event_sources SET workspace_id = 1 WHERE workspace_id IS NULL")
         connection.execute("UPDATE event_sources SET updated_at = COALESCE(created_at, ?) WHERE updated_at IS NULL", (now,))
     if _table_exists(connection, "ingestion_jobs"):
+        # A cancellation asked for while its processor died is recorded: no processor will read the request.
+        connection.execute(
+            """UPDATE ingestion_jobs SET status = 'cancelled', worker_id = NULL, lease_expires_at = NULL, updated_at = ?,
+            completed_at = COALESCE(completed_at, ?) WHERE status = 'cancel_requested' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)""",
+            (now, now, now),
+        )
         connection.execute(
             """UPDATE ingestion_jobs SET status = 'interrupted', worker_id = NULL, lease_expires_at = NULL,
             available_at = COALESCE(available_at, ?), last_error = 'worker lease expired before completion', updated_at = ?
@@ -1003,6 +1009,185 @@ def unique_account_emails(connection: sqlite3.Connection) -> None:
         raise RuntimeError("Two accounts share an email address that differs only in letter case; rename or remove one, then start again")
     connection.execute("DROP INDEX IF EXISTS idx_users_email_lower")
     connection.execute("CREATE UNIQUE INDEX idx_users_email_lower ON users(lower(email))")
+
+
+def job_links_and_lookup_indexes(connection: sqlite3.Connection) -> None:
+    """Migration 5: a team import remembers the events it stored, so attaching it to a case finds them whatever key
+    each row got (a row that names its own event ID is keyed by it, not by its place in the file); indexes for the
+    task counts every case list and workload view runs, and for the per-address sign-in failure count; and a count of
+    wrong MFA codes in a row."""
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS ingestion_job_events (
+            job_id INTEGER NOT NULL REFERENCES ingestion_jobs(id) ON DELETE CASCADE,
+            event_id INTEGER NOT NULL REFERENCES security_events(id) ON DELETE CASCADE,
+            PRIMARY KEY (job_id, event_id)
+        ) WITHOUT ROWID"""
+    )
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_ingestion_job_events_event ON ingestion_job_events(event_id)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_case_tasks_case_status ON case_tasks(case_id, status)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_case_tasks_assignee_status ON case_tasks(assignee, status)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_login_attempts_address ON login_attempts(ip_address, occurred_at)")
+    # Wrong MFA codes in a row since the last right one (socify.auth._note_mfa_failure).
+    if "failed_codes" not in {row[1] for row in connection.execute("PRAGMA table_info(mfa_enrollments)")}:
+        connection.execute("ALTER TABLE mfa_enrollments ADD COLUMN failed_codes INTEGER NOT NULL DEFAULT 0")
+
+
+def reviews_owners_and_rule_evaluations(connection: sqlite3.Connection) -> None:
+    """Migration 6: a reviewed task keeps the person who completed it and records its reviewer beside them; an alert's
+    review belongs to the case it was made in (one alert may be linked to several cases, and one case's verdict and
+    notes are not another's); a case has one owner member, its assignee; and a rule counts its evaluations, so its mean
+    evaluation time is a mean."""
+
+    def columns(table: str) -> set[str]:
+        return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+
+    if "reviewed_by" not in columns("case_tasks"):
+        connection.execute("ALTER TABLE case_tasks ADD COLUMN reviewed_by INTEGER REFERENCES users(id)")
+    if "reviewed_at" not in columns("case_tasks"):
+        connection.execute("ALTER TABLE case_tasks ADD COLUMN reviewed_at TEXT")
+    if "evaluation_count" not in columns("rules"):
+        connection.execute("ALTER TABLE rules ADD COLUMN evaluation_count INTEGER NOT NULL DEFAULT 0")
+    keyed_by = [row[1] for row in sorted(connection.execute("PRAGMA table_info(autopsy_alert_reviews)"), key=lambda row: row[5]) if row[5]]
+    if keyed_by == ["alert_id"]:
+        connection.execute(
+            "CREATE TABLE autopsy_alert_reviews_by_case(alert_id INTEGER NOT NULL REFERENCES alerts(id), case_id INTEGER NOT NULL REFERENCES incident_cases(id), "
+            "version INTEGER NOT NULL DEFAULT 1, payload TEXT NOT NULL CHECK(json_valid(payload)), changed_by INTEGER NOT NULL, changed_at TEXT NOT NULL, "
+            "PRIMARY KEY(case_id, alert_id))"
+        )
+        connection.execute(
+            "INSERT INTO autopsy_alert_reviews_by_case(alert_id, case_id, version, payload, changed_by, changed_at) "
+            "SELECT alert_id, case_id, version, payload, changed_by, changed_at FROM autopsy_alert_reviews"
+        )
+        connection.execute("DROP TABLE autopsy_alert_reviews")
+        connection.execute("ALTER TABLE autopsy_alert_reviews_by_case RENAME TO autopsy_alert_reviews")
+    if columns("autopsy_case_members"):
+        # A reassignment used to leave the previous owner marked owner: they stay on the case as an investigator.
+        connection.execute(
+            "UPDATE autopsy_case_members SET responsibility = 'investigator' WHERE responsibility = 'owner' "
+            "AND user_id IS NOT (SELECT c.assignee FROM incident_cases c WHERE c.id = autopsy_case_members.case_id)"
+        )
+
+
+def temporary_passwords_and_retirements(connection: sqlite3.Connection) -> None:
+    """Migration 7: a password the server operator set is temporary until its owner replaces it (socify.account_policy);
+    a log source and an alert intake integration can be retired for good, keeping the row for the audit trail and the
+    events and alerts that came through it; and a provider grant the client team withdrew is remembered, so the provider
+    cannot grant it again until the operator links the two teams again (socify.mssp)."""
+
+    def columns(table: str) -> set[str]:
+        return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+
+    if "must_change_password" not in columns("users"):
+        connection.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
+    for table in ("event_sources", "intake_integrations"):
+        if "retired_at" not in columns(table):
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN retired_at TEXT")
+    if "withdrawn_by_client" not in columns("tenant_grants"):
+        connection.execute("ALTER TABLE tenant_grants ADD COLUMN withdrawn_by_client INTEGER NOT NULL DEFAULT 0")
+        # Grants a client withdrew before the column existed, read from the entry each withdrawal wrote in the audit log.
+        connection.execute(
+            "UPDATE tenant_grants SET withdrawn_by_client = 1 WHERE revoked_at IS NOT NULL AND id IN (SELECT CAST(json_extract(details, '$.grant_id') AS INTEGER) "
+            "FROM security_audit_logs WHERE action = 'revoke' AND resource_type = 'mssp_tenant' AND json_valid(details) AND json_extract(details, '$.origin') = 'client')"
+        )
+
+
+def excluded_response_time_and_case_members(connection: sqlite3.Connection) -> None:
+    """Migration 8: a case on the fixed response budget keeps the time it spent closed before a reopen (the reopen moves
+    its due date later by that time), so a later change of priority and the deadline sweep count the budget without it;
+    and no case member is recorded as 'analyst', a responsibility the members form does not offer: the assignee of a case
+    with no owner member becomes its owner, every other such member an investigator, as new cases now record them."""
+
+    def columns(table: str) -> set[str]:
+        return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+
+    if "sla_excluded_seconds" not in columns("incident_cases"):
+        connection.execute("ALTER TABLE incident_cases ADD COLUMN sla_excluded_seconds INTEGER NOT NULL DEFAULT 0")
+    if columns("autopsy_case_members"):
+        connection.execute(
+            "UPDATE autopsy_case_members SET responsibility = 'owner' WHERE responsibility = 'analyst' "
+            "AND user_id = (SELECT c.assignee FROM incident_cases c WHERE c.id = autopsy_case_members.case_id) "
+            "AND NOT EXISTS (SELECT 1 FROM autopsy_case_members o WHERE o.case_id = autopsy_case_members.case_id AND o.responsibility = 'owner')"
+        )
+        connection.execute("UPDATE autopsy_case_members SET responsibility = 'investigator' WHERE responsibility = 'analyst'")
+
+
+def _labelled_hash_value(value: object) -> bool:
+    from .telemetry import HASH_LABEL
+
+    items = value if isinstance(value, list) else [value]
+    return any(isinstance(item, str) and HASH_LABEL.match(item) for item in items)
+
+
+def _move_labelled_hash_conditions(node: object) -> bool:
+    """Point every condition of a rule's tree that compares file_hash with a labelled hash list (MD5=, SHA1=, SHA256=,
+    IMPHASH=) at the hashes field instead, in place; True when one moved. Nothing else in the rule changes."""
+    moved = False
+    if isinstance(node, list):
+        for item in node:
+            moved = _move_labelled_hash_conditions(item) or moved
+    elif isinstance(node, dict):
+        if node.get("field") == "file_hash" and _labelled_hash_value(node.get("value")):
+            node["field"] = "hashes"
+            moved = True
+        for key in ("condition", "conditions", "sequence"):
+            if key in node:
+                moved = _move_labelled_hash_conditions(node[key]) or moved
+    return moved
+
+
+def _rewrite_rule_conditions(connection: sqlite3.Connection, rows: list[sqlite3.Row], change) -> None:
+    """Apply change (which edits a parsed rule in place and says whether it did) to each rule's stored conditions: its
+    dsl_json, and its condition_value when that holds the same rule (a rule of condition_type 'dsl')."""
+    for row in rows:
+        updates: dict[str, str] = {}
+        for column, applies in (("dsl_json", True), ("condition_value", row[1] == "dsl")):
+            text = row[2] if column == "dsl_json" else row[3]
+            if not applies or not text:
+                continue
+            try:
+                value = json.loads(text)
+            except ValueError:
+                continue  # A rule stored unreadable stays as it is; the evaluator reports it.
+            if change(value):
+                updates[column] = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+        for column, text in updates.items():
+            connection.execute(f"UPDATE rules SET {column} = ? WHERE id = ?", (text, row[0]))
+
+
+def _correct_log_clearing_technique(dsl: object) -> bool:
+    if not isinstance(dsl, dict):
+        return False
+    current = dsl.get("mitre_ids")
+    techniques = [item for item in current if isinstance(item, str)] if isinstance(current, list) else []
+    corrected = ["T1685.005" if item == "T1070.001" else item for item in techniques]
+    if "T1685.005" not in corrected:
+        corrected.append("T1685.005")
+    if corrected == current:
+        return False
+    dsl["mitre_ids"] = corrected
+    return True
+
+
+def rule_hashes_and_techniques(connection: sqlite3.Connection) -> None:
+    """Migration 9. A Sysmon event's file hash is now the SHA-256 alone, and the labelled list Sysmon writes is the rule
+    field hashes: a stored rule condition that compares file_hash with a labelled value (one starting MD5=, SHA1=, SHA256=
+    or IMPHASH=, in any letter case) moves to hashes, so it keeps matching. And the built-in rule for a cleared security
+    audit log names the technique the bundled ATT&CK catalogue has for it, Clear Windows Event Logs (T1685.005): a team
+    seeded before held it with the retired T1070.001, or with no technique where seeding dropped the unknown one. And each
+    row of login_attempts records what it was an attempt at (socify.auth.ATTEMPT_KINDS), so the per-address sign-in
+    limit counts sign-ins only."""
+    rows = connection.execute(
+        "SELECT id, condition_type, dsl_json, condition_value FROM rules WHERE instr(lower(COALESCE(dsl_json, '') || COALESCE(condition_value, '')), 'file_hash') > 0"
+    ).fetchall()
+    _rewrite_rule_conditions(connection, rows, _move_labelled_hash_conditions)
+    rows = connection.execute(
+        "SELECT id, condition_type, dsl_json, condition_value FROM rules WHERE name = ?", ("[SOCify] Security Audit Log Cleared",)
+    ).fetchall()
+    _rewrite_rule_conditions(connection, rows, _correct_log_clearing_technique)
+    # Rows written before were stored without their kind and are taken as sign-ins; they leave every limit's window
+    # within its length (15 minutes by default).
+    if "kind" not in {row[1] for row in connection.execute("PRAGMA table_info(login_attempts)")}:
+        connection.execute("ALTER TABLE login_attempts ADD COLUMN kind TEXT NOT NULL DEFAULT 'sign_in'")
 
 
 def ensure_schema(connection: sqlite3.Connection) -> None:

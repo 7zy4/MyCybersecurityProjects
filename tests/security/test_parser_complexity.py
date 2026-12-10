@@ -30,7 +30,9 @@ except ValueError:
 else:
     raise AssertionError('Invalid indicator accepted')
 """
-    subprocess.run([sys.executable, "-c", program], check=True, timeout=8, capture_output=True, text=True)  # noqa: S603
+    # Catastrophic backtracking on these inputs takes minutes; a fresh interpreter that imports the application on a
+    # busy runner takes seconds. The budget sits between the two.
+    subprocess.run([sys.executable, "-c", program], check=True, timeout=30, capture_output=True, text=True)  # noqa: S603
 
 
 @given(st.text(alphabet="abAZ19 _.=-\\\t", max_size=100))

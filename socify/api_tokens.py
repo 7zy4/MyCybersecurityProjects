@@ -18,10 +18,11 @@ from typing import Any
 
 from flask import Blueprint, current_app, g, jsonify, request
 
+from .api_contract import answers, array, integer, request_body, text
 from .audit import record_audit
 from .db import get_db, inserted_id, transaction
 from .security import current_user, error_response, load_principal, login_required
-from .timeutils import iso_now, utc_now
+from .timeutils import iso_now, iso_stamp, utc_now
 
 api_tokens_api = Blueprint("api_tokens", __name__)
 
@@ -91,7 +92,7 @@ def _refuse(code: str, message: str, status: int):
 
 def authenticate_bearer(view: Callable[..., Any] | None):
     """Authenticate a bearer request for this view; returns None when it may proceed, else the refusal response."""
-    from .auth import attempts_exhausted, record_failed_attempt
+    from .auth import attempts_exhausted, record_failed_attempt, record_rejected_credential
 
     token = bearer_value()
     if token is None:
@@ -102,7 +103,11 @@ def authenticate_bearer(view: Callable[..., Any] | None):
     row = get_db().execute("SELECT * FROM api_tokens WHERE token_hash = ?", (_digest(token),)).fetchone() if TOKEN_PATTERN.fullmatch(token) else None
     now = iso_now()
     if row is None or row["revoked_at"] or row["expires_at"] <= now:
-        record_failed_attempt("api-token")
+        record_failed_attempt("api-token", "api_token")
+        if row is not None:
+            # A real token that no longer works: its team learns that something still sends it.
+            state = "revoked" if row["revoked_at"] else "expired"
+            record_rejected_credential("api_token", int(row["id"]), int(row["workspace_id"]), {"state": state})
         return _refuse("TOKEN_INVALID", "رمز API غير صالح أو ملغى أو منتهٍ", 401)
     principal = load_principal(int(row["user_id"]))
     # The token's own account, active in an active team that is still the token's, still a manager (only managers issue
@@ -115,6 +120,14 @@ def authenticate_bearer(view: Callable[..., Any] | None):
         or principal.get("role") not in MANAGER_ROLES
     ):
         return _refuse("TOKEN_INVALID", "رمز API غير صالح أو ملغى أو منتهٍ", 401)
+    from .account_policy import MFA_ENROLMENT, REFUSALS, mfa_missing_for_role
+
+    if mfa_missing_for_role(principal.get("role"), int(principal["id"])):
+        # The server requires MFA of managers and administrators, and the account's own session is held until it is set
+        # up (socify.account_policy); a token issued before the setting was turned on is held the same way. It is
+        # refused, not revoked: it works again once its owner enrols, with nothing to reissue.
+        code, message = REFUSALS[MFA_ENROLMENT]
+        return error_response(code, message, 403, {"restriction": MFA_ENROLMENT})
     if scope is None:
         return _refuse("TOKEN_NOT_ACCEPTED", "هذا المسار لا يقبل رموز API", 403)
     if scope not in json.loads(row["scopes"]):
@@ -128,7 +141,7 @@ def authenticate_bearer(view: Callable[..., Any] | None):
 
 def _touch(row: sqlite3.Row, now: str) -> None:
     """Record the last use at most once a minute; a busy database skips it rather than failing the request."""
-    cutoff = (utc_now() - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    cutoff = iso_stamp(utc_now() - timedelta(minutes=1))
     if row["last_used_at"] and row["last_used_at"] >= cutoff:
         return
     try:
@@ -140,13 +153,14 @@ def _touch(row: sqlite3.Row, now: str) -> None:
             raise
 
 
-def revoke_person_tokens(user_id: int, reason: str) -> int:
+def revoke_person_tokens(user_id: int, reason: str, workspace: int | None = None) -> int:
     """Revoke every active token a person owns, recorded once in the audit log; returns how many ended. Called whenever
-    the account behind them loses what a token relies on: deactivation, demotion out of management, a password change,
-    MFA removal or an administrator's MFA reset (a token acts as its account and must not outlive those)."""
+    the account behind them loses what a token relies on: deactivation, demotion out of management, a password change or
+    reset, MFA removal or an administrator's MFA reset (a token acts as its account and must not outlive those).
+    ``workspace`` names the team to record it in when no signed-in request does (a server-side script)."""
     revoked = get_db().execute("UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", (iso_now(), user_id)).rowcount
     if revoked:
-        record_audit(get_db(), "revoke_all", "api_token", user_id, details={"reason": reason, "tokens": revoked})
+        record_audit(get_db(), "revoke_all", "api_token", user_id, details={"reason": reason, "tokens": revoked}, workspace=workspace)
     return int(revoked)
 
 
@@ -196,6 +210,7 @@ def _rows(workspace: int) -> list[sqlite3.Row]:
 
 
 @api_tokens_api.get("/api/tokens")
+@answers(200, 403)
 @login_required
 def list_tokens():
     refused = _token_manager_refusal()
@@ -206,7 +221,17 @@ def list_tokens():
 
 
 @api_tokens_api.post("/api/tokens")
+@answers(201, 403, 409, 422, 429)
 @login_required
+@request_body(
+    {
+        "name": text(100, min_length=3),
+        "scopes": array(text(choices=SCOPES), min_items=1, unique=True),
+        "expires_in_days": integer(1, 365, description="Days the token stays valid; 90 when left out"),
+        "current_password": text(72, description="The manager's own password"),
+    },
+    required=("name", "scopes", "current_password"),
+)
 def create_token():
     user = _manager()
     if user is None:
@@ -215,7 +240,7 @@ def create_token():
         # A token would outlive the MSSP grant that lets this linked account act; the client team issues its own.
         return error_response("PERMISSION_DENIED", "لا تصدر الحسابات المرتبطة بمزود الخدمة رموز API", 403)
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or set(data) - {"name", "scopes", "expires_in_days"}:
+    if not isinstance(data, dict):
         return error_response("INVALID_TOKEN_REQUEST", "أرسل الاسم والنطاقات ومدة الصلاحية فقط", 422)
     name, scopes, days = data.get("name"), data.get("scopes"), data.get("expires_in_days", 90)
     if not isinstance(name, str) or not 3 <= len(name.strip()) <= 100 or any(ord(char) < 32 for char in name):
@@ -230,6 +255,13 @@ def create_token():
         return error_response("INVALID_TOKEN_REQUEST", "اختر نطاقًا واحدًا على الأقل من النطاقات المعروفة", 422)
     if type(days) is not int or not 1 <= days <= 365:
         return error_response("INVALID_TOKEN_REQUEST", "مدة صلاحية الرمز من يوم إلى 365 يومًا", 422)
+    from .auth import step_up_refusal
+
+    # A token acts with every scope it names for up to a year without a session, so issuing one is confirmed with the
+    # manager's password, as other lasting grants are; checked after the fields and before the write transaction.
+    refused = step_up_refusal(user, data.get("current_password"), "إنشاء رمز API: أدخل كلمة مرورك للمتابعة")
+    if refused is not None:
+        return refused
     workspace = int(user["workspace_id"])
     token = PREFIX + secrets.token_urlsafe(32)
     now = utc_now()
@@ -253,8 +285,8 @@ def create_token():
                     token[: len(PREFIX) + 6],
                     json.dumps(sorted(scopes)),
                     user["id"],
-                    now.isoformat().replace("+00:00", "Z"),
-                    (now + timedelta(days=days)).isoformat().replace("+00:00", "Z"),
+                    iso_stamp(now),
+                    iso_stamp(now + timedelta(days=days)),
                 ),
             )
         )
@@ -272,6 +304,7 @@ def create_token():
 
 
 @api_tokens_api.delete("/api/tokens/<int:token_id>")
+@answers(204, 403, 404)
 @login_required
 def revoke_token(token_id: int):
     refused = _token_manager_refusal()

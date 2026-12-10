@@ -170,10 +170,26 @@ def test_keyword_matching_ignores_case_diacritics_and_letter_forms():
 
 
 def test_a_new_team_starts_with_the_pack_published(app):
-    from scripts.bootstrap_team import create_manager
+    from tests.conftest import create_team
 
-    user = create_manager(app, "lead@pack.test", "Lead", "Pack team", "A-long-unique-pass-2026!")
+    user = create_team(app, "lead@pack.test", "Lead", "Pack team", "A-long-unique-pass-2026!")
     with app.app_context():
         workspace = get_db().execute("SELECT workspace_id FROM users WHERE id = ?", (user,)).fetchone()[0]
         states = [row[0] for row in get_db().execute("SELECT state FROM autopsy_templates WHERE workspace_id = ?", (workspace,))]
         assert states == ["published"] * 8 and playbook_pack.installed(get_db(), workspace)
+
+
+def test_a_team_with_the_earlier_pack_is_offered_the_one_whose_phishing_playbook_names_impersonation(client, login_as, database):
+    login_as("soc_manager")
+    assert client.post("/api/autopsy/procedures/seed").status_code == 200
+    phishing = next(item for item in client.get("/api/autopsy/procedures").json["items"] if item["pack_key"] == "phishing_bec")
+    assert phishing["details"]["match"]["techniques"] == ["T1566", "T1534", "T1114.003", "T1684.001"]
+    # What the earlier pack installed: the retired Impersonation technique, under the earlier pack version.
+    details = {**phishing["details"], "match": {**phishing["details"]["match"], "techniques": ["T1566", "T1534", "T1114.003", "T1656"]}}
+    database.execute("UPDATE autopsy_templates SET details = ? WHERE id = ?", (json.dumps(details), phishing["id"]))
+    database.execute("UPDATE playbook_pack_installs SET pack_version = '2026.11'")
+    database.commit()
+    assert client.get("/api/autopsy/procedures").json["pack"] == {"version": playbook_pack.PACK_VERSION, "installed": False}
+    assert client.post("/api/autopsy/procedures/seed").json == {"added": 0, "updated": 1, "pack_version": playbook_pack.PACK_VERSION}
+    latest = database.execute("SELECT details FROM autopsy_templates WHERE name = ? ORDER BY version DESC LIMIT 1", (phishing["name"],)).fetchone()[0]
+    assert "T1684.001" in json.loads(latest)["match"]["techniques"]

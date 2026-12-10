@@ -13,7 +13,7 @@ window.SOCifyBranding = (() => {
       const name = node("input", { name: "display_name", maxlength: 80, value: current.display_name || "", disabled });
       // The accent: a small swatch that opens the system colour picker, beside its hex code, kept in step both ways.
       const accent = node("input", { name: "accent", type: "color", class: "color-swatch", value: current.accent || "#1f3a8a", disabled, "aria-label": t("لون الهوية") });
-      const hex = node("input", { name: "accent_hex", type: "text", class: "color-hex", maxlength: 7, dir: "ltr", spellcheck: "false", autocomplete: "off", pattern: "#[0-9a-fA-F]{6}", value: accent.value, disabled, "aria-label": t("رمز اللون") });
+      const hex = node("input", { name: "accent_hex", type: "text", class: "color-hex", maxlength: 7, dir: "ltr", spellcheck: "false", autocomplete: "off", value: accent.value, disabled, "aria-label": t("رمز اللون") });
       accent.addEventListener("input", () => { hex.value = accent.value; hex.setCustomValidity(""); });
       hex.addEventListener("input", () => {
         const value = hex.value.trim().startsWith("#") ? hex.value.trim() : `#${hex.value.trim()}`;
@@ -21,6 +21,9 @@ window.SOCifyBranding = (() => {
         hex.setCustomValidity(valid ? "" : t("اكتب اللون بصيغة ‎#RRGGBB"));
         if (valid) accent.value = value.toLowerCase();
       });
+      // A code typed without "#" is accepted (the check above adds it): the box shows it as saved once the person leaves
+      // it. The check is that custom validity alone; a pattern on the box would still refuse the code without "#".
+      hex.addEventListener("change", () => { if (!hex.validationMessage) hex.value = accent.value; });
       const accentField = node("div", { class: "color-field" }, [node("span", { class: "color-field-label", id: "branding-accent-label", text: t("لون الهوية") }), node("div", { class: "color-control", role: "group", "aria-labelledby": "branding-accent-label" }, [accent, hex])]);
       const header = node("input", { name: "header", maxlength: 200, value: current.header || "", disabled });
       const footer = node("input", { name: "footer", maxlength: 200, value: current.footer || "", disabled });
@@ -46,15 +49,29 @@ window.SOCifyBranding = (() => {
           if (!file.files.length) return;
           const upload = new FormData();
           upload.append("file", file.files[0]);
-          try { render(await api("/api/team/branding/logo", { method: "POST", body: upload })); } catch (error) { handleError(error); }
+          try { render(await api("/api/team/branding/logo", { method: "POST", body: upload })); showMessage(t("رُفع الشعار"), "success"); } catch (error) { handleError(error); }
           finally { file.value = ""; }
         });
+        const upload = button(t("رفع الشعار"), () => file.click());
+        // The upload button stays put across a redraw, so it is where focus returns after the logo is removed.
+        upload.name = "branding-logo-upload";
         parts.push(node("p", { class: "field-hint", text: t("الشعار PNG حتى 200 KiB، عرضه حتى 1200 بكسل وارتفاعه حتى 600 بكسل.") }), node("div", { class: "action-row" }, [
-          button(t("رفع الشعار"), () => file.click()), file,
-          current.logo ? button(t("إزالة الشعار"), async () => { try { render(await api("/api/team/branding/logo", { method: "DELETE" })); } catch (error) { handleError(error); } }) : null,
+          upload, file,
+          current.logo ? button(t("إزالة الشعار"), async () => {
+            // The stored logo is deleted, not hidden: getting it back means uploading the file again.
+            if (!window.confirm(t("إزالة الشعار من كل تقرير يصدره الفريق بعد الآن؟ تحتاج إلى رفع الملف من جديد لاستعادته."))) return;
+            try {
+              render(await api("/api/team/branding/logo", { method: "DELETE" }));
+              body.querySelector('button[name="branding-logo-upload"]')?.focus();
+              showMessage(t("أُزيل الشعار"), "success");
+            } catch (error) { handleError(error); }
+          }) : null,
         ].filter(Boolean)));
       }
+      // A save, an upload or a removal redraws the panel in place: focus goes back to the control that did it.
+      const settle = holdFocus(body);
       body.replaceChildren(...parts);
+      settle();
     };
     render(data);
     return panel(t("هوية التقارير"), body, true);

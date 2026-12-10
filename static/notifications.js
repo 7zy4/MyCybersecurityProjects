@@ -50,6 +50,12 @@ window.SOCifyNotifications = (() => {
       case "regulatory_due_soon": return SOCifyLocale.template`يقترب موعد ${regulatoryStep(item)} في ${ref}`;
       case "regulatory_overdue": return SOCifyLocale.template`تجاوز ${regulatoryStep(item)} موعده في ${ref}`;
       case "delegate_withdrawn_open_work": return SOCifyLocale.template`انتهى وصول الحساب المرتبط ${MEMBER} وبقيت لديه أعمال مفتوحة؛ سلّمها`;
+      case "mfa_locked": return SOCifyLocale.template`أُوقف التحقق بالرمز لحساب ${MEMBER} بعد رموز خاطئة متتالية كثيرة؛ تحقق معه ثم أعد فتح التحقق بالرمز لحسابه، فتبقى مصادقته متعددة العوامل`;
+      // A recovery code is the credential most likely to be in someone else's hands: its owner is told what it was used
+      // for, and after a sign-in how many are left, so they know when to issue new ones.
+      case "recovery_code_used": return item.detail?.purpose === "mfa_removal"
+        ? t("استُخدم رمز استرداد لإلغاء المصادقة متعددة العوامل في حسابك")
+        : SOCifyLocale.template`استُخدم رمز استرداد للدخول إلى حسابك؛ بقي ${(Number(item.detail?.remaining) || 0).toLocaleString(SOCifyLocale.locale)}`;
       default: return t("إشعار");
     }
   }
@@ -64,6 +70,9 @@ window.SOCifyNotifications = (() => {
     if (item.kind === "intake_alert") return "/monitoring?channel=intake";
     if (item.kind === "batch_assigned") return "/my-tasks";
     if (item.kind === "delegate_withdrawn_open_work") return "/team";
+    if (item.kind === "mfa_locked") return "/admin";
+    // New recovery codes, MFA and the password are all on the person's own profile.
+    if (item.kind === "recovery_code_used") return "/profile";
     // A case this account can no longer see (closed to it, or removed) leads to the case list rather than failing.
     if (!item.case) return "/cases";
     const base = `/cases/${item.case.id}`;
@@ -116,6 +125,9 @@ window.SOCifyNotifications = (() => {
 
   async function open(bell) {
     if (panel) { close(); return; }
+    // The top bar's bell on a narrow screen: the open navigation drawer and its shade lie above the top bar, so the list
+    // would open underneath them. A tap that does not focus the bell (Safari) leaves the drawer open, so it closes here.
+    if (!bell.closest(".sidebar")) window.closeNavigation?.();
     const list = node("ul", { class: "notification-list" });
     const markAll = button(t("تحديد الكل كمقروء"), async () => {
       try {
@@ -131,7 +143,12 @@ window.SOCifyNotifications = (() => {
       list,
     ]);
     panel = view;
-    document.body.append(panel);
+    // Right after its bell in the page, so Tab moves from the bell into the list and on from there; it is still drawn
+    // as a fixed layer at the bell (place()). Focus leaving both the bell and the list closes it.
+    bell.after(panel);
+    panel.addEventListener("focusout", (event) => {
+      if (panel === view && event.relatedTarget && !view.contains(event.relatedTarget) && event.relatedTarget !== bell) close();
+    });
     anchor = bell;
     place(bell);
     bell.setAttribute("aria-expanded", "true");
@@ -144,12 +161,20 @@ window.SOCifyNotifications = (() => {
       markAll.disabled = !data.unread;
       list.replaceChildren(...(data.items.length ? data.items.map((item) => {
         const link = node("a", { href: target(item), class: item.read ? "" : "unread" }, [
+          // Unread is drawn as bold text and a dot; a screen reader hears it said first.
+          item.read ? null : node("span", { class: "sr-only" }, [t("غير مقروء"), ": "]),
           sentenceNode(item),
           item.case?.title || item.alert?.title ? node("span", { class: "notification-subject", "data-user-content": "true", text: item.case?.title || item.alert?.title }) : null,
           node("span", { class: "notification-meta" }, [item.actor_name ? node("span", { "data-user-content": "true", text: item.actor_name }) : null, timeNode(item.created_at)]),
         ]);
         link.addEventListener("click", async (event) => {
           if (item.read) return;
+          // Opened in a new tab or window (Ctrl, Cmd or Shift click): the browser follows the link as it would anyway, and
+          // the mark is sent on its own (keepalive, so it outlives this page if the person leaves it).
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) {
+            api(`/api/notifications/${item.id}/read`, { method: "POST", keepalive: true }).catch(() => { /* Opening the place matters more than the mark. */ });
+            return;
+          }
           event.preventDefault();
           try { await api(`/api/notifications/${item.id}/read`, { method: "POST" }); } catch (_) { /* Opening the place matters more than the mark. */ }
           window.location.assign(link.href);
@@ -165,12 +190,16 @@ window.SOCifyNotifications = (() => {
     bell.innerHTML = icon;
     bell.append(node("span", { class: "notification-count", hidden: true, "aria-hidden": "true" }));
     bell.addEventListener("click", (event) => { event.stopPropagation(); open(bell).catch(handleError); });
+    bell.addEventListener("focusout", (event) => {
+      if (panel && anchor === bell && event.relatedTarget && !panel.contains(event.relatedTarget)) close();
+    });
     holder.append(bell);
     bells.push(bell);
   }
 
   function start() {
-    if (started || !state.user) return;
+    // A session the account policy holds reaches nothing the bell would lead to (toProfileStep in app.js).
+    if (started || !state.user || state.restriction) return;
     started = true;
     document.querySelectorAll("[data-notifications]").forEach(mount);
     paint();

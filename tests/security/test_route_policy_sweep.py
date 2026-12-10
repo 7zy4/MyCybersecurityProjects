@@ -114,9 +114,16 @@ RELAXED_CASE_VIEWS = {
     "ui.dashboard": CasePolicy(before_approval=ANY_METHOD, batch_member=frozenset({"GET"})),  # the page shows the approval state itself
     "autopsy_workspace.review_case": CasePolicy(before_approval=ANY_METHOD),  # creates the approval
     "autopsy_workspace.link_cases": CasePolicy(before_approval=ANY_METHOD),
+    "autopsy_workspace.request_approval_again": CasePolicy(before_approval=ANY_METHOD),  # asks again after a refusal
+    # Cancelling is the one move before approval; the view refuses every other target, and needs the selection after it.
+    "autopsy_reports.transition_case": CasePolicy(before_approval=frozenset({"POST"})),
+    "cases.transition_case": CasePolicy(before_approval=frozenset({"POST"})),
     "autopsy.case_get": CasePolicy(before_approval=frozenset({"GET"}), batch_member=frozenset({"GET"})),
     "cases.case_detail": CasePolicy(before_approval=frozenset({"GET"}), batch_member=frozenset({"GET"})),
     "autopsy_investigation.case_timeline": CasePolicy(batch_member=frozenset({"GET"})),
+    # The activity chart mirrors the list beside it: its counts are the member's batches' logs, and its only marker is the
+    # case's creation time.
+    "autopsy_investigation.case_timeline_activity": CasePolicy(batch_member=frozenset({"GET"})),
     # Import and log views filter by batch themselves, so a batch-scoped member may use them.
     **{
         f"autopsy_ingestion.{name}": BATCH_MEMBER_ANY
@@ -138,7 +145,10 @@ RELAXED_CASE_VIEWS = {
     },
     # The case is not in the URL: it comes from the JSON body or from the stored assignment.
     "teams.assign_logs": CasePolicy(case_from="body"),
-    "teams.update_assignment": CasePolicy(case_from="assignment"),
+    # Linked from the intake queue, outside the investigation workspace: approval and batch scope still apply.
+    "intake.alert_to_existing_case": CasePolicy(case_from="body", outside_selection=True),
+    # The assignee may be scoped to the assignment's batch, which the view checks itself.
+    "teams.update_assignment": CasePolicy(batch_member=frozenset({"PATCH"}), case_from="assignment"),
 }
 
 

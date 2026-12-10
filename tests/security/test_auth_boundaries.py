@@ -1,5 +1,5 @@
 from socify.auth import re_email
-from tests.conftest import DEMO_LOGIN_VALUE
+from tests.conftest import DEMO_LOGIN_VALUE, refusal
 
 
 def test_rejected_invitation_form_retains_only_bounded_fields_without_echoing_password(app, client, login_as, database):
@@ -39,7 +39,7 @@ def test_browser_forms_redirect_and_register_without_privilege_escalation(client
     assert signed_in.headers["Location"].endswith("/cases")
     assert client.get("/login").headers["Location"].endswith("/cases")
     assert client.post("/logout").status_code == 302
-    assert client.get("/api/auth/me").status_code == 401
+    assert refusal(client.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
     assert client.post("/login", json=payload).status_code == 200
     assert client.post("/logout", json={}).status_code == 200
 
@@ -49,10 +49,10 @@ def test_registration_disable_and_password_policy(app, client):
     assert not re_email("a" * 255 + "@example.test")
     assert not re_email("a @example.test")
     account = {"email": "policy@example.test", "name": "Policy User", "password": "short"}
-    assert client.post("/api/auth/register", json={**account, "invitation_token": "x" * 40}).status_code == 422
+    assert refusal(client.post("/api/auth/register", json={**account, "invitation_token": "x" * 40})) == (422, "WEAK_PASSWORD")
     # Without an invitation nothing else about the request is examined.
-    assert client.post("/api/auth/register", json=account).status_code == 403
-    assert client.post("/api/auth/register", json={}).status_code == 403
+    assert refusal(client.post("/api/auth/register", json=account)) == (403, "REGISTRATION_DISABLED")
+    assert refusal(client.post("/api/auth/register", json={})) == (403, "REGISTRATION_DISABLED")
 
 
 def test_registration_checks_the_invitation_before_any_existing_account(client, invite, monkeypatch):
@@ -77,33 +77,36 @@ def test_session_revocation_is_immediate(client):
     assert client.post("/api/auth/login", json={"email": "analyst@socify.local", "password": DEMO_LOGIN_VALUE}).status_code == 200
     identifier = client.get("/api/auth/sessions").json["items"][0]["id"]
     assert client.delete(f"/api/auth/sessions/{identifier}").status_code == 204
-    assert client.get("/api/auth/me").status_code == 401
+    assert refusal(client.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
 
 
 def test_invalid_mfa_and_unreadable_enrollment_fail_closed(client, login_as, database, user_ids):
     login_as("analyst")
-    assert client.post("/api/profile/password", json={}).status_code == 422
-    assert client.post("/api/auth/mfa/verify", json={"code": "invalid"}).status_code == 404
-    assert client.delete("/api/auth/mfa", json={}).status_code == 403
+    assert refusal(client.post("/api/profile/password", json={})) == (422, "INVALID_PASSWORD_CHANGE")
+    assert refusal(client.post("/api/auth/mfa/verify", json={"code": "invalid"})) == (404, "MFA_ENROLLMENT_NOT_FOUND")
+    assert refusal(client.delete("/api/auth/mfa", json={})) == (403, "REAUTHENTICATION_FAILED")
     assert client.post("/api/auth/mfa/enroll", json={"current_password": DEMO_LOGIN_VALUE}).status_code == 200
-    assert client.post("/api/auth/mfa/verify", json={"code": "invalid"}).status_code == 422
+    assert refusal(client.post("/api/auth/mfa/verify", json={"code": "invalid"})) == (422, "INVALID_MFA_CODE")
     database.execute("UPDATE mfa_enrollments SET secret_ciphertext = 'invalid-ciphertext', enabled = 1 WHERE user_id = ?", (user_ids["analyst"],))
-    assert client.post("/api/auth/mfa/verify", json={"code": "123456"}).status_code == 409
+    assert refusal(client.post("/api/auth/mfa/verify", json={"code": "123456"})) == (409, "MFA_ALREADY_ENABLED")
     client.post("/api/auth/logout", json={})
-    assert client.post("/api/auth/login", json={"email": "analyst@socify.local", "password": DEMO_LOGIN_VALUE, "mfa_code": "123456"}).status_code == 401
+    # A secret the server cannot read is the server's fault, not a wrong code: its own answer, which names the way in.
+    unreadable = client.post("/api/auth/login", json={"email": "analyst@socify.local", "password": DEMO_LOGIN_VALUE, "mfa_code": "123456"})
+    assert unreadable.status_code == 409 and unreadable.json["error"]["code"] == "MFA_KEY_MISMATCH"
 
 
 def test_inactive_account_and_missing_session_are_rejected(app, client, login_as, database, user_ids):
     login_as("analyst")
     database.execute("UPDATE users SET is_active = 0 WHERE id = ?", (user_ids["analyst"],))
-    assert client.get("/api/auth/me").status_code == 401
+    assert refusal(client.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
     # A browser session naming an account without a recorded server-side session (what login_as used to create).
     with client.session_transaction() as state:
         state.clear()
         state.update(user_id=user_ids["admin"], workspace_id=1, user_role="admin")
     app.config["TESTING"] = False
-    assert client.get("/api/auth/me").status_code == 401
+    assert refusal(client.get("/api/auth/me")) == (401, "AUTHENTICATION_REQUIRED")
     app.config["SESSION_COOKIE_SECURE"] = True
     response = client.get("/nonexistent-page")
+    # The router's own 404 for a page that does not exist: it has no error code.
     assert response.status_code == 404
     assert response.headers["Strict-Transport-Security"].startswith("max-age=")

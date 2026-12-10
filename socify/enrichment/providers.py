@@ -56,6 +56,9 @@ def reserved_domain(value: str) -> bool:
 def sendable(indicator_type: str, value: str) -> bool:
     """The last check before anything leaves: a global IP address, a domain name or a lowercase SHA-256."""
     if indicator_type == "ip":
+        if "%" in value:
+            # policy_address drops a zone (fe80::1%eth0); the value sent would keep it, so only a bare address leaves.
+            return False
         try:
             address = policy_address(value)
         except ValueError:
@@ -256,10 +259,10 @@ def _malwarebazaar(key: str, transport: Transport, indicator_type: str, value: s
 def parse_kev(document: Any) -> dict[str, Any]:
     """Validate the KEV catalogue (schema fields as published by CISA) and keep the fields SOCify shows; raises ValueError."""
     if not isinstance(document, dict) or not {"catalogVersion", "dateReleased", "count", "vulnerabilities"} <= set(document):
-        raise ValueError("not a KEV catalogue")
+        raise ValueError("not a KEV catalog")
     items = document["vulnerabilities"]
     if not isinstance(items, list) or not 0 < len(items) <= 20000:
-        raise ValueError("the KEV catalogue has no vulnerabilities list")
+        raise ValueError("the KEV catalog has no vulnerabilities list")
     entries = []
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("cveID"), str) or not CVE.fullmatch(item["cveID"]):

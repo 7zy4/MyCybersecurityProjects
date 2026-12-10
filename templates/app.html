@@ -6,7 +6,8 @@
   <meta name="theme-color" content="#141415">
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand-mark.svg') }}">
   <link rel="preload" href="{{ url_for('static', filename='fonts/IBMPlexSansArabic-Regular.woff2') }}" as="font" type="font/woff2" crossorigin>
-  <script src="{{ url_for('static', filename='localization.js') }}"></script>
+  <link rel="preload" href="{{ url_for('static', filename='fonts/Kufam.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <script src="{{ url_for('static', filename='interface-language.js') }}" data-english-catalog="{{ url_for('static', filename='localization.js') }}"></script>
   <script src="{{ url_for('static', filename='theme.js') }}"></script>
   <link rel="stylesheet" href="{{ url_for('static', filename='fonts.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='tokens.css') }}">
@@ -40,12 +41,12 @@
 </head>
 <body class="app-shell autopsy-shell">
   <a class="skip-link" href="#workspace" data-ui-copy>انتقل إلى مساحة العمل</a>
-  <aside id="workspace-navigation" class="sidebar" aria-label="تنقل المنصة" data-ui-attributes>
+  <aside id="workspace-navigation" class="sidebar" aria-label="الشريط الجانبي" data-ui-attributes>
     <div class="sidebar-head">
       <a class="brand" href="/cases" aria-label="{{ product_name }}" translate="no">{{ brand_mark() }}<span class="brand-wordmark" lang="en" dir="ltr">SOCify</span></a>
       <div class="notification-holder" data-notifications></div>
     </div>
-    <nav id="primary-nav">
+    <nav id="primary-nav" aria-label="تنقل المنصة" data-ui-attributes>
       <span class="nav-group-label" data-nav-group="workspace" data-ui-copy>مساحة العمل</span>
       <a data-section="cases" data-nav-permission="cases.read" href="/cases" data-ui-copy>{{ nav_icon("cases") }}القضايا</a>
       <a data-section="my-tasks" data-nav-permission="cases.read" href="/my-tasks" data-ui-copy>{{ nav_icon("my-tasks") }}مهامي</a>
@@ -59,7 +60,7 @@
       <a data-section="email-security" data-nav-permission="cases.read" href="/email-security" data-ui-copy>{{ nav_icon("email-security") }}البريد</a>
       <a data-section="sandbox" data-nav-permission="cases.read" href="/sandbox" data-ui-copy>{{ nav_icon("sandbox") }}الملفات</a>
       <a data-section="reports" data-nav-permission="cases.read" href="/reports" data-ui-copy>{{ nav_icon("reports") }}التقارير</a>
-      <span class="nav-group-label" data-nav-group="team" data-ui-copy>الفريق</span>
+      <span class="nav-group-label" data-nav-group="team" data-ui-copy>موارد الفريق</span>
       <a data-section="performance" data-nav-permission="cases.read" href="/performance" data-ui-copy>{{ nav_icon("dashboard") }}الأداء</a>
       <a data-section="playbooks" data-nav-permission="cases.read" href="/playbooks" data-ui-copy>{{ nav_icon("playbooks") }}الكتيبات</a>
       <a data-section="analysis-library" data-nav-permission="cases.read" href="/analysis-library" data-ui-copy>{{ nav_icon("analysis-library") }}مكتبة القواعد</a>
@@ -88,7 +89,12 @@
       <div class="notification-holder topbar-notifications" data-notifications></div>
       <span id="section-title" class="section-context" aria-hidden="true" data-ui-copy>مركز العمليات</span>
     </header>
-    <div id="global-message" class="global-message" role="status" aria-live="polite" hidden></div>
+    <div id="global-message" class="global-message">
+      <p id="global-status" class="global-message-text" role="status" aria-live="polite"></p>
+      <p id="global-alert" class="global-message-text" aria-live="assertive" aria-atomic="true"></p>
+      <button type="button" class="icon-button global-message-close" aria-label="إغلاق الرسالة" data-ui-attributes hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12"/><path d="M18 6L6 18"/></svg></button>
+    </div>
+    <p id="result-status" class="sr-only" aria-live="polite" aria-atomic="true"></p>
     <main id="workspace" tabindex="-1" aria-busy="true"><div class="loading"><span></span><p data-ui-copy>جارٍ التحميل…</p></div></main>
   </div>
 </body>

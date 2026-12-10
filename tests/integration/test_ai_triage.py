@@ -269,6 +269,108 @@ def test_provider_failures_are_recorded_by_code_and_retried_only_when_transient(
         assert database.execute("SELECT state, attempts FROM ai_triage_runs").fetchone()[:] == ("failed", 3)
 
 
+def _strict_json(text: str):
+    """JSON as a browser reads it: the NaN and Infinity tokens Python writes are refused."""
+
+    def refuse(token):
+        raise ValueError(token)
+
+    return json.loads(text, parse_constant=refuse)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"verdict": "needs_investigation", "confidence": NaN}',
+        '{"verdict": "needs_investigation", "confidence": "NaN"}',
+        '{"verdict": "needs_investigation", "confidence": Infinity}',
+        '{"verdict": "needs_investigation", "confidence": 1' + "0" * 400 + "}",
+    ],
+)
+def test_a_confidence_that_is_not_a_finite_number_is_stored_as_zero(model_server, app, client, login_as, database, content):
+    alert_id = _deliver(client, login_as)
+    model_server.reply = {"choices": [{"message": {"content": content}}]}
+    login_as("analyst")
+    run_id = client.post(f"/api/intake/alerts/{alert_id}/ai-triage").json["run"]["id"]
+    _work(app)
+    row = database.execute("SELECT state, error_code, result FROM ai_triage_runs").fetchone()
+    assert row["state"] == "completed" and row["error_code"] is None and _strict_json(row["result"])["confidence"] == 0.0
+    shown = client.get(f"/api/intake/alerts/{alert_id}/ai-triage")
+    assert _strict_json(shown.get_data(as_text=True))["run"]["result"]["confidence"] == 0.0
+    accepted = client.post(f"/api/ai/runs/{run_id}/decision", json={"decision": "accepted"})
+    assert accepted.status_code == 200
+    case = client.post(f"/api/intake/alerts/{alert_id}/case", json={})
+    assert case.status_code == 201, case.json
+
+
+def test_an_answer_stored_with_nan_by_an_earlier_version_still_opens_and_can_be_accepted(offline, client, login_as, database):
+    alert_id = _deliver(client, login_as)
+    login_as("analyst")
+    run_id = client.post(f"/api/intake/alerts/{alert_id}/ai-triage").json["run"]["id"]
+    _work(offline)
+    result = json.loads(database.execute("SELECT result FROM ai_triage_runs WHERE id = ?", (run_id,)).fetchone()[0])
+    # Written as an earlier version wrote it; the column's JSON check may refuse the token, so it is set aside here.
+    database.execute("PRAGMA ignore_check_constraints = ON")
+    database.execute("UPDATE ai_triage_runs SET result = ? WHERE id = ?", (json.dumps({**result, "confidence": float("nan")}), run_id))
+    database.commit()
+    database.execute("PRAGMA ignore_check_constraints = OFF")
+    shown = client.get(f"/api/intake/alerts/{alert_id}/ai-triage")
+    assert shown.status_code == 200 and _strict_json(shown.get_data(as_text=True))["run"]["result"]["confidence"] == 0.0
+    assert client.post(f"/api/ai/runs/{run_id}/decision", json={"decision": "accepted"}).status_code == 200
+    case_id = client.post(f"/api/intake/alerts/{alert_id}/case", json={}).json["case_id"]
+    note = database.execute("SELECT body FROM case_notes WHERE case_id = ?", (case_id,)).fetchone()[0]
+    assert "(0%)" in note.splitlines()[0]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"verdict": "needs_investigation", "playbook": []}',
+        '{"verdict": "needs_investigation", "playbook": {"id": "x"}}',
+        '{"verdict": "needs_investigation", "findings": {"ar": "x"}}',
+        '{"verdict": "needs_investigation", "findings": 7}',
+        '{"verdict": "needs_investigation", "summary": {"ar": "\\ud800", "en": "lone \\udc00 half", "citations": ["F1"]}}',
+    ],
+)
+def test_an_answer_of_an_unexpected_shape_is_reduced_to_what_the_schema_allows(model_server, app, client, login_as, database, content):
+    alert_id = _deliver(client, login_as)
+    model_server.reply = {"choices": [{"message": {"content": content}}]}
+    login_as("analyst")
+    client.post(f"/api/intake/alerts/{alert_id}/ai-triage")
+    _work(app)
+    row = database.execute("SELECT state, error_code, attempts, result FROM ai_triage_runs").fetchone()
+    assert (row["state"], row["error_code"], row["attempts"]) == ("completed", None, 1)
+    result = _strict_json(row["result"])
+    assert result["playbook"] is None and result["findings"] == []
+    assert all(not 0xD800 <= ord(character) <= 0xDFFF for character in row["result"])
+
+
+def test_an_answer_too_deeply_nested_to_read_fails_the_run_at_once(model_server, app, client, login_as, database):
+    alert_id = _deliver(client, login_as)
+    model_server.reply = {"choices": [{"message": {"content": "[" * 100000 + "]" * 100000}}]}
+    login_as("analyst")
+    client.post(f"/api/intake/alerts/{alert_id}/ai-triage")
+    _work(app)
+    row = database.execute("SELECT state, error_code, attempts, lease_expires_at FROM ai_triage_runs").fetchone()
+    assert (row["state"], row["error_code"], row["attempts"], row["lease_expires_at"]) == ("failed", "AI_RESPONSE_INVALID", 1, None)
+
+
+def test_a_fault_while_reading_the_answer_fails_the_run_at_once_instead_of_leaving_it_running(model_server, app, client, login_as, database, monkeypatch):
+    alert_id = _deliver(client, login_as)
+    model_server.reply = {"choices": [{"message": {"content": '{"verdict": "needs_investigation"}'}}]}
+
+    def broken(raw, pack):
+        raise KeyError("unexpected")
+
+    monkeypatch.setattr(ai_triage, "validate", broken)
+    login_as("analyst")
+    client.post(f"/api/intake/alerts/{alert_id}/ai-triage")
+    assert _work(app) is not None
+    row = database.execute("SELECT state, error_code, attempts, worker_id FROM ai_triage_runs").fetchone()
+    assert (row["state"], row["error_code"], row["attempts"], row["worker_id"]) == ("failed", "AI_RESPONSE_INVALID", 1, None)
+    assert client.post(f"/api/intake/alerts/{alert_id}/ai-triage").status_code == 202
+
+
 def test_a_remote_endpoint_is_refused_unless_the_operator_allows_it(app, client, login_as, database):
     app.config.update(AI_PROVIDER="local", AI_ENDPOINT="http://8.8.8.8:11434", AI_MODEL="m", AI_ALLOW_REMOTE=False)
     from socify import ai_provider
@@ -280,7 +382,21 @@ def test_a_remote_endpoint_is_refused_unless_the_operator_allows_it(app, client,
     with pytest.raises(ai_provider.ProviderError) as invalid:
         ai_provider.run(app.config, {"items": []})
     assert invalid.value.code == "AI_ENDPOINT_INVALID"
-    assert ai_provider.status(app.config) == {"provider": "local", "model": "m", "endpoint_host": "127.0.0.1", "available": True}
+    assert ai_provider.status(app.config) == {"provider": "local", "model": "m", "endpoint_host": "127.0.0.1", "available": True, "remote_allowed": False}
+
+
+def test_the_settings_say_when_the_operator_allows_a_remote_model(app, client, login_as):
+    """The panel calls the model local only while a remote endpoint is refused; the flag is the setting itself, known
+    before any run resolves the address."""
+    login_as("soc_manager")
+    app.config.update(AI_PROVIDER="local", AI_ENDPOINT="https://models.example.net", AI_MODEL="m", AI_ALLOW_REMOTE=True)
+    provider = client.get("/api/ai/settings").json["provider"]
+    assert provider == {"provider": "local", "model": "m", "endpoint_host": "models.example.net", "available": True, "remote_allowed": True}
+    app.config.update(AI_ALLOW_REMOTE=False)
+    assert client.get("/api/ai/settings").json["provider"]["remote_allowed"] is False
+    # Nothing leaves without a model: the offline assistant is never remote, whatever the setting says.
+    app.config.update(AI_PROVIDER="offline", AI_ALLOW_REMOTE=True)
+    assert client.get("/api/ai/settings").json["provider"]["remote_allowed"] is False
 
 
 @pytest.mark.parametrize(
@@ -375,12 +491,16 @@ def test_two_triage_requests_sent_at_once_queue_one_run(offline, client, login_a
     cannot both queue. Before the fix the check ran first and both runs were queued."""
     login_as("analyst")
     original = ai_triage.case_pack
+    # Neither request goes on to queue before both have built their pack: the overlap is certain, whatever the load. A
+    # request left waiting alone breaks the barrier after 10 s and fails, so a broken test never hangs.
+    both_built = threading.Barrier(2, timeout=10)
 
-    def slow(case):
-        time.sleep(0.4)
-        return original(case)
+    def held(case):
+        pack = original(case)
+        both_built.wait()
+        return pack
 
-    monkeypatch.setattr(ai_triage, "case_pack", slow)
+    monkeypatch.setattr(ai_triage, "case_pack", held)
     other = offline.test_client()
     other.set_cookie("session", client.get_cookie("session").value)
     answers = []
@@ -452,3 +572,29 @@ def test_saving_the_settings_answers_with_the_same_shape_as_reading_them(offline
     assert set(saved) == set(read) == {"provider", "settings", "can_manage"}
     assert saved["settings"] == {"enabled": True, "auto_intake_min_severity": "critical", "manual_minutes": 30} and saved["can_manage"] is True
     assert saved["provider"] == read["provider"]
+
+
+def test_automatic_triage_stops_at_its_own_ceiling_most_severe_first_and_says_how_many_it_left_out(offline, client, login_as, database, monkeypatch):
+    assert ai_triage.AUTO_QUEUE_LIMIT == ai_triage.QUEUE_LIMIT // 2
+    monkeypatch.setattr(ai_triage, "AUTO_QUEUE_LIMIT", 2)
+    login_as("soc_manager")
+    assert client.put("/api/ai/settings", json={"enabled": True, "auto_intake_min_severity": "high", "manual_minutes": 20}).status_code == 200
+    batch = {
+        "alerts": [
+            {**ALERT["alerts"][0], "id": "storm-1", "severity": "high"},
+            {**ALERT["alerts"][0], "id": "storm-2", "severity": "high"},
+            {**ALERT["alerts"][0], "id": "storm-3", "severity": "critical"},
+            {**ALERT["alerts"][0], "id": "storm-4", "severity": "medium"},
+        ]
+    }
+    _deliver(client, login_as, batch)
+    queued = database.execute(
+        "SELECT a.external_id FROM ai_triage_runs r JOIN intake_alerts a ON a.id = r.subject_id WHERE r.subject_type = 'intake_alert' ORDER BY r.id"
+    ).fetchall()
+    assert [row[0] for row in queued] == ["storm-3", "storm-1"]
+    details = json.loads(database.execute("SELECT details FROM security_audit_logs WHERE action = 'ai_triage_auto_queued'").fetchone()[0])
+    assert (details["triage_queued"], details["triage_left_out"]) == (2, 1)
+    # A person still has room to send the alert that was left out.
+    login_as("analyst")
+    left_out = database.execute("SELECT id FROM intake_alerts WHERE external_id = 'storm-2'").fetchone()[0]
+    assert client.post(f"/api/intake/alerts/{left_out}/ai-triage").status_code == 202

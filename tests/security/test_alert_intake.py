@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts.bootstrap_team import create_manager
-from tests.conftest import DEMO_LOGIN_VALUE, issue_session
+from socify.timeutils import parse_timestamp
+from tests.conftest import DEMO_LOGIN_VALUE, create_team, issue_session, refusal
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "intake"
 
@@ -68,7 +68,8 @@ def test_bad_signatures_are_refused(client, integration, change):
         headers.pop("X-SOCify-Signature")
     sent = body + b" " if change == "tampered" else body
     refused = _post(client, created, sent, headers)
-    assert refused.status_code == 401
+    # A stamp outside the window has its own code; every other fault reads as a failed authentication.
+    assert refusal(refused) == (401, "INTAKE_SIGNATURE_EXPIRED" if change in {"old", "future"} else "INTAKE_AUTHENTICATION_FAILED")
 
 
 def test_a_replayed_signature_is_refused(client, integration):
@@ -83,11 +84,12 @@ def test_a_replayed_signature_is_refused(client, integration):
 def test_size_batch_and_shape_limits(client, integration):
     created = integration()
     big = json.dumps({"alerts": [{"id": "x", "description": "a" * 1024}] * 1100}).encode()
-    assert _post(client, created, big, _signed(created["hmac_secret"], big)).status_code == 413
+    assert refusal(_post(client, created, big, _signed(created["hmac_secret"], big))) == (413, "INTAKE_TOO_LARGE")
     many = json.dumps({"alerts": [{"id": str(n)} for n in range(101)]}).encode()
-    assert _post(client, created, many, _signed(created["hmac_secret"], many)).status_code == 422
-    for broken in (b"{not json", b'{"alerts": ["text"]}', b'{"alerts": []}'):
-        assert _post(client, created, broken, _signed(created["hmac_secret"], broken)).status_code in {400, 422}
+    assert refusal(_post(client, created, many, _signed(created["hmac_secret"], many))) == (422, "INVALID_INTAKE_PAYLOAD")
+    for broken, status in ((b"{not json", 400), (b'{"alerts": ["text"]}', 422), (b'{"alerts": []}', 422)):
+        refused = _post(client, created, broken, _signed(created["hmac_secret"], broken))
+        assert (refused.status_code, refused.json["error"]["code"]) == (status, "INVALID_INTAKE_PAYLOAD"), broken
 
 
 def test_the_same_alert_is_grouped_inside_the_window(app, client, database, integration):
@@ -107,24 +109,27 @@ def test_the_same_alert_is_grouped_inside_the_window(app, client, database, inte
 def test_tokens_need_the_intake_scope_and_the_right_team(app, client, database, integration, login_as):
     created = integration(auth_mode="token")
     login_as("soc_manager")
-    writer = client.post("/api/tokens", json={"name": "Wazuh", "scopes": ["intake:write"]}).json["token"]
-    reader = client.post("/api/tokens", json={"name": "Reader", "scopes": ["cases:read"]}).json["token"]
+    writer = client.post("/api/tokens", json={"name": "Wazuh", "scopes": ["intake:write"], "current_password": DEMO_LOGIN_VALUE}).json["token"]
+    reader = client.post("/api/tokens", json={"name": "Reader", "scopes": ["cases:read"], "current_password": DEMO_LOGIN_VALUE}).json["token"]
     with client.session_transaction() as state:
         state.clear()
     body = _fixture("generic")
-    assert client.post(created["item"]["endpoint"], data=body, headers={"Authorization": f"Bearer {reader}"}).status_code == 403
+    assert refusal(client.post(created["item"]["endpoint"], data=body, headers={"Authorization": f"Bearer {reader}"})) == (403, "TOKEN_SCOPE_DENIED")
     accepted = client.post(created["item"]["endpoint"], data=body, headers={"Authorization": f"Bearer {writer}"})
     assert accepted.status_code == 202
     hmac_integration = integration(auth_mode="hmac")
-    assert client.post(hmac_integration["item"]["endpoint"], data=body, headers={"Authorization": f"Bearer {writer}"}).status_code == 404
-    other = create_manager(app, "owner@other-intake.example.test", "Other", "Other Intake Team", DEMO_LOGIN_VALUE)
+    assert refusal(client.post(hmac_integration["item"]["endpoint"], data=body, headers={"Authorization": f"Bearer {writer}"})) == (
+        404,
+        "INTEGRATION_NOT_FOUND",
+    )
+    other = create_team(app, "owner@other-intake.example.test", "Other", "Other Intake Team", DEMO_LOGIN_VALUE)
     workspace = database.execute("SELECT workspace_id FROM users WHERE id = ?", (other,)).fetchone()[0]
     with client.session_transaction() as state:
         state.update(user_id=other, workspace_id=workspace, user_role="soc_manager", session_id=issue_session(app, other, workspace))
-    foreign = client.post("/api/tokens", json={"name": "Foreign", "scopes": ["intake:write"]}).json["token"]
+    foreign = client.post("/api/tokens", json={"name": "Foreign", "scopes": ["intake:write"], "current_password": DEMO_LOGIN_VALUE}).json["token"]
     with client.session_transaction() as state:
         state.clear()
-    assert client.post(created["item"]["endpoint"], data=body, headers={"Authorization": f"Bearer {foreign}"}).status_code == 404
+    assert refusal(client.post(created["item"]["endpoint"], data=body, headers={"Authorization": f"Bearer {foreign}"})) == (404, "INTEGRATION_NOT_FOUND")
 
 
 def test_wrong_signatures_are_rate_limited(app, client, integration):
@@ -132,14 +137,14 @@ def test_wrong_signatures_are_rate_limited(app, client, integration):
     created = integration()
     body = _fixture("generic")
     for _ in range(3):
-        assert _post(client, created, body, _signed("y" * 43, body)).status_code == 401
-    assert _post(client, created, body, _signed(created["hmac_secret"], body)).status_code == 429
+        assert refusal(_post(client, created, body, _signed("y" * 43, body))) == (401, "INTAKE_AUTHENTICATION_FAILED")
+    assert refusal(_post(client, created, body, _signed(created["hmac_secret"], body))) == (429, "INTAKE_RATE_LIMITED")
 
 
 def test_only_managers_manage_integrations_and_analysts_cannot_read_secrets(client, integration, login_as):
     created = integration()
     login_as("analyst")
-    assert client.post("/api/intake/integrations", json={"kind": "generic", "name": "Mine", "auth_mode": "hmac"}).status_code == 403
+    assert refusal(client.post("/api/intake/integrations", json={"kind": "generic", "name": "Mine", "auth_mode": "hmac"})) == (403, "PERMISSION_DENIED")
     listed = client.get("/api/intake/integrations").json
     assert listed["items"][0]["id"] == created["item"]["id"] and "hmac_secret" not in json.dumps(listed) and not listed["can_manage"]
 
@@ -156,7 +161,7 @@ def test_creating_a_case_attaches_evidence_entities_and_the_detection_time(clien
     alert_id = _receive(client, created, "elastic")
     login_as("auditor")
     assert "raw" not in client.get(f"/api/intake/alerts/{alert_id}").json
-    assert client.post(f"/api/intake/alerts/{alert_id}/case", json={}).status_code == 403
+    assert refusal(client.post(f"/api/intake/alerts/{alert_id}/case", json={})) == (403, "PERMISSION_DENIED")
     login_as("analyst")
     detail = client.get(f"/api/intake/alerts/{alert_id}").json
     assert detail["raw"]["alerts"] if "alerts" in detail["raw"] else detail["raw"]["kibana.alert.uuid"]
@@ -169,27 +174,29 @@ def test_creating_a_case_attaches_evidence_entities_and_the_detection_time(clien
     kinds = [row[0] for row in database.execute("SELECT kind FROM autopsy_records WHERE case_id = ?", (case_id,))]
     assert kinds.count("response") == 1 and kinds.count("asset") == 1 and kinds.count("indicator") >= 3
     detection = json.loads(database.execute("SELECT payload FROM autopsy_records WHERE case_id = ? AND kind = 'response'", (case_id,)).fetchone()[0])
-    assert detection["phase"] == "detection" and detection["performed_at"] == alert["first_seen"] == "2026-11-20T08:59:41Z"
+    # The alert keeps its time as every stored stamp is written (six fraction digits); the record names the same instant.
+    assert alert["first_seen"] == "2026-11-20T08:59:41.000000Z"
+    assert detection["phase"] == "detection" and parse_timestamp(detection["performed_at"]) == parse_timestamp(alert["first_seen"])
     assert database.execute("SELECT COUNT(*) FROM autopsy_custody WHERE case_id = ? AND action = 'intake_alert_attached'", (case_id,)).fetchone()[0] == 1
-    assert client.post(f"/api/intake/alerts/{alert_id}/dismiss", json={"reason": "Too late now"}).status_code == 409
+    assert refusal(client.post(f"/api/intake/alerts/{alert_id}/dismiss", json={"reason": "Too late now"})) == (409, "INTAKE_ALERT_CLOSED")
 
 
 def test_link_and_dismiss(client, database, integration, login_as, autopsy_case):
     created = integration(kind="wazuh")
     first = _receive(client, created, "wazuh")
     login_as("analyst")
-    assert client.post(f"/api/intake/alerts/{first}/link", json={"case_id": 999999}).status_code == 404
+    assert refusal(client.post(f"/api/intake/alerts/{first}/link", json={"case_id": 999999})) == (404, "CASE_NOT_FOUND")
     linked = client.post(f"/api/intake/alerts/{first}/link", json={"case_id": autopsy_case})
     assert linked.status_code == 200 and database.execute("SELECT COUNT(*) FROM case_evidence WHERE case_id = ?", (autopsy_case,)).fetchone()[0] >= 1
     created_two = integration(kind="splunk")
     second = _receive(client, created_two, "splunk")
     login_as("analyst")
-    assert client.post(f"/api/intake/alerts/{second}/dismiss", json={"reason": "no"}).status_code == 422
+    assert refusal(client.post(f"/api/intake/alerts/{second}/dismiss", json={"reason": "no"})) == (422, "INVALID_INTAKE_ACTION")
     assert client.post(f"/api/intake/alerts/{second}/dismiss", json={"reason": "Authorised penetration test"}).json["status"] == "dismissed"
     queue = client.get("/api/intake/alerts").json
     assert queue["total"] == 0
     assert {item["status"] for item in client.get("/api/intake/alerts?status=all").json["items"]} == {"linked", "dismissed"}
-    assert client.get("/api/intake/alerts?severity=urgent").status_code == 422
+    assert refusal(client.get("/api/intake/alerts?severity=urgent")) == (422, "INVALID_INTAKE_FILTER")
 
 
 def test_auto_case_rules_open_a_case_for_severe_alerts(client, database, integration, user_ids):
@@ -207,21 +214,41 @@ def test_auto_case_rules_open_a_case_for_severe_alerts(client, database, integra
 def test_another_team_sees_none_of_the_queue(app, client, database, integration):
     created = integration()
     alert_id = _receive(client, created, "generic")
-    other = create_manager(app, "owner@third-team.example.test", "Third", "Third Team", DEMO_LOGIN_VALUE)
+    other = create_team(app, "owner@third-team.example.test", "Third", "Third Team", DEMO_LOGIN_VALUE)
     workspace = database.execute("SELECT workspace_id FROM users WHERE id = ?", (other,)).fetchone()[0]
     with client.session_transaction() as state:
         state.update(user_id=other, workspace_id=workspace, user_role="soc_manager", session_id=issue_session(app, other, workspace))
     assert client.get("/api/intake/alerts?status=all").json["total"] == 0
-    assert client.get(f"/api/intake/alerts/{alert_id}").status_code == 404
-    assert client.post(f"/api/intake/alerts/{alert_id}/dismiss", json={"reason": "Not ours to dismiss"}).status_code == 404
+    assert refusal(client.get(f"/api/intake/alerts/{alert_id}")) == (404, "INTAKE_ALERT_NOT_FOUND")
+    assert refusal(client.post(f"/api/intake/alerts/{alert_id}/dismiss", json={"reason": "Not ours to dismiss"})) == (404, "INTAKE_ALERT_NOT_FOUND")
     assert client.get("/api/intake/integrations").json["items"] == []
+
+
+def test_an_integration_switched_off_while_its_rules_are_saved_stays_off(client, database, integration, login_as, monkeypatch):
+    from socify import intake
+
+    created = integration()
+    integration_id = created["item"]["id"]
+    login_as("soc_manager")
+    checked = intake._rules
+
+    def switched_off_meanwhile(value, workspace):
+        # The integration is switched off (its linked creator lost the grant) after the change was read, before it is written.
+        database.execute("UPDATE intake_integrations SET enabled = 0 WHERE id = ?", (integration_id,))
+        return checked(value, workspace)
+
+    monkeypatch.setattr(intake, "_rules", switched_off_meanwhile)
+    answer = client.patch(f"/api/intake/integrations/{integration_id}", json={"auto_case": {"min_severity": "high"}})
+    assert answer.status_code == 200, answer.json
+    assert answer.json["enabled"] is False and answer.json["auto_case"] == {"min_severity": "high"}
+    assert database.execute("SELECT enabled FROM intake_integrations WHERE id = ?", (integration_id,)).fetchone()[0] == 0
 
 
 def test_managers_update_integrations_and_bad_settings_are_refused(client, integration, login_as, user_ids):
     created = integration()
     path = f"/api/intake/integrations/{created['item']['id']}"
     login_as("analyst")
-    assert client.patch(path, json={"enabled": False}).status_code == 403
+    assert refusal(client.patch(path, json={"enabled": False})) == (403, "PERMISSION_DENIED")
     login_as("soc_manager")
     updated = client.patch(path, json={"enabled": False, "auto_case": {"min_severity": "critical", "assignee": user_ids["analyst"]}})
     assert (
@@ -229,27 +256,27 @@ def test_managers_update_integrations_and_bad_settings_are_refused(client, integ
         and updated.json["enabled"] is False
         and updated.json["auto_case"] == {"min_severity": "critical", "assignee": user_ids["analyst"]}
     )
-    for body in (
-        {},
-        {"enabled": "no"},
-        {"name": "renamed"},
-        {"auto_case": {"min_severity": "urgent"}},
-        {"auto_case": {"assignee": 999999}},
-        {"auto_case": {"extra": 1}},
+    for body, code in (
+        ({}, "INVALID_INTEGRATION"),
+        ({"enabled": "no"}, "INVALID_INTEGRATION"),
+        ({"name": "renamed"}, "UNKNOWN_FIELDS"),
+        ({"auto_case": {"min_severity": "urgent"}}, "INVALID_INTEGRATION"),
+        ({"auto_case": {"assignee": 999999}}, "INVALID_INTEGRATION"),
+        ({"auto_case": {"extra": 1}}, "INVALID_INTEGRATION"),
     ):
-        assert client.patch(path, json=body).status_code == 422, body
-    assert client.patch("/api/intake/integrations/999999", json={"enabled": True}).status_code == 404
-    for body in (
-        {"kind": "qradar", "name": "Other", "auth_mode": "hmac"},
-        {"kind": "generic", "name": "ab", "auth_mode": "hmac"},
-        {"kind": "generic", "name": "Valid", "auth_mode": "basic"},
-        {"kind": "generic", "name": "Valid", "auth_mode": "hmac", "secret": "x"},
+        assert refusal(client.patch(path, json=body)) == (422, code), body
+    assert refusal(client.patch("/api/intake/integrations/999999", json={"enabled": True})) == (404, "INTEGRATION_NOT_FOUND")
+    for body, code in (
+        ({"kind": "qradar", "name": "Other", "auth_mode": "hmac"}, "INVALID_INTEGRATION"),
+        ({"kind": "generic", "name": "ab", "auth_mode": "hmac"}, "INVALID_INTEGRATION"),
+        ({"kind": "generic", "name": "Valid", "auth_mode": "basic"}, "INVALID_INTEGRATION"),
+        ({"kind": "generic", "name": "Valid", "auth_mode": "hmac", "secret": "x"}, "UNKNOWN_FIELDS"),
     ):
-        assert client.post("/api/intake/integrations", json=body).status_code == 422, body
+        assert refusal(client.post("/api/intake/integrations", json=body)) == (422, code), body
     with client.session_transaction() as state:
         state.clear()
     body = _fixture("generic")
-    assert _post(client, created, body, _signed(created["hmac_secret"], body)).status_code == 401
+    assert refusal(_post(client, created, body, _signed(created["hmac_secret"], body))) == (401, "INTAKE_AUTHENTICATION_FAILED")
 
 
 def test_queue_filters(client, integration, login_as):
@@ -263,8 +290,8 @@ def test_queue_filters(client, integration, login_as):
     assert client.get("/api/intake/alerts?status=new&since=2000-01-01T00:00:00Z&page=1").json["total"] == 2
     assert client.get("/api/intake/alerts?since=2999-01-01T00:00:00Z").json["total"] == 0
     for query in ("integration_id=x", "since=yesterday", "status=closed"):
-        assert client.get(f"/api/intake/alerts?{query}").status_code == 422, query
-    assert client.get("/api/intake/alerts/999999").status_code == 404
+        assert refusal(client.get(f"/api/intake/alerts?{query}")) == (422, "INVALID_INTAKE_FILTER"), query
+    assert refusal(client.get("/api/intake/alerts/999999")) == (404, "INTAKE_ALERT_NOT_FOUND")
 
 
 def test_a_repeat_after_dismissal_is_a_new_alert(client, database, integration, login_as):
@@ -313,13 +340,13 @@ def test_claiming_an_alert_shows_who_is_triaging_it(client, database, integratio
     assert claimed.status_code == 200 and claimed.json["status"] == "triaging" and claimed.json["claimed_by"] == user_ids["analyst"]
     assert claimed.json["claimed_by_name"]
     assert client.get("/api/intake/alerts?mine=1").json["total"] == 1
-    assert client.get("/api/intake/alerts?mine=2").status_code == 422
+    assert refusal(client.get("/api/intake/alerts?mine=2")) == (422, "INVALID_INTAKE_FILTER")
     login_as("instructor")
     assert client.get("/api/intake/alerts?mine=1").json["total"] == 0
     assert client.post(f"/api/intake/alerts/{alert_id}/claim", json={}).json["error"]["code"] == "INTAKE_ALERT_CLAIMED"
-    assert client.post(f"/api/intake/alerts/{alert_id}/release", json={}).status_code == 409
+    assert refusal(client.post(f"/api/intake/alerts/{alert_id}/release", json={})) == (409, "INTAKE_ALERT_CLAIMED")
     login_as("auditor")
-    assert client.post(f"/api/intake/alerts/{alert_id}/claim", json={}).status_code == 403
+    assert refusal(client.post(f"/api/intake/alerts/{alert_id}/claim", json={})) == (403, "PERMISSION_DENIED")
     login_as("soc_manager")
     taken = client.post(f"/api/intake/alerts/{alert_id}/claim", json={})
     assert taken.status_code == 200 and taken.json["claimed_by"] == user_ids["soc_manager"]
@@ -344,7 +371,7 @@ def test_an_alert_closed_meanwhile_makes_no_second_case(client, database, integr
     second = client.post(f"/api/intake/alerts/{alert_id}/case", json={})
     assert second.status_code == 409 and second.json["error"]["code"] == "INTAKE_ALERT_CLOSED"
     assert database.execute("SELECT COUNT(*) FROM incident_cases").fetchone()[0] == cases
-    assert client.post(f"/api/intake/alerts/{alert_id}/dismiss", json={"reason": "Raced with a colleague"}).status_code == 409
+    assert refusal(client.post(f"/api/intake/alerts/{alert_id}/dismiss", json={"reason": "Raced with a colleague"})) == (409, "INTAKE_ALERT_CLOSED")
 
 
 def test_a_database_from_the_first_build_gains_the_claim_columns(tmp_path):
@@ -364,7 +391,7 @@ def test_a_database_from_the_first_build_gains_the_claim_columns(tmp_path):
 def test_rule_errors_answer_with_a_public_message_only(client, login_as):
     login_as("soc_manager")
     refused = client.post("/api/intake/integrations", json={"kind": "generic", "name": "Lab SIEM", "auth_mode": "hmac", "auto_case": {"script": "x"}})
-    assert refused.status_code == 422
+    assert refusal(refused) == (422, "INVALID_INTEGRATION")
     assert refused.json["error"]["message"] == "قواعد الإنشاء التلقائي تقبل الحد الأدنى للخطورة والمسؤول فقط"
 
 
@@ -402,10 +429,11 @@ def test_malformed_headers_reach_the_attempt_limit(app, client, integration):
     created = integration()
     body = _fixture("generic")
     for _ in range(3):
-        assert (
-            _post(client, created, body, {"X-SOCify-Timestamp": "²", "X-SOCify-Signature": "sha256=é", "Content-Type": "application/json"}).status_code == 401
+        assert refusal(_post(client, created, body, {"X-SOCify-Timestamp": "²", "X-SOCify-Signature": "sha256=é", "Content-Type": "application/json"})) == (
+            401,
+            "INTAKE_AUTHENTICATION_FAILED",
         )
-    assert _post(client, created, body, _signed(created["hmac_secret"], body)).status_code == 429
+    assert refusal(_post(client, created, body, _signed(created["hmac_secret"], body))) == (429, "INTAKE_RATE_LIMITED")
 
 
 def test_a_secret_the_key_cannot_open_answers_a_stable_refusal(client, database, integration, caplog):
@@ -442,7 +470,7 @@ def test_a_signed_batch_refused_as_invalid_leaves_its_signature_unused(client, d
     broken = b'{"alerts": []}'
     headers = _signed(created["hmac_secret"], broken)
     for _ in range(2):
-        assert _post(client, created, broken, headers).status_code == 422
+        assert refusal(_post(client, created, broken, headers)) == (422, "INVALID_INTAKE_PAYLOAD")
     assert database.execute("SELECT COUNT(*) FROM intake_replay").fetchone()[0] == 0
 
 
@@ -527,3 +555,109 @@ def test_queue_filters_read_ascii_digits_only(client, login_as):
     login_as("analyst")
     assert client.get("/api/intake/alerts?integration_id=²").json["error"]["code"] == "INVALID_INTAKE_FILTER"
     assert client.get("/api/intake/alerts?page=²").json["page"] == 1
+
+
+def test_a_signing_secret_is_rotated_and_the_old_one_stops_at_once(client, login_as, database, integration):
+    created = integration()
+    body = _fixture("generic")
+    login_as("soc_manager")
+    rotated = client.post(f"/api/intake/integrations/{created['item']['id']}/rotate-secret")
+    assert rotated.status_code == 200 and rotated.json["hmac_secret"] != created["hmac_secret"]
+    assert rotated.json["item"]["id"] == created["item"]["id"]
+    with client.session_transaction() as state:
+        state.clear()
+    assert refusal(_post(client, created, body, _signed(created["hmac_secret"], body))) == (401, "INTAKE_AUTHENTICATION_FAILED")
+    assert _post(client, created, body, _signed(rotated.json["hmac_secret"], body)).status_code == 202
+    assert (
+        database.execute("SELECT COUNT(*) FROM security_audit_logs WHERE action = 'rotate_secret' AND resource_type = 'intake_integration'").fetchone()[0] == 1
+    )
+    # A token integration has no signing secret: its API token is revoked and issued again instead.
+    token_mode = integration(auth_mode="token")
+    login_as("soc_manager")
+    refused = client.post(f"/api/intake/integrations/{token_mode['item']['id']}/rotate-secret")
+    assert refused.status_code == 409 and refused.json["error"]["code"] == "INTEGRATION_NOT_SIGNED"
+    login_as("analyst")
+    assert refusal(client.post(f"/api/intake/integrations/{created['item']['id']}/rotate-secret")) == (403, "PERMISSION_DENIED")
+
+
+def test_a_retired_integration_keeps_its_alerts_and_can_never_receive_or_be_switched_on(client, login_as, database, integration):
+    created = integration()
+    body = _fixture("generic")
+    assert _post(client, created, body, _signed(created["hmac_secret"], body)).status_code == 202
+    login_as("soc_manager")
+    retired = client.post(f"/api/intake/integrations/{created['item']['id']}/retire")
+    assert retired.status_code == 200 and retired.json["retired_at"] and retired.json["enabled"] is False
+    assert database.execute("SELECT hmac_secret_ciphertext FROM intake_integrations WHERE id = ?", (created["item"]["id"],)).fetchone()[0] is None
+    details = database.execute("SELECT details FROM security_audit_logs WHERE action = 'retire' AND resource_type = 'intake_integration'").fetchone()[0]
+    assert json.loads(details) == {"signing_key_erased": True}
+    assert client.get("/api/intake/alerts").json["total"] == 1
+    for path, payload in (
+        (f"/api/intake/integrations/{created['item']['id']}", {"enabled": True}),
+        (f"/api/intake/integrations/{created['item']['id']}/rotate-secret", None),
+        (f"/api/intake/integrations/{created['item']['id']}/retire", None),
+    ):
+        answer = client.patch(path, json=payload) if payload else client.post(path)
+        assert answer.status_code == 409 and answer.json["error"]["code"] == "INTEGRATION_RETIRED", path
+    with client.session_transaction() as state:
+        state.clear()
+    later = _fixture("generic").replace(b"edr-000123", b"edr-000124")
+    assert refusal(_post(client, created, later, _signed(created["hmac_secret"], later))) == (401, "INTAKE_AUTHENTICATION_FAILED")
+
+
+def _strict_json(text):
+    def refuse(token):
+        raise ValueError(token)
+
+    return json.loads(text, parse_constant=refuse)
+
+
+def test_a_batch_with_text_that_cannot_be_encoded_keeps_every_alert(client, database, integration, login_as):
+    created = integration()
+    # Written as a sender writes JSON: a string cut in the middle of an emoji leaves an escaped half of a surrogate pair.
+    body = (
+        b'{"alerts": ['
+        b'{"id": "cut-1", "title": "Login from \\ud83d", "severity": "high", "entities": {"users": ["svc\\udc00"]}},'
+        b'{"id": "plain-2", "title": "Plain alert", "severity": "low"},'
+        b'{"id": "key-3", "title": "Odd key", "severity": "low", "extra": {"k\\ud800": "v"}}'
+        b"]}"
+    )
+    accepted = _post(client, created, body, _signed(created["hmac_secret"], body))
+    assert accepted.status_code == 202, accepted.json
+    assert [item["status"] for item in accepted.json["items"]] == ["created", "created", "created"]
+    rows = {row["external_id"]: row for row in database.execute("SELECT * FROM intake_alerts")}
+    assert rows["cut-1"]["title"] == "Login from \ufffd"
+    assert json.loads(rows["cut-1"]["normalized"])["entities"]["users"] == ["svc\ufffd"]
+    # The original keeps the escapes as sent; an ordinary alert's original and digest are written as before.
+    escaped = json.dumps(json.loads(body)["alerts"][0], ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    assert rows["cut-1"]["raw_sha256"] == hashlib.sha256(escaped.encode()).hexdigest()
+    plain = json.dumps(json.loads(body)["alerts"][1], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert rows["plain-2"]["raw_sha256"] == hashlib.sha256(plain.encode()).hexdigest()
+    audit = json.loads(
+        database.execute("SELECT details FROM security_audit_logs WHERE action = 'ingest' AND resource_type = 'intake_integration'").fetchone()[0]
+    )
+    assert audit["created"] == 3 and audit["characters_replaced"] == 3
+    login_as("analyst")
+    detail = client.get(f"/api/intake/alerts/{rows['cut-1']['id']}")
+    assert detail.status_code == 200 and _strict_json(detail.get_data(as_text=True))["raw"]["title"] == "Login from \ud83d"
+
+
+@pytest.mark.parametrize("token", [b"NaN", b"Infinity", b"-Infinity"])
+def test_a_batch_with_a_number_json_does_not_have_is_refused_whole(client, database, integration, token):
+    created = integration()
+    body = b'{"alerts": [{"id": "n-1", "title": "Score", "severity": "high", "score": ' + token + b"}]}"
+    refused = _post(client, created, body, _signed(created["hmac_secret"], body))
+    assert refused.status_code == 400 and refused.json["error"]["code"] == "INVALID_INTAKE_PAYLOAD"
+    assert database.execute("SELECT COUNT(*) FROM intake_alerts").fetchone()[0] == 0
+
+
+def test_an_alert_stored_with_nan_by_an_earlier_version_still_opens(client, database, integration, login_as):
+    from socify.security import encrypt_secret
+
+    created = integration()
+    alert_id = _receive(client, created, "generic")
+    with client.application.app_context():
+        database.execute("UPDATE intake_alerts SET raw_ciphertext = ? WHERE id = ?", (encrypt_secret('{"id":"x","score":NaN}'), alert_id))
+    database.commit()
+    login_as("analyst")
+    detail = client.get(f"/api/intake/alerts/{alert_id}")
+    assert detail.status_code == 200 and _strict_json(detail.get_data(as_text=True))["raw"] == {"id": "x", "score": "NaN"}

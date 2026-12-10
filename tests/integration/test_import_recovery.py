@@ -32,6 +32,10 @@ def test_import_recovers_from_committed_chunk_without_duplicate_effects(autopsy_
         checkpoint = get_db().execute("SELECT status, checkpoint, accepted FROM ingestion_jobs WHERE id = ?", (job_id,)).fetchone()
         assert tuple(checkpoint) == ("processing", 100, 100)
         assert get_db().execute("SELECT COUNT(*) FROM security_events WHERE import_job_id = ?", (job_id,)).fetchone()[0] == 100
+        # The request that ran it held a lease of its own; a start-up sweeps the job only once that lease has run out.
+        ensure_schema(get_db())
+        assert get_db().execute("SELECT status FROM ingestion_jobs WHERE id = ?", (job_id,)).fetchone()[0] == "processing"
+        get_db().execute("UPDATE ingestion_jobs SET lease_expires_at = '2000-01-01T00:00:00Z' WHERE id = ?", (job_id,))
         ensure_schema(get_db())
         assert get_db().execute("SELECT status FROM ingestion_jobs WHERE id = ?", (job_id,)).fetchone()[0] == "interrupted"
         monkeypatch.setattr(ingestion, "ingest_event", original)

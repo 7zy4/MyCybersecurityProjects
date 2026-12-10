@@ -29,6 +29,33 @@ def require_secure_transport(app: "Flask") -> None:
     )
 
 
+def log_startup_notices(app: "Flask") -> None:
+    """Settings that leave a gap the operator should know about, said once as the web service starts. Called by the WSGI
+    entry point (app.py) only, like require_secure_transport: the workers serve no sign-in and run no containment
+    decision."""
+    logger = logging.getLogger("socify")
+    if app.config["ENV_NAME"] == "production" and not app.config.get("REQUIRE_MFA_FOR_MANAGERS"):
+        logger.warning(
+            "SOCIFY_REQUIRE_MFA_FOR_MANAGERS is off: managers and administrators may work without MFA, so one password opens every "
+            "management action; docs/security-guide.md recommends turning it on"
+        )
+    unbound = sorted(name for name, entry in (app.config.get("CONTAINMENT_CONNECTORS") or {}).items() if entry.get("teams") is None)
+    if not unbound:
+        return
+    from .containment import active_team_count
+
+    with app.app_context():
+        teams = active_team_count()
+    if teams > 1:
+        logger.warning(
+            "SOCIFY_CONTAINMENT_CONNECTORS: %s bound to no team, so no team is offered %s while the server has %s active teams; "
+            "end each entry with @<team id> (several joined with +)",
+            ", ".join(unbound),
+            "it" if len(unbound) == 1 else "them",
+            teams,
+        )
+
+
 def create_app(test_config: dict[str, Any] | None = None) -> "Flask":
     from flask import Flask, g, request
     from werkzeug.middleware.proxy_fix import ProxyFix
@@ -163,10 +190,13 @@ def create_app(test_config: dict[str, Any] | None = None) -> "Flask":
         request.environ["socify.correlation_id"] = correlation_id()
         if any(type(value) is int and not 1 <= value <= 9223372036854775807 for value in (request.view_args or {}).values()):
             return error_response("INVALID_IDENTIFIER", "معرف المورد خارج النطاق المسموح", 404)
+        from .account_policy import restricted_session_refusal
         from .autopsy_pipeline import guard_batch_scope
         from .autopsy_workspace import guard_workspace
 
-        return guard_workspace() or guard_batch_scope()
+        # A session held by the account policy (a temporary password, MFA a manager still lacks) first, so no route,
+        # case route or not, is reached before it is settled.
+        return restricted_session_refusal() or guard_workspace() or guard_batch_scope()
 
     register_response_policy(app)
     register_static_fingerprints(app)

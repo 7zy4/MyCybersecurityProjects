@@ -40,8 +40,9 @@ def test_metrics_are_well_formed_counts_with_the_token_and_no_sign_in(client, me
 
 
 def test_stored_text_never_becomes_a_label(autopsy_case, client, database, metrics_token):
+    # The test configuration runs imports inside the request (IMPORT_INLINE_EXECUTION): the job is created finished.
     queued = client.post(f"/api/cases/{autopsy_case}/imports", json={"filename": "metrics.jsonl", "content": '{"title":"metrics probe"}\n'})
-    assert queued.status_code in {201, 202}
+    assert queued.status_code == 201, queued.json
     database.execute("UPDATE ingestion_jobs SET status = ? WHERE id = ?", ('state"} 1\nsocify_injected 9 #', queued.json["id"]))
     text = _metrics(client, metrics_token)
     assert "socify_injected" not in text and "metrics.jsonl" not in text and "metrics probe" not in text
@@ -51,11 +52,17 @@ def test_stored_text_never_becomes_a_label(autopsy_case, client, database, metri
 
 def test_metrics_are_refused_by_the_ingress():
     config = (Path(__file__).parents[2] / "deploy" / "nginx.conf").read_text(encoding="utf-8")
-    block = re.search(r"location \^~ /health/metrics \{([^}]*)\}", config)
+    block = re.search(r"location \^~ /health/metrics \{(.*?)\n        \}", config, flags=re.S)
     assert block and block.start() < config.index("location / {")
     body = block.group(1)
-    assert "return 404;" in body and "proxy_pass" not in body
-    # NGINX writes this response itself, so it must carry the headers the application would have set.
+    assert "proxy_pass" not in body
+    # The application's own answer to an API path it does not have, never NGINX's HTML page: a bodiless return of an
+    # error status sends that page whatever default_type says.
+    assert "default_type application/json;" in body
+    assert """return 404 '{"error":{"code":"NOT_FOUND","message":"المورد المطلوب غير موجود"}}';""" in body
+    errors = (Path(__file__).parents[2] / "socify" / "errors.py").read_text(encoding="utf-8")
+    assert 'error_response("NOT_FOUND", "المورد المطلوب غير موجود", 404)' in errors
+    # NGINX writes this response itself, so it carries the headers every ingress answer carries.
     for header in ("X-Content-Type-Options nosniff", "Content-Security-Policy", "Permissions-Policy", "Cache-Control no-store"):
         assert f"add_header {header}" in body and "always;" in body, header
 

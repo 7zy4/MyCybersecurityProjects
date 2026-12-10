@@ -4,7 +4,8 @@ import pytest
 
 from socify.ingestion import _detect_format, _record_from_mapping, _structured_records, _zeek_records, parse_records
 from socify.network_insights import summarize_connections
-from socify.telemetry import number, osquery_rows, profile
+from socify.telemetry import MAX_OSQUERY_CONTEXT_BYTES, MAX_OSQUERY_EXPANDED_CONTEXT_BYTES, number, osquery_rows, profile
+from socify.validation import ValidationError
 
 
 def zeek(index=0, **extra):
@@ -76,7 +77,7 @@ def test_numeric_missing_values_are_not_zero():
 
 @pytest.mark.parametrize("extra", [{"uid": "x" * 257}, {"proto": "x" * 33}, {"query": "x" * 513}, {"server_name": []}])
 def test_network_grouping_fields_have_explicit_bounds(extra):
-    with pytest.raises(ValueError, match="telemetry field"):
+    with pytest.raises(ValueError, match="^حقل في سجل المستشعر غير صالح أو أطول من المسموح$"):
         profile(zeek(**extra))
 
 
@@ -135,6 +136,48 @@ def test_invalid_osquery_shapes_fail(body):
         osquery_rows({"name": "q", "hostIdentifier": "h", **body})
 
 
+def _with_context_of(size, rows):
+    """An osquery snapshot whose context (everything but its rows) serializes to exactly ``size`` bytes."""
+    context = {"name": "pack/fleet/processes", "hostIdentifier": "station-9", "decorations": {"note": ""}}
+    context["decorations"]["note"] = "x" * (size - len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode()))
+    return {**context, "snapshot": rows}
+
+
+def test_an_osquery_context_over_its_bound_is_refused_even_on_one_row():
+    # The refusal names the bound in words; it reads the constant, so the two cannot drift apart.
+    with pytest.raises(ValidationError, match=f"^سياق نتيجة osquery يتجاوز {MAX_OSQUERY_CONTEXT_BYTES // 1024} KiB$"):
+        osquery_rows(_with_context_of(MAX_OSQUERY_CONTEXT_BYTES + 1, [{"pid": "1"}]))
+    [(row, pointer)] = osquery_rows(_with_context_of(MAX_OSQUERY_CONTEXT_BYTES, [{"pid": "1"}]))
+    assert pointer == "snapshot/0" and row["hostIdentifier"] == "station-9"
+
+
+def test_a_large_context_repeated_on_many_rows_is_refused_before_any_row_is_built():
+    rows = [{"pid": str(index)} for index in range(2000)]
+    record = _with_context_of(10 * 1024, rows)
+    assert 10 * 1024 * len(rows) > MAX_OSQUERY_EXPANDED_CONTEXT_BYTES
+    with pytest.raises(ValidationError, match=f"^سياق نتيجة osquery مكررًا على كل صف يتجاوز {MAX_OSQUERY_EXPANDED_CONTEXT_BYTES // (1024 * 1024)} MiB$"):
+        osquery_rows(record)
+    # The same context on fewer rows stays within the bound and is kept on each of them.
+    assert len(osquery_rows(_with_context_of(10 * 1024, rows[:1500]))) == 1500
+
+
+def test_real_osquery_context_is_kept_on_every_row_of_a_large_snapshot():
+    context = {
+        "name": "pack/it-hygiene/processes",
+        "hostIdentifier": "station-9",
+        "calendarTime": "Mon Nov 30 08:00:00 2026 UTC",
+        "unixTime": 1795939200,
+        "epoch": 0,
+        "counter": 3,
+        "numerics": False,
+        "decorations": {"hostname": "station-9.corp.example", "username": "fleet", "os_version": "Ubuntu 24.04"},
+    }
+    snapshot = [{"pid": str(pid), "name": f"worker-{pid}", "path": f"/usr/lib/worker-{pid}"} for pid in range(10000)]
+    rows = osquery_rows({**context, "action": "snapshot", "snapshot": snapshot})
+    assert len(rows) == 10000
+    assert all({key: row[key] for key in context} == context and row["action"] == "snapshot" for row, _ in rows)
+
+
 def test_native_jsonl_log_autodetection_and_observed_times(app):
     body = "\n".join(json.dumps(zeek(index)) for index in range(2)).encode()
     with app.app_context():
@@ -145,6 +188,15 @@ def test_native_jsonl_log_autodetection_and_observed_times(app):
     assert all(row["normalized_fields"]["event_time_known"] for row in rows)
 
 
+def test_a_jsonl_file_that_opens_with_a_blank_line_is_read_as_json_lines(app):
+    body = b"\n\r\n" + "\n".join(json.dumps(zeek(index)) for index in range(2)).encode()
+    with app.app_context():
+        assert _detect_format("conn.log", body) == "jsonl"
+        kind, stream = parse_records("conn.log", body, None, "sensor", {"source_timezone": "UTC"})
+        rows = list(stream)
+    assert kind == "jsonl" and len(rows) == 2 and not any("__parse_error" in row for row in rows)
+
+
 def test_zeek_tsv_header_types_and_escapes(app):
     body = "#separator \\x09\n#fields\tts\tuid\tid.orig_h\tid.resp_h\tid.resp_p\torig_bytes\tlocal_orig\tservice\n#types\ttime\tstring\taddr\taddr\tport\tcount\tbool\tstring\n1790000000\tC1\t10.0.0.2\t203.0.113.9\t443\t0\tT\tssl\\x20tls\n"
     with app.app_context():
@@ -153,12 +205,56 @@ def test_zeek_tsv_header_types_and_escapes(app):
     assert kind == "zeek_tsv" and rows[0]["raw_payload"]["service"] == "ssl tls"
     assert rows[0]["raw_payload"]["local_orig"] is True
     assert rows[0]["provenance"]["row"] == 4 and rows[0]["normalized_fields"]["bytes_sent"] == 0
+    # The title is a sentence, as the other importers write theirs.
+    assert rows[0]["title"] == "Connection from 10.0.0.2 to 203.0.113.9"
 
 
-@pytest.mark.parametrize("body", ["#separator xx\n", "#fields\ta\ta\n", "a\tb", "#fields\ta\n#types\tbool\nX\n"])
+def suricata(event_type, **sections):
+    return {"flow_id": 7, "src_ip": "10.0.0.2", "dest_ip": "203.0.113.9", "event_type": event_type, "proto": "TCP", **sections}
+
+
+def osquery(**extra):
+    return {"hostIdentifier": "host-1", "name": "processes", "columns": {"pid": "12", "name": "sh"}, **extra}
+
+
+@pytest.mark.parametrize(
+    ("record", "title"),
+    [
+        (zeek(0), "TCP connection from 10.0.0.2 to 203.0.113.9"),
+        (zeek(0, proto=None), "Connection from 10.0.0.2 to 203.0.113.9"),
+        ({"uid": "D1", "id.orig_h": "10.0.0.2", "id.resp_h": "10.0.0.1", "query": "example.test"}, "DNS query from 10.0.0.2 to 10.0.0.1"),
+        ({"uid": "H", "id.orig_h": "10.0.0.2", "id.resp_h": "203.0.113.1", "method": "GET"}, "HTTP request from 10.0.0.2 to 203.0.113.1"),
+        ({"uid": "T", "id.orig_h": "10.0.0.2", "id.resp_h": "203.0.113.1", "server_name": "site.test"}, "TLS session from 10.0.0.2 to 203.0.113.1"),
+        ({"uid": "X", "id.orig_h": "10.0.0.2", "id.resp_h": "203.0.113.1"}, "Zeek record from 10.0.0.2 to 203.0.113.1"),
+        (suricata("flow"), "TCP connection from 10.0.0.2 to 203.0.113.9"),
+        (suricata("tls", tls={"sni": "site.test"}), "TLS session from 10.0.0.2 to 203.0.113.9"),
+        (suricata("fileinfo"), "Suricata fileinfo record from 10.0.0.2 to 203.0.113.9"),
+        (suricata("alert", alert={"signature": "ET POLICY Example", "severity": 2}), "ET POLICY Example"),
+        (osquery(action="added"), "Row added to osquery query processes"),
+        (osquery(action="removed"), "Row removed from osquery query processes"),
+        (osquery(action="snapshot"), "Snapshot of osquery query processes"),
+        (osquery(action="unchanged"), "No change in osquery query processes"),
+        (osquery(), "Result of osquery query processes"),
+        (osquery(action=["added"]), "Result of osquery query processes"),
+    ],
+)
+def test_sensor_record_titles_are_sentences_never_parts_joined_with_a_bar(record, title):
+    """A title with " | " showed on the timeline as one run, where an address could change places with Arabic words."""
+    assert profile(record)["title"] == title
+
+
+@pytest.mark.parametrize("body", ["#separator xx\n", "#fields\ta\ta\n", "a\tb", "#fields\ta\tb\n#types\tcount\tbool\n1\n"])
 def test_malformed_zeek_headers_fail(body):
     with pytest.raises(ValueError):
         list(_zeek_records(body, "sensor", "digest"))
+
+
+def test_a_zeek_value_its_type_refuses_rejects_that_row_alone_at_its_line():
+    body = "#fields\tts\tbytes\tlocal\n#types\ttime\tcount\tbool\n1790000000\tmany\tT\n1790000001\t5\tX\n1790000002\t7\tF\n"
+    rows = list(_zeek_records(body, "sensor", "digest"))
+    assert [row.get("__parse_error") for row in rows] == ["قيمة رقمية في Zeek غير صالحة", "قيمة منطقية في Zeek غير صالحة؛ المقبول T أو F", None]
+    assert [row["provenance"]["row"] for row in rows] == [3, 4, 5]
+    assert rows[2]["raw_payload"]["bytes"] == 7
 
 
 def connections(stamps=None):
@@ -230,3 +326,45 @@ def test_connection_time_bounds_use_instants_not_lexical_precision():
     result = summarize_connections(events)[0]
     assert result["connection_count"] == 2
     assert result["first_seen"] == events[0]["event_time"] and result["last_seen"] == events[1]["event_time"]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"hostIdentifier": "host-1", "name": "processes", "action": "added", "unixTime": "1790000000", "columns": {"name": "sh"}},
+        {"ts": "1790000000.250000", "uid": "C9", "id.orig_h": "10.0.0.2", "id.resp_h": "203.0.113.1", "proto": "tcp"},
+    ],
+)
+def test_a_unix_time_written_as_text_is_read_as_the_moment_it_names(app, record):
+    with app.app_context():
+        parsed = _record_from_mapping(record, 1, "sensor-west", "hash")
+    assert parsed["event_time"].startswith("2026-09-21T")
+
+
+@pytest.mark.parametrize("value", ["abc", "12abc", "1e", object()])
+def test_a_sensor_number_that_is_not_one_is_refused_in_the_sensor_sentence(value):
+    with pytest.raises(ValidationError) as refused:
+        number(value)
+    assert refused.value.public_message == "حقل رقمي في سجل المستشعر غير صالح"
+
+
+DIGEST = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"
+
+
+@pytest.mark.parametrize(
+    ("value", "digest", "graph"),
+    [
+        (DIGEST, DIGEST.lower(), DIGEST),
+        (f"SHA256={DIGEST}", DIGEST.lower(), DIGEST.lower()),
+        (f"MD5=098F6BCD4621D373CADE4E832627B4F6,SHA256={DIGEST},IMPHASH=00000000000000000000000000000000", DIGEST.lower(), DIGEST.lower()),
+        ("sha1=A94A8FE5CCB19BA61C4C0873D391E987982FBBD3", None, None),
+        (f"SHA256={DIGEST[:-1]}", None, None),
+        ("not a hash", None, "not a hash"),
+        (None, None, None),
+    ],
+)
+def test_a_file_hash_names_its_sha256_digest_bare_or_from_a_labelled_list(value, digest, graph):
+    from socify.telemetry import event_file_hash, sha256_from_hashes
+
+    assert sha256_from_hashes(value) == digest
+    assert event_file_hash(value) == graph

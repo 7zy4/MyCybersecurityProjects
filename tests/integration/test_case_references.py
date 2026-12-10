@@ -8,19 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from scripts.bootstrap_team import create_manager
 from socify.db import connect_path
 from socify.migrations import MIGRATIONS
 from socify.schema import case_reference_rebuild_needed, ensure_schema
 from socify.timeutils import utc_now
-from tests.conftest import issue_session
+from tests.conftest import create_team, issue_session
 
 PASSWORD = "A-long-unique-pass-2026!"  # noqa: S105  # pragma: allowlist secret - synthetic test credential
 CASE = {"title": "Phishing triage", "reason": "alert_review", "objective": "Establish impact from retained evidence"}
 
 
 def _team_client(app, email, team):
-    manager = create_manager(app, email, "Team Lead", team, PASSWORD)
+    manager = create_team(app, email, "Team Lead", team, PASSWORD)
     connection = sqlite3.connect(str(app.config["DATABASE"]))
     try:
         workspace = connection.execute("SELECT workspace_id FROM users WHERE id = ?", (manager,)).fetchone()[0]

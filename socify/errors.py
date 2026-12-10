@@ -3,7 +3,7 @@
 from flask import Flask, render_template, request
 from flask_wtf.csrf import CSRFError, generate_csrf
 
-from .request_limits import NumericInputError, StructureLimitError
+from .request_limits import NumericInputError, StructureLimitError, TextEncodingError
 from .security import correlation_id, error_response
 
 
@@ -47,7 +47,9 @@ def register_error_handlers(app: Flask) -> None:
             return render_template(
                 template,
                 csrf_token=generate_csrf(),
-                csrf_error=f"{message} الرمز يُنشأ تلقائيًا ولا تحتاج إلى إدخاله.",
+                # The sentence alone: the template adds the fixed reassurance after it, and the interface translates each
+                # from its catalogue, so the English page never shows this notice in Arabic.
+                csrf_error=message,
                 csrf_reason=reason,
                 csrf_correlation_id=identifier,
             ), 400
@@ -80,7 +82,15 @@ def register_error_handlers(app: Flask) -> None:
     def numeric_input_invalid(_: Exception):
         return error_response("NUMERIC_INPUT_OUT_OF_RANGE", "استخدم أعدادًا منتهية ومعرفات ضمن نطاق الأعداد الصحيحة المسموح", 422)
 
+    @app.errorhandler(TextEncodingError)
+    @app.errorhandler(UnicodeEncodeError)
+    def text_not_encodable(error: Exception):
+        # A JSON body refused by the structure check, or text from a body parsed elsewhere (an uploaded file) that the
+        # database could not encode: the client's text, not a server fault, so a 422 rather than the 500 below.
+        app.logger.warning("request_refused correlation_id=%s error_type=%s", correlation_id(), type(error).__name__)
+        return error_response("INVALID_TEXT_ENCODING", "النص يحتوي محارف لا يقبلها الترميز؛ أعد إدخاله", 422)
+
     @app.errorhandler(500)
     def internal_error(error: Exception):
         app.logger.error("request_failed correlation_id=%s error_type=%s", correlation_id(), type(error).__name__)
-        return error_response("INTERNAL_ERROR", "تعذر إكمال الطلب. استخدم معرف الارتباط عند التواصل مع المسؤول", 500)
+        return error_response("INTERNAL_ERROR", "تعذر إكمال الطلب. استخدم معرف الارتباط عند التواصل مع مسؤول الخادم", 500)

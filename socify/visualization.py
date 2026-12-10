@@ -5,9 +5,10 @@ from typing import Any
 from flask import request
 
 from .case_titles import localized_case_title
+from .chronology_time import sql_utc_key, utc_key
 from .db import get_db
 from .security import workspace_id
-from .timeutils import iso_timestamp
+from .telemetry import event_file_hash
 from .validation import ValidationError
 
 
@@ -26,12 +27,14 @@ def _filters(case_id: int) -> tuple[str, list[object]]:
         parameters.append(severity)
     start = request.args.get("start")
     end = request.args.get("end")
+    # Compared on the key the ordering uses: a stored time leaves out a zero fraction, so as text a whole second sorts
+    # after every fraction of it and events within a second of a bound would fall on the wrong side.
     if start:
-        clauses.append("e.event_time >= ?")
-        parameters.append(iso_timestamp(start))
+        clauses.append(f"{sql_utc_key('e.event_time')} >= ?")
+        parameters.append(utc_key(start))
     if end:
-        clauses.append("e.event_time <= ?")
-        parameters.append(iso_timestamp(end))
+        clauses.append(f"{sql_utc_key('e.event_time')} <= ?")
+        parameters.append(utc_key(end))
     return " AND ".join(clauses), parameters
 
 
@@ -67,7 +70,11 @@ def _edge(
 
 def build_graph(limit: int, case_id: int) -> dict[str, Any]:
     where, parameters = _filters(case_id)
-    rows = get_db().execute(f"SELECT e.* FROM security_events e WHERE {where} ORDER BY e.event_time DESC, e.id DESC LIMIT ?", (*parameters, limit)).fetchall()
+    rows = (
+        get_db()
+        .execute(f"SELECT e.* FROM security_events e WHERE {where} ORDER BY {sql_utc_key('e.event_time')} DESC, e.id DESC LIMIT ?", (*parameters, limit))
+        .fetchall()
+    )
     nodes: OrderedDict[str, dict[str, Any]] = OrderedDict()
     edges: OrderedDict[str, dict[str, Any]] = OrderedDict()
     for event in rows:
@@ -85,7 +92,7 @@ def build_graph(limit: int, case_id: int) -> dict[str, Any]:
             ("username", "User", event["username"], "related_to"),
             ("hostname", "Host", event["hostname"], "observed_on"),
             ("process_name", "Process", event["process_name"], "executed"),
-            ("file_hash", "FileHash", event["file_hash"], "related_to"),
+            ("file_hash", "FileHash", event_file_hash(event["file_hash"]), "related_to"),
         ]
         for field, node_type, value, relation in relationships:
             if not value:

@@ -1,5 +1,8 @@
 "use strict";
 
+// The static checks counted in a report's automatic summary, beside its logs and alerts.
+const SCAN_FORMS = { one: "فحص واحد", two: "فحصان", few: "{0} فحوص", many: "{0} فحصًا", other: "{0} فحص" };
+
 let autopsyReportTimer = null;
 const autopsyReportProfiles = new Map();
 const autopsyReportViews = new Map();
@@ -46,6 +49,7 @@ const autopsyReportLabels = {
   id: SOCifyLocale.text("المعرف"),
   created_at: SOCifyLocale.text("وقت الإنشاء"),
   created_by: SOCifyLocale.text("معرف المؤلف"),
+  updated_by: SOCifyLocale.text("معرف آخر محرر"),
   created_by_name: SOCifyLocale.language === "ar" ? "المؤلف" : "Author",
   updated_by_name: SOCifyLocale.language === "ar" ? "آخر محرر" : "Last editor",
   updated_at: SOCifyLocale.text("آخر تعديل"),
@@ -84,7 +88,7 @@ const autopsyReportLabels = {
   head_sha256: SOCifyLocale.text("بصمة رأس سلسلة الحيازة"),
   basis: SOCifyLocale.text("أساس حساب القياسات وحدودها"),
   integrity_valid: SOCifyLocale.text("سلامة سلسلة الحيازة"),
-  normalized_logs: SOCifyLocale.text("السجلات المطبعّة"),
+  normalized_logs: SOCifyLocale.text("السجلات المطبَّعة"),
   status_at_preparation: SOCifyLocale.text("حالة القضية عند إعداد النسخة"),
   closed_at: SOCifyLocale.text("وقت الإغلاق"),
   legal_hold: SOCifyLocale.text("الحجز القانوني"),
@@ -106,6 +110,7 @@ const autopsyReportLabels = {
   currency: SOCifyLocale.text("العملة"),
   impact: SOCifyLocale.text("وصف الأثر"),
   clock_started_at: SOCifyLocale.text("بدء العد"),
+  clock_basis: SOCifyLocale.text("أساس بدء العد"),
   controls: SOCifyLocale.text("الضوابط المتأثرة"),
   step: SOCifyLocale.text("الخطوة"),
   due_at: SOCifyLocale.text("الموعد"),
@@ -142,6 +147,7 @@ function autopsyReportValue(key, value) {
   if (["regulator", "step", "reason"].includes(key) || (key === "status" && window.SOCifyCompliance?.label("status", value))) return window.SOCifyCompliance?.label(key, value) || null;
   if (["action", "state", "target_type"].includes(key)) return window.SOCifyContainment?.label(key, value) || null;
   if (key === "value") return window.SOCifyCompliance?.label("value", value) || null;
+  if (key === "clock_basis") return { recorded: SOCifyLocale.text("مسجّل"), case_created: SOCifyLocale.text("مفترض من وقت إنشاء القضية") }[value] || null;
   return null;
 }
 
@@ -178,20 +184,22 @@ function autopsyReportPreview(value, depth = 0, fieldKey = "", view = null, path
       if (identity) source = item.payload;
     }
     if (!identity && item && typeof item === "object" && item.id !== null && item.id !== undefined && item.id !== "") identity = "id";
-    return [identity ? `${autopsyReportFieldLabel(identity)}: ${source[identity]}` : `${SOCifyLocale.text("العنصر")} ${index + 1}`, item];
+    return [identity ? { label: autopsyReportFieldLabel(identity), value: source[identity] } : `${SOCifyLocale.text("العنصر")} ${index + 1}`, item];
   }) : Object.entries(value).filter(([key]) => !["schema", "revision", "version", "source_version", "parser_version"].includes(key)
     && !(recordContext === "record" && ["id", "kind", "created_by", "updated_by"].includes(key)))).filter(([, item]) => autopsyReportHasContent(item));
   if (!entries.length) return node("p", { text: SOCifyLocale.text("لا توجد عناصر مسجلة") });
   const body = node("dl", { class: "report-data" });
   for (const [index, [key, item]] of entries.slice(0, 100).entries()) {
     const label = Array.isArray(value) ? key : autopsyReportFieldLabel(key);
-    body.append(node("dt", { text: label }));
+    // An entry named by its own title or file name: the label in the interface's words, the name isolated in its own
+    // direction, so "report.pdf" or an Arabic title in the English interface keeps its order.
+    body.append(typeof label === "object" ? node("dt", {}, [label.label, ": ", node("bdi", { "data-user-content": "true", text: String(label.value) })]) : node("dt", { text: label }));
     const detail = node("dd");
     if (item !== null && typeof item === "object") {
       const entryPath = [...path, index], identity = JSON.stringify(entryPath);
       const childRecordContext = fieldKey === "records" ? "records" : Array.isArray(value) && recordContext === "records" ? "record" : "";
       const expand = node("details", { open: view?.has(identity) || false }, node("summary", { text: Array.isArray(item) ? SOCifyLocale.template`عناصر مسجلة: ${item.length}` : SOCifyLocale.text("عرض التفاصيل") }));
-      const populate = () => { if (expand.open && expand.children.length === 1) expand.append(autopsyReportPreview(item, depth + 1, key, view, entryPath, childRecordContext)); };
+      const populate = () => { if (expand.open && expand.children.length === 1) expand.append(autopsyReportPreview(item, depth + 1, typeof key === "object" ? `${key.label}: ${key.value}` : key, view, entryPath, childRecordContext)); };
       expand.addEventListener("toggle", () => { if (view && expand.isConnected) { if (expand.open) view.add(identity); else view.delete(identity); } populate(); });
       populate();
       detail.append(expand);
@@ -202,9 +210,14 @@ function autopsyReportPreview(value, depth = 0, fieldKey = "", view = null, path
   return body;
 }
 
+// A quick report label is "Arabic (English)": the half for the interface's language. A question's number («1. ») belongs
+// to both halves, so the English one keeps it ("1. Incident classification"), as the print page and the report show it.
 function autopsyQuickChoiceLabel(value) {
   const parts = String(value).match(/^(.*)\s+\(([^()]*)\)$/u);
-  return parts ? (SOCifyLocale.language === "ar" ? parts[1] : parts[2]) : SOCifyLocale.text(value);
+  if (!parts) return SOCifyLocale.text(value);
+  if (SOCifyLocale.language === "ar") return parts[1];
+  const number = parts[1].match(/^\d+\.\s/u)?.[0] || "";
+  return `${number}${parts[2]}`;
 }
 
 function autopsyQuickReportLabel(value) {
@@ -242,9 +255,9 @@ async function autopsyQuickDropdownReportPanel(caseId) {
 
   const sum = data.auto_summary;
   grid.append(node("p", { class: "span-2" }, metaLine([
-    SOCifyLocale.template`${sum.logs_count} سجل`,
-    SOCifyLocale.template`${sum.alerts_count} تنبيه`,
-    SOCifyLocale.template`${sum.static_triage_items.length} فحص`,
+    countText(sum.logs_count, LOG_FORMS),
+    countText(sum.alerts_count, ALERT_FORMS),
+    countText(sum.static_triage_items.length, SCAN_FORMS),
   ], "")));
 
   for (const q of data.questions) {
@@ -284,6 +297,7 @@ async function autopsyQuickDropdownReportPanel(caseId) {
   printLink.rel = "noopener";
 
   const actions = node("div", { class: "action-row span-2" }, data.report ? [printLink] : []);
+  let escalateHint = null;
   if (autopsy.current.can_update && autopsy.current.status !== "closed") {
     const saveBtn = node("button", { type: "submit", class: "button ghost", text: SOCifyLocale.text("حفظ إجابات التقرير") });
     const escalateBtn = button(SOCifyLocale.text("حفظ وتصعيد مباشر للمدير"), async () => {
@@ -299,10 +313,12 @@ async function autopsyQuickDropdownReportPanel(caseId) {
         escalateBtn.disabled = false;
       }
     }, "primary");
-    escalateBtn.title = SOCifyLocale.text("يحفظ الإجابات ويرسل التقرير السريع إلى مدير الأمن السيبراني ليقرر: اعتماد أو استكمال أو إغلاق");
+    // What escalating does is written under the buttons, readable without a mouse, and tied to the button.
+    escalateHint = node("p", { class: "field-hint span-2", id: uniqueId("escalate-hint"), text: SOCifyLocale.text("يحفظ الإجابات ويرسل التقرير السريع إلى مدير الأمن السيبراني ليقرر: اعتماد أو استكمال أو إغلاق") });
+    escalateBtn.setAttribute("aria-describedby", escalateHint.id);
     actions.prepend(saveBtn, escalateBtn);
   }
-  grid.append(actions, statusNotice);
+  grid.append(...[actions, escalateHint, statusNotice].filter(Boolean));
 
   onSubmit(grid, async (event) => {
     event.preventDefault();
@@ -333,26 +349,33 @@ async function autopsyQuickDropdownReportPanel(caseId) {
     ]))));
     container.append(requirements);
   }
-  if (data.can_acknowledge_as_manager && data.report) {
+  // A manager decides a report once it reaches them: escalated, or reviewed and decided again. A draft or a closed
+  // report takes no decision (the server refuses a draft), so its form is not offered.
+  if (data.can_acknowledge_as_manager && ["escalated", "acknowledged"].includes(data.report?.status)) {
     const decSelect = node("select", { name: "decision" }, [
-      ["approved", SOCifyLocale.text("اعتماد التقرير والإجراءات (Approved)")],
-      ["needs_followup", SOCifyLocale.text("طلب استكمال تحقيق إضافي (Needs Follow-up)")],
+      ["approved", SOCifyLocale.text("اعتماد التقرير والإجراءات")],
+      ["needs_followup", SOCifyLocale.text("طلب استكمال تحقيق إضافي")],
       ...(data.closure?.can_close ? [["closed", SOCifyLocale.text("اعتماد وإغلاق القضية")]] : []),
     ].map(([v, l]) => node("option", { value: v, selected: v === (data.report.manager_decision || "approved"), text: l })));
     const mgrComment = node("input", { name: "comment", maxlength: 500, value: data.report.manager_comment || "", placeholder: SOCifyLocale.text("توجيه أو تعليق مدير الأمن السيبراني…") });
+    // A refused decision is said in this form, beside the button that sent it, not in the answers form above.
+    const decisionError = node("p", { class: "notice", role: "alert", hidden: true });
     const mgrForm = node("form", { class: "filter-row" }, [
       field(SOCifyLocale.text("قرار مدير الأمن السيبراني"), decSelect),
       field(SOCifyLocale.text("تعليق المدير"), mgrComment),
       node("button", { type: "submit", class: "button primary", text: SOCifyLocale.text("اعتماد قرار المدير") }),
+      decisionError,
     ]);
     onSubmit(mgrForm, async (event) => {
       event.preventDefault();
+      decisionError.hidden = true;
       try {
         await api(`/api/cases/${caseId}/quick-report/acknowledge`, { method: "POST", body: { decision: decSelect.value, comment: mgrComment.value.trim(), case_version: data.case_version } });
         SOCifyDrafts.saved(mgrForm);
         await autopsyCase(caseId);
       } catch (error) {
-        statusNotice.replaceChildren(node("p", { class: "notice", role: "alert", text: error.message }));
+        decisionError.textContent = error.message;
+        decisionError.hidden = false;
         if (error.code === "CASE_CLOSURE_INCOMPLETE") {
           const requirements = container.querySelector(".closure-requirements");
           if (requirements) { requirements.open = true; requirements.scrollIntoView({ block: "center" }); }
@@ -397,9 +420,10 @@ window.SOCifyAutopsy.reports = async (caseId) => {
   body.append(node("div", { class: "report-create-options" }, [field(SOCifyLocale.text("سياسة مشاركة التقرير"), choice.control), field(SOCifyLocale.text("نوع التقرير"), template), field(SOCifyLocale.text("لغة التقرير"), language)]), node("p", { class: "field-hint", text: SOCifyLocale.text("التقارير التنظيمية تُعد من التقرير الكامل وتقرأ بيانات تبويب الامتثال.") }), create, button(SOCifyLocale.text("تحديث حالة التقارير"), () => autopsyCase(caseId).catch(handleError)), createError);
   let pending = false;
   const reportStates = new Map();
-  if (current.archived_reports?.length) body.append(panel(SOCifyLocale.text("أرشيف التقارير"), table([{ label: SOCifyLocale.text("الإصدار"), value: "revision" }, { label: SOCifyLocale.text("الصيغة"), value: "format" }, { label: SOCifyLocale.text("البصمة"), value: "sha256" }, { label: SOCifyLocale.text("الملف"), value: (item) => permission("evidence.download") ? linkedButton(SOCifyLocale.text("تنزيل النسخة المؤرشفة"), `/api/incidents/${caseId}/report?format=${item.format}&revision=${item.revision}`) : SOCifyLocale.text("التنزيل يتطلب صلاحية مستقلة") }], current.archived_reports)));
-  for (const item of current.reports) {
-    const report = await api(`/api/cases/${caseId}/reports/${item.id}`);
+  if (current.archived_reports?.length) body.append(panel(SOCifyLocale.text("أرشيف التقارير"), table([{ label: SOCifyLocale.text("الإصدار"), value: "revision" }, { label: SOCifyLocale.text("الصيغة"), value: "format" }, { label: SOCifyLocale.text("البصمة"), value: "sha256" }, { label: SOCifyLocale.text("الملف"), value: (item) => permission("evidence.download") ? autopsyRowAction(linkedButton(SOCifyLocale.text("تنزيل النسخة المؤرشفة"), `/api/incidents/${caseId}/report?format=${item.format}&revision=${item.revision}`), SOCifyLocale.template`تقرير ${item.revision} ${String(item.format).toUpperCase()}`) : SOCifyLocale.text("التنزيل يتطلب صلاحية مستقلة") }], current.archived_reports)));
+  // Every report is read at once, as the poll below does: the tab's first paint waits for one round trip, not one per report.
+  const fullReports = await Promise.all(current.reports.map((item) => api(`/api/cases/${caseId}/reports/${item.id}`)));
+  for (const report of fullReports) {
     reportStates.set(report.id, autopsyReportSignature(report));
     const stale = report.source_version !== current.version;
     const viewKey = `${profileKey}:${report.id}`;
@@ -413,9 +437,12 @@ window.SOCifyAutopsy.reports = async (caseId) => {
       node("p", {}, metaLine([metaPair(SOCifyLocale.text("تاريخ الإعداد"), timeNode(report.created_at)), report.approved_at ? metaPair(SOCifyLocale.text("تاريخ الاعتماد"), timeNode(report.approved_at)) : null], "")),
       node("details", {}, [node("summary", { text: SOCifyLocale.text("بصمة الملف") }), node("bdi", { dir: "ltr", text: `SHA-256: ${report.sha256}` })]),
     ]);
+    // Several versions sit on the tab: each action is named with the report it acts on.
+    const subject = SOCifyLocale.template`تقرير ${report.revision}`;
+    const named = (control) => autopsyRowAction(control, subject);
     const links = node("div", { class: "action-row report-downloads" });
     const available = report.formats.filter(format => ["json", "html", "pdf", "md", "docx"].includes(format));
-    for (const format of available) links.append(linkedButton(SOCifyLocale.template`تنزيل ${format.toUpperCase()}`, `/api/cases/${caseId}/reports/${report.id}/files/${format}`));
+    for (const format of available) links.append(named(linkedButton(SOCifyLocale.template`تنزيل ${format.toUpperCase()}`, `/api/cases/${caseId}/reports/${report.id}/files/${format}`)));
     card.append(links);
     if (report.payload) {
       const preview = node("details", { open: view.has("preview") }, [node("summary", { text: SOCifyLocale.text("عرض بيانات النسخة للمراجعة") }), node("div", { class: "report-preview" }, autopsyReportPreview(report.payload, 0, "", view))]);
@@ -426,13 +453,22 @@ window.SOCifyAutopsy.reports = async (caseId) => {
     if (issue) card.append(issue);
     if (["queued", "processing"].includes(report.job.state)) {
       pending = true;
-      if (report.created_by === state.user.id || current.can_manage) card.append(button(SOCifyLocale.text("إلغاء المعالجة"), async () => { try { await api(`/api/cases/${caseId}/jobs/${report.job.id}/cancel`, { method: "POST", body: {} }); await autopsyCase(caseId); } catch (error) { handleError(error); } }));
-    } else if (["failed", "cancelled"].includes(report.job.state) && report.job.attempts < 3 && (report.created_by === state.user.id || current.can_manage)) card.append(button(SOCifyLocale.text("إعادة المحاولة"), async () => { try { await api(`/api/cases/${caseId}/jobs/${report.job.id}/retry`, { method: "POST", body: {} }); await autopsyCase(caseId); } catch (error) { handleError(error); } }));
-    if (current.can_approve && report.state === "draft" && !stale && report.formats.length === 5 && report.payload?.profile === "full") card.append(button(SOCifyLocale.text("مراجعة واعتماد النسخة"), () => {
+      if (report.created_by === state.user.id || current.can_manage) card.append(named(button(SOCifyLocale.text("إلغاء المعالجة"), async () => { try { await api(`/api/cases/${caseId}/jobs/${report.job.id}/cancel`, { method: "POST", body: {} }); await autopsyCase(caseId); } catch (error) { handleError(error); } })));
+    } else if (["failed", "cancelled"].includes(report.job.state) && report.job.attempts < 3 && (report.created_by === state.user.id || current.can_manage)) {
+      // A retry the server holds back (the queue is full, or this person or the report's author already has as many
+      // reports being prepared as allowed) is said beside its button, which keeps the keyboard; it can be pressed again.
+      const held = node("p", { class: "notice", role: "alert", hidden: true });
+      card.append(node("div", { class: "inline-action" }, [named(button(SOCifyLocale.text("إعادة المحاولة"), async () => {
+        held.hidden = true;
+        try { await api(`/api/cases/${caseId}/jobs/${report.job.id}/retry`, { method: "POST", body: {} }); await autopsyCase(caseId); }
+        catch (error) { if (error.status === 429) { held.textContent = error.message; held.hidden = false; } else handleError(error); }
+      })), held]));
+    }
+    if (current.can_approve && report.state === "draft" && !stale && report.formats.length === 5 && report.payload?.profile === "full") card.append(named(button(SOCifyLocale.text("مراجعة واعتماد النسخة"), () => {
       let dialog;
       const form = autopsyForm({ override_reason: { max: 1000 } }, async (payload) => { await api(`/api/cases/${caseId}/reports/${report.id}/approve`, { method: "POST", body: { ...payload, version: current.version } }); dialog.close(); await autopsyCase(caseId); });
       dialog = autopsyModal(SOCifyLocale.text("اعتماد نسخة ثابتة؛ اعتماد المؤلف نفسه يتطلب استثناء مدير مسبب"), form);
-    }, "primary"));
+    }, "primary")));
     body.append(card);
   }
   if (pending) {
@@ -454,8 +490,17 @@ window.SOCifyAutopsy.reports = async (caseId) => {
           if (!rootWrap.isConnected) return;
           if (SOCifyDrafts.hasChanges(workspace) || choice.input.value !== selectedProfile) { autopsyReportTimer = setTimeout(poll, 2500); return; }
           const position = { top: window.scrollY, left: window.scrollX, behavior: "instant" };
+          // The next report's type and language are plain choices outside any tracked form: the new tab keeps them,
+          // and focus returns to the control that held it, so a status change never resets what the person picked.
+          const kept = { template: template.value, language: language.value };
+          const settle = holdFocus(rootWrap);
+          for (const [name, value] of Object.entries(kept)) {
+            const select = replacement.querySelector(`select[name="${name}"]`);
+            if (select && [...select.options].some((option) => option.value === value)) select.value = value;
+          }
           rootWrap.replaceWith(replacement);
           window.scrollTo(position);
+          settle(replacement);
           return;
         }
         autopsyReportTimer = setTimeout(poll, 2500);

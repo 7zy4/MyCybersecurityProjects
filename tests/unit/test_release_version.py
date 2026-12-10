@@ -3,8 +3,11 @@
 import re
 from pathlib import Path
 
+import pytest
+
 from socify.version import VERSION
 
+pytestmark = pytest.mark.documentation
 ROOT = Path(__file__).resolve().parents[2]
 
 

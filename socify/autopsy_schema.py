@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS autopsy_case_context (
 CREATE TABLE IF NOT EXISTS autopsy_case_members (
     case_id INTEGER NOT NULL REFERENCES incident_cases(id),
     user_id INTEGER NOT NULL REFERENCES users(id),
-    responsibility TEXT NOT NULL DEFAULT 'analyst',
+    responsibility TEXT NOT NULL DEFAULT 'investigator',
     assigned_by INTEGER NOT NULL REFERENCES users(id),
     assigned_at TEXT NOT NULL,
     PRIMARY KEY(case_id, user_id)

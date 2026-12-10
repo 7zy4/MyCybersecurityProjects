@@ -36,11 +36,21 @@ function roleCode(slug) {
   return code ? node("bdi", { dir: "ltr", class: "role-code", title: SOCifyLocale.text("رمز الدور في إطار سيوف"), text: code }) : null;
 }
 
+// The administrator role's official title reads with the short name the product's messages, the sign-in page and the
+// operator's script give that role, so a person told to ask the team administrator can find who holds it.
+const socifyRoleShortNames = { admin: "مسؤول الفريق" };
+
 function roleBadge(slug) {
-  return node("span", { class: "role-badge" }, [node("span", { class: "badge", text: autopsyLabel(slug) }), roleCode(slug)]);
+  const short = socifyRoleShortNames[slug];
+  return node("span", { class: "role-badge" }, [node("span", { class: "badge", text: autopsyLabel(slug) }), short ? node("span", { class: "cell-meta", text: SOCifyLocale.text(short) }) : null, roleCode(slug)]);
 }
 
-function autopsyLabel(value) { return autopsyLabels[value] || value; }
+// A recorded key in the reader's words. A key this table does not know (one a newer server added) reads through the
+// shared labels (auditLabel), so it is never shown as raw snake_case; anything else (text, a number) as it is.
+function autopsyLabel(value) {
+  if (Object.prototype.hasOwnProperty.call(autopsyLabels, value)) return autopsyLabels[value];
+  return typeof value === "string" && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(value) ? auditLabel(value) : value;
+}
 function caseResponsibilityLabel(value) { return value === "owner" ? SOCifyLocale.text("مسؤول القضية") : autopsyLabel(value); }
 
 function autopsyEditPanel(title, content, wide = false) {
@@ -91,13 +101,29 @@ function autopsyCaseListURL() {
   return target.pathname + target.search;
 }
 
+// A row's action ("Open", "Claim") named with the row it acts on: a list of them reads as distinct controls, and the
+// accessible name still starts with the visible label. A control with no text of its own (a checkbox in a labelled
+// field) passes the label it shows beside it.
+function autopsyRowAction(control, subject, label = control.textContent.trim()) {
+  if (subject) control.setAttribute("aria-label", `${label}: ${subject}`);
+  return control;
+}
+
 function autopsyChoice(name, values, current = "", required = false) {
-  const id = `choice-${name}-${crypto.randomUUID()}`;
+  const id = uniqueId(`choice-${name}`);
   const input = node("input", { name, list: id, required, autocomplete: "off", class: "search-choice", placeholder: SOCifyLocale.text("اختر من القائمة أو اكتب للبحث") });
   const choices = values.map((entry) => typeof entry === "object" ? { ...entry, label: displayText(entry.label) } : { value: entry, label: displayText(autopsyLabel(entry)) });
   const labelCounts = new Map();
   for (const entry of choices) labelCounts.set(entry.label, (labelCounts.get(entry.label) || 0) + 1);
-  for (const entry of choices) if (labelCounts.get(entry.label) > 1) entry.label = `${entry.label} | ${entry.value}`;
+  // Two choices that read the same are told apart by their order among the namesakes ("Name (option 2)") in the reader's
+  // language, never by their stored value (a record number or an internal key).
+  const seen = new Map();
+  for (const entry of choices) {
+    if (labelCounts.get(entry.label) < 2) continue;
+    const order = (seen.get(entry.label) || 0) + 1;
+    seen.set(entry.label, order);
+    entry.label = SOCifyLocale.template`${entry.label} (الخيار ${order})`;
+  }
   const selected = choices.find((entry) => String(entry.value) === String(current));
   input.value = selected?.label || "";
   const list = node("datalist", { id }, choices.map((entry) => node("option", { value: entry.label })));
@@ -106,6 +132,14 @@ function autopsyChoice(name, values, current = "", required = false) {
     const entry = choices.find((item) => item.label === input.value);
     if (!entry) throw new Error(SOCifyLocale.template`اختر قيمة معروفة للحقل ${autopsyLabel(name)}`);
     return entry.value;
+  };
+  // A form rebuilt from a draft carries what was chosen by its value: "(option 2)" counts namesakes in this list's
+  // order, which another list (a member who joined meanwhile) can change, so the words alone could pick someone else.
+  input.autopsyChosen = () => choices.find((item) => item.label === input.value);
+  input.autopsyChoose = (value) => {
+    const entry = choices.find((item) => String(item.value) === String(value));
+    input.value = entry?.label || "";
+    return Boolean(entry);
   };
   let highlighted = -1;
   const menuId = `${id}-menu`;
@@ -164,33 +198,133 @@ function autopsyChoice(name, values, current = "", required = false) {
   return { control, input };
 }
 
+// title: text, or a node when it holds a person's own text (a member's name) that needs its own isolate.
+// Closing gives focus back to the control that opened the dialog. When the page was redrawn under the dialog (a source
+// created, an action that refreshed the case), that control is gone or disabled: focus goes to its counterpart in the new
+// page (the same id, name or label, as a redrawn page restores it), else to the page's heading, never to the document's
+// start.
 function autopsyModal(title, content) {
-  const previous = document.activeElement;
+  // A control that started the work and was disabled for it has already handed the keyboard to the page: the dialog
+  // then counts as opened from nowhere in particular.
+  const previous = document.activeElement === document.body ? null : document.activeElement;
+  const memory = rememberFocus();
+  const returnFocus = () => {
+    if (previous?.isConnected && !previous.disabled && previous.getClientRects().length) { previous.focus(); return; }
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    // Opened from another dialog that is still open: its own heading, since nothing outside it can take focus.
+    const holder = previous?.isConnected ? previous.closest("dialog[open]") : null;
+    const heading = holder ? holder.querySelector("h2") : memory ? null : workspace.querySelector("h1");
+    if (heading) { heading.tabIndex = -1; heading.focus(); }
+    else if (memory) restoreFocus(memory);
+    else if (!holder) workspace.focus();
+  };
   const saving = () => Boolean(dialog.querySelector('form[data-saving="true"]'));
   const closeButton = button(SOCifyLocale.text("إغلاق"), () => { if (!saving() && SOCifyDrafts.confirmDiscard(dialog)) dialog.close(); });
-  const dialog = node("dialog", { class: "autopsy-modal", "aria-label": title }, [node("div", { class: "workspace-head" }, [node("h2", { text: title }), closeButton]), content]);
+  const dialog = node("dialog", { class: "autopsy-modal", "aria-label": title instanceof Node ? title.textContent : title }, [node("div", { class: "workspace-head" }, [node("h2", ...labelled({}, title)), closeButton]), content]);
   document.body.append(dialog);
   const observer = new MutationObserver(() => { closeButton.disabled = saving(); });
   observer.observe(dialog, { subtree: true, attributes: true, attributeFilter: ["data-saving"] });
   dialog.addEventListener("cancel", event => { if (saving() || !SOCifyDrafts.confirmDiscard(dialog)) event.preventDefault(); });
-  dialog.addEventListener("close", () => { observer.disconnect(); dialog.remove(); previous?.focus(); }, { once: true });
+  dialog.addEventListener("close", () => { observer.disconnect(); dialog.remove(); returnFocus(); }, { once: true });
   dialog.showModal();
   return dialog;
 }
 
 // The server decides which changes need the person's password again (REAUTHENTICATION_REQUIRED). The change is sent
-// once without it; when asked, the password is requested in a small dialog and the change is sent again with it. The
-// password is never stored, kept in a draft or sent anywhere else. Cancelling keeps the original refusal.
-function askPassword(title) {
-  return new Promise((resolve) => {
+// once without it; when asked, the password is requested in a small dialog and the change is sent again with it. A wrong
+// password (REAUTHENTICATION_FAILED) keeps the dialog open with the server's sentence in it and focus back in the field,
+// and asks again until the person cancels or the server stops further attempts (REAUTH_RATE_LIMITED, shown as any other
+// refusal). The password is never stored, kept in a draft or sent anywhere else. Cancelling keeps the original refusal.
+function askPassword(title, attempt) {
+  return new Promise((resolve, reject) => {
     let settled = false;
     const input = node("input", { type: "password", name: "current_password", required: true, maxlength: 128, autocomplete: "current-password" });
-    const form = node("form", { class: "form-grid" }, [field(SOCifyLocale.text("كلمة مرورك"), input), node("div", { class: "action-row span-2" }, node("button", { type: "submit", class: "button primary", text: SOCifyLocale.text("تأكيد") }))]);
+    const errors = node("p", { class: "notice span-2", role: "alert", hidden: true });
+    const confirm = node("button", { type: "submit", class: "button primary", text: SOCifyLocale.text("تأكيد") });
+    const form = node("form", { class: "form-grid" }, [field(SOCifyLocale.text("كلمة مرورك"), input), errors, node("div", { class: "action-row span-2" }, confirm)]);
     const dialog = autopsyModal(title, form);
-    form.addEventListener("submit", (event) => { event.preventDefault(); settled = true; const value = input.value; input.value = ""; dialog.close(); resolve(value); });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (form.dataset.saving) return;
+      const value = input.value;
+      input.value = "";
+      errors.hidden = true;
+      // While the change is on its way the dialog cannot be closed (autopsyModal) and is not sent twice.
+      form.dataset.saving = "true";
+      confirm.disabled = true;
+      try {
+        const result = await attempt(value);
+        settled = true;
+        dialog.close();
+        resolve({ result });
+      } catch (error) {
+        if (error?.code === "REAUTHENTICATION_FAILED") {
+          errors.textContent = error.message;
+          errors.hidden = false;
+          return;
+        }
+        settled = true;
+        dialog.close();
+        reject(error);
+      } finally {
+        delete form.dataset.saving;
+        confirm.disabled = false;
+        if (!settled) input.focus();
+      }
+    });
     dialog.addEventListener("close", () => { input.value = ""; if (!settled) resolve(null); }, { once: true });
     input.focus();
   });
+}
+
+// A background job (a sample's analysis, a log scan) followed where it was started. Its status line stays in place and
+// only its text changes, so each state is announced; the rest is redrawn with the focused control (Cancel, Retry) put
+// back, or focus on the job's content when that control is gone. A failed refresh offers a retry and forgets the drawn
+// state, so the next answer is drawn even when it equals the last one; a result that is no longer there says so.
+// spec: classes { root, status, body }; state(job): the status text; notices(job): the lines under it; result: the
+// result dialog's title and view(record); changed(): what else to redraw when the job moves.
+function autopsyJobView(caseId, initial, spec) {
+  const t = SOCifyLocale.text;
+  const changed = spec.changed || (() => {});
+  const status = node("p", { role: "status", class: spec.classes.status || null });
+  const body = node("div", { class: spec.classes.body });
+  const root = node("div", { class: spec.classes.root }, [status, body]);
+  let signature = null, timer;
+  const redraw = (...parts) => {
+    const settle = holdFocus(root);
+    body.replaceChildren(...parts);
+    settle();
+  };
+  async function refresh() {
+    if (!root.isConnected) return;
+    try { render(await api(`/api/cases/${caseId}/jobs/${initial.id}`, { background: true })); }
+    catch (error) { clearTimeout(timer); signature = null; status.textContent = error.message; redraw(autopsyAction(t("إعادة المحاولة"), refresh)); }
+  }
+  function render(job) {
+    clearTimeout(timer);
+    const next = JSON.stringify(job);
+    if (next !== signature) {
+      signature = next;
+      status.textContent = spec.state(job);
+      const parts = spec.notices(job);
+      const action = (label, route) => autopsyAction(label, async () => { await api(`/api/cases/${caseId}/jobs/${job.id}/${route}`, { method: "POST", body: {} }); await refresh(); await changed(); });
+      if (job.can_cancel) parts.push(action(t("إلغاء المعالجة"), "cancel"));
+      if (job.can_retry) parts.push(action(t("إعادة المحاولة"), "retry"));
+      if (job.state === "completed" && job.result_record_id) parts.push(autopsyAction(t("عرض النتيجة"), async () => {
+        const records = await api(`/api/cases/${caseId}/records?kind=analysis&limit=1&before=${job.result_record_id + 1}`);
+        const record = records.items.find((item) => item.id === job.result_record_id);
+        if (!record) throw new Error(t("النتيجة غير متاحة"));
+        root.closest("dialog")?.close();
+        autopsyModal(spec.result.title, spec.result.view(record));
+      }));
+      redraw(...parts);
+      if (["completed", "cancelled", "failed"].includes(job.state)) Promise.resolve(changed()).catch(handleError);
+    }
+    if (["queued", "processing"].includes(job.state)) timer = setTimeout(refresh, 1500);
+  }
+  render(initial);
+  return root;
 }
 
 async function withPasswordStepUp(send) {
@@ -198,14 +332,14 @@ async function withPasswordStepUp(send) {
     return await send({});
   } catch (error) {
     if (error?.code !== "REAUTHENTICATION_REQUIRED") throw error;
-    const password = await askPassword(error.message);
-    if (password === null) throw error;
-    return await send({ current_password: password });
+    const confirmed = await askPassword(error.message, (password) => send({ current_password: password }));
+    if (confirmed === null) throw error;
+    return confirmed.result;
   }
 }
 
 function autopsyReferenceChoice(name, source, required = false) {
-  const id = `reference-${crypto.randomUUID()}`;
+  const id = uniqueId("reference");
   const entry = item => ({ value: item.id, label: `${source.kind === "task" ? item.display_title : source.kind === "event" ? item.title : item.payload.conclusion.slice(0, 160)} | ${item.id}`, record: item });
   let chosen = source.initial ? entry(source.initial) : null, options = [], cursor = null, requestId = 0, timer;
   let lastQuery = "", retryAction;
@@ -307,6 +441,9 @@ function autopsyForm(schema, submit, initial = {}, { submitLabel = SOCifyLocale.
     const previous = choiceFields.get(key);
     if (!previous) return;
     const replacement = autopsyChoice(key, choices, selected, schema[key].required);
+    // The new box keeps the name field() gave the old one: it is read by the caption beside it, not by the whole label.
+    const caption = previous.input.getAttribute("aria-labelledby");
+    if (caption) replacement.input.setAttribute("aria-labelledby", caption);
     previous.control.replaceWith(replacement.control);
     choiceFields.set(key, replacement); getters[key] = replacement.input.autopsyValue;
   };
@@ -314,10 +451,27 @@ function autopsyForm(schema, submit, initial = {}, { submitLabel = SOCifyLocale.
     let control;
     if (spec.whys) {
       const rows = node("div");
+      const MAXIMUM_WHYS = 10;
+      const limitHint = node("p", { class: "field-hint", id: uniqueId("whys-limit"), hidden: true, text: SOCifyLocale.text("بلغ التحليل الحد الأعلى: 10 أسئلة") });
+      let addWhy = null;
+      // As in the playbook step editor: each step's legend carries its number, the name the parent choices give it
+      // ("Question 2"), and its delete button names it too, renumbered after a delete; at the limit the add button is
+      // disabled and says why.
+      const renumber = () => {
+        [...rows.children].forEach((row, index) => {
+          const label = SOCifyLocale.template`السؤال ${index + 1}`;
+          row.querySelector("legend").textContent = label;
+          row.querySelector(".why-step-remove").setAttribute("aria-label", `${SOCifyLocale.text("حذف الخطوة")}: ${label}`);
+        });
+        if (!addWhy) return;
+        const full = rows.children.length >= MAXIMUM_WHYS;
+        addWhy.disabled = full;
+        limitHint.hidden = !full;
+      };
       const add = (value = {}) => {
-        const identifier = value.id || `why-${crypto.randomUUID()}`;
+        const identifier = value.id || `why-${randomKey()}`;
         const question = node("input", { value: value.question || SOCifyLocale.text("لماذا حدث ذلك؟"), required: true, maxlength: 500 });
-        const answer = node("textarea", { id: `why-answer-${crypto.randomUUID()}`, required: true, maxlength: 2000 }, value.answer || "");
+        const answer = node("textarea", { id: uniqueId("why-answer"), required: true, maxlength: 2000 }, value.answer || "");
         const answerTopics = [SOCifyLocale.text("اختر محور الإجابة"), SOCifyLocale.text("بيانات اعتماد مخترقة"), SOCifyLocale.text("إعداد غير آمن"), SOCifyLocale.text("ثغرة غير معالجة"), SOCifyLocale.text("رسالة تصيد"), SOCifyLocale.text("صلاحيات زائدة"), SOCifyLocale.text("فجوة في المراقبة"), SOCifyLocale.text("إجراء تشغيلي غير مكتمل"), SOCifyLocale.text("اعتماد من سلسلة التوريد"), SOCifyLocale.text("خطأ بشري"), SOCifyLocale.text("الأدلة غير كافية"), SOCifyLocale.text("سبب آخر موثق")];
         const answerChoice = node("select", { "aria-label": SOCifyLocale.text("محور الإجابة") }, answerTopics.map((text, index) => node("option", { value: index ? text : "", text })));
         const validateAnswer = () => answer.setCustomValidity(answerTopics.slice(1).some((topic) => answer.value.trim() === `${topic}:`) ? SOCifyLocale.text("وثق الإجابة والأدلة بعد محور الإجابة") : "");
@@ -329,7 +483,7 @@ function autopsyForm(schema, submit, initial = {}, { submitLabel = SOCifyLocale.
         const assessment = autopsySelect("why_assessment", ["unverified", "hypothesis", "supported", "refuted"], value.assessment || (value.evidence_id ? "supported" : "unverified"));
         const evidence = autopsyChoice("evidence_id", (autopsy.current?.evidence || []).map((item) => ({ value: item.id, label: `${item.title} | ${item.id}` })), value.evidence_id);
         const parent = node("select", { name: "why_parent" });
-        const row = node("fieldset", { class: "why-step" }, [node("legend", { text: SOCifyLocale.text("سبب مرتبط بدليل أو فرضية معلنة") }), field(SOCifyLocale.text("السؤال"), question), answerField, field(SOCifyLocale.text("التقييم"), assessment), field(SOCifyLocale.text("الدليل"), evidence.control), field(SOCifyLocale.text("السبب السابق في الشجرة"), parent)]);
+        const row = node("fieldset", { class: "why-step" }, [node("legend"), field(SOCifyLocale.text("السؤال"), question), answerField, field(SOCifyLocale.text("التقييم"), assessment), field(SOCifyLocale.text("الدليل"), evidence.control), field(SOCifyLocale.text("السبب السابق في الشجرة"), parent)]);
         row.whyId = identifier;
         row.whyParent = parent;
         const refresh = () => [...rows.children].forEach((item) => {
@@ -339,12 +493,32 @@ function autopsyForm(schema, submit, initial = {}, { submitLabel = SOCifyLocale.
         row.whyInitialParent = value.parent_id;
         parent.addEventListener("change", () => { row.whyInitialParent = parent.value; });
         row.autopsyValue = () => ({ id: identifier, question: question.value, answer: answer.value, assessment: assessment.value, ...(parent.value ? { parent_id: parent.value } : {}), ...(evidence.input.autopsyValue() ? { evidence_id: evidence.input.autopsyValue() } : {}) });
-        row.append(button(SOCifyLocale.text("حذف الخطوة"), () => { row.remove(); refresh(); }));
+        // A step that holds an answer, a question of its own or chosen evidence is deleted only once the person confirms;
+        // focus then moves to the next step, else to the add button.
+        const remove = button(SOCifyLocale.text("حذف الخطوة"), () => {
+          const written = answer.value.trim() || question.value.trim() !== SOCifyLocale.text("لماذا حدث ذلك؟") || evidence.input.value.trim();
+          if (written && !window.confirm(SOCifyLocale.text("حذف هذه الخطوة وما كُتب فيها؟"))) return;
+          const next = row.nextElementSibling;
+          row.remove();
+          refresh();
+          renumber();
+          (next?.querySelector("input") || addWhy)?.focus();
+        });
+        remove.classList.add("why-step-remove");
+        row.append(remove);
         rows.append(row);
         refresh();
+        renumber();
       };
       (initial[key] || []).forEach(add);
-      control = node("fieldset", { class: "span-2" }, [node("legend", { text: autopsyLabel(key) }), rows, button(SOCifyLocale.text("إضافة سؤال لماذا"), () => { if (rows.children.length < 10) add(); })]);
+      addWhy = button(SOCifyLocale.text("إضافة سؤال لماذا"), () => {
+        if (rows.children.length < MAXIMUM_WHYS) add();
+        // The step that reaches the limit disables this button: focus moves to that new step instead of being lost.
+        if (addWhy.disabled) rows.lastElementChild?.querySelector("input")?.focus();
+      });
+      addWhy.setAttribute("aria-describedby", limitHint.id);
+      control = node("fieldset", { class: "span-2" }, [node("legend", { text: autopsyLabel(key) }), rows, addWhy, limitHint]);
+      renumber();
       getters[key] = () => [...rows.children].map((row) => row.autopsyValue());
       form.append(control);
       continue;
@@ -363,13 +537,10 @@ function autopsyForm(schema, submit, initial = {}, { submitLabel = SOCifyLocale.
       control = choice.control;
       getters[key] = choice.input.autopsyValue;
     } else if (spec.timestamp) {
-      const input = node("input", { name: key, type: "datetime-local", required: spec.required });
-      if (initial[key]) {
-        const date = new Date(initial[key]);
-        input.value = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-      }
-      control = input;
-      getters[key] = () => input.value ? new Date(input.value).toISOString() : null;
+      const time = utcDateTime({ name: key, required: spec.required });
+      time.input.value = utcFieldValue(initial[key]);
+      control = time.control;
+      getters[key] = () => utcFromField(time.input.value);
     } else {
       const long = !spec.integer && (spec.max || 0) > 1000;
       const input = long ? node("textarea", { name: key, maxlength: spec.max, required: spec.required }, initial[key] || "") : node("input", { name: key, type: spec.integer ? "number" : "text", min: spec.min, max: spec.integer ? spec.max : null, maxlength: !spec.integer ? spec.max : null, required: spec.required, value: spec.list ? (initial[key] || []).join(", ") : initial[key] ?? "" });
@@ -377,13 +548,17 @@ function autopsyForm(schema, submit, initial = {}, { submitLabel = SOCifyLocale.
       getters[key] = () => !input.value ? null : spec.integer ? Number(input.value) : spec.list ? input.value.split(",").map((value) => value.trim()).filter(Boolean) : input.value;
     }
     const caption = `${spec.label || autopsyLabel(key)}${spec.required ? " *" : ""}`;
-    form.append(field(spec.timestamp ? metaLine([caption, SOCifyLocale.text("وقت المتصفح")], "") : caption, control, (spec.max || 0) > 1000));
+    form.append(field(caption, control, (spec.max || 0) > 1000));
   }
   const errors = node("p", { class: "notice span-2", role: "alert", hidden: true });
   const save = node("button", { type: "submit", class: "button primary", text: submitLabel });
   form.append(errors, node("div", { class: "action-row span-2" }, save));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    // Disabling the pressed button (and, in a case form, every field) drops the keyboard to the page: a refused save
+    // puts it back where it was, beside the message that says why.
+    const memory = rememberFocus(form);
+    let refused = false;
     save.disabled = true;
     save.setAttribute("aria-busy", "true");
     save.textContent = SOCifyLocale.text("جارٍ الحفظ…");
@@ -396,8 +571,17 @@ function autopsyForm(schema, submit, initial = {}, { submitLabel = SOCifyLocale.
       errors.hidden = true;
       errors.textContent = "";
       SOCifyDrafts.saved(form);
-    } catch (error) { errors.hidden = false; errors.textContent = error.message; }
-    finally { if (!form.dataset.caseCommitted) frozen.forEach(control => { control.disabled = false; }); delete form.dataset.saving; save.disabled = Boolean(form.dataset.caseNeedsReview || form.dataset.caseUnavailable); save.removeAttribute("aria-busy"); save.textContent = form.dataset.caseCommitted ? SOCifyLocale.text("تحديث القضية") : submitLabel; }
+    } catch (error) { errors.hidden = false; errors.textContent = error.message; refused = true; }
+    finally {
+      if (!form.dataset.caseCommitted) frozen.forEach(control => { control.disabled = false; });
+      delete form.dataset.saving;
+      save.disabled = Boolean(form.dataset.caseNeedsReview || form.dataset.caseUnavailable);
+      save.removeAttribute("aria-busy");
+      save.textContent = form.dataset.caseCommitted ? SOCifyLocale.text("تحديث القضية") : submitLabel;
+      // Only when the keyboard was lost: a handler that moved it on purpose (to the field at fault) keeps that place.
+      const lost = !document.activeElement || document.activeElement === document.body;
+      if (refused && memory && lost && form.isConnected) restoreFocus(memory, form);
+    }
   });
   return SOCifyDrafts.track(form);
 }
@@ -410,12 +594,12 @@ async function autopsyWriteIntent(scope, body, { preserveBaseVersion = true } = 
   const content = preserveBaseVersion ? withoutVersion : body;
   const canonical = JSON.stringify(content, (_, value) => value && typeof value === "object" && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-  const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  const digest = await contentDigest(canonical);
   const storageKey = `socify:${scope}:${state.user.workspace_id}:${state.user.id}:${digest}`;
   let intent = autopsyWriteIntents.get(storageKey);
   if (!intent) {
     try { intent = JSON.parse(sessionStorage.getItem(storageKey)); } catch (_) { /* In-memory recovery remains available. */ }
-    if (!intent || !/^[a-f0-9-]{36}$/.test(intent.key) || (version !== undefined && !Number.isSafeInteger(intent.version))) intent = { key: crypto.randomUUID(), version };
+    if (!intent || !/^[a-f0-9-]{36}$/.test(intent.key) || (version !== undefined && !Number.isSafeInteger(intent.version))) intent = { key: randomKey(), version };
     autopsyWriteIntents.set(storageKey, intent);
     try { sessionStorage.setItem(storageKey, JSON.stringify(intent)); } catch (_) { /* Storage may be disabled. */ }
   }
@@ -470,7 +654,6 @@ async function autopsyCases(page = null, query = null) {
   if (query) location.searchParams.set("q", query); else location.searchParams.delete("q");
   window.history.replaceState(null, "", location.pathname + location.search);
   begin("cases");
-  document.getElementById("section-title").textContent = SOCifyLocale.text("القضايا");
   const [data, claimable, onboarding, approvals, deadlines] = await Promise.all([
     api(`/api/cases?page=${page}&page_size=25&q=${encodeURIComponent(query)}`),
     permission("cases.update") ? optional(api("/api/cases/claimable"), { items: [] }) : Promise.resolve({ items: [] }),
@@ -495,27 +678,29 @@ async function autopsyCases(page = null, query = null) {
       { label: SOCifyLocale.text("القضية"), value: "title", card: "lead" },
       { label: SOCifyLocale.text("الخطورة"), value: (row) => autopsyBadge(row.severity) },
       { label: SOCifyLocale.text("أنشأها"), value: (row) => row.creator_name || "—" },
-      { label: SOCifyLocale.text("إجراء"), card: "action", value: (row) => button(SOCifyLocale.text("استلام الملكية"), async () => {
+      { label: SOCifyLocale.text("إجراء"), card: "action", value: (row) => autopsyRowAction(button(SOCifyLocale.text("استلام الملكية"), async () => {
         await api(`/api/cases/${row.id}/claim`, { method: "POST", body: {} });
         window.location.assign(`/cases/${row.id}`);
-      }, "primary") }
+      }, "primary"), row.title) }
     ], claimable.items, "case-table claimable-case-table"), true));
   }
   if (window.SOCifyWorkspace?.selection.required) root.append(window.SOCifyWorkspace.chooser(data.items));
   if (!window.SOCifyWorkspace?.selection.required) root.append(data.items.length ? cardTable([
-    { label: SOCifyLocale.text("المرجع"), value: (row) => node("bdi", { class: "case-reference", text: row.reference }) },
-    { label: SOCifyLocale.text("القضية"), card: "lead", value: (row) => node("a", { class: "case-link", href: autopsyCaseURL(row.id, { list_q: query, list_page: page }), text: row.title }) },
+    { label: SOCifyLocale.text("المرجع"), value: (row) => ltrText(row.reference, { class: "case-reference" }) },
+    // The title is the team's own text: its first letter sets its direction, so "Phishing at HQ?" keeps its "?" at its end.
+    { label: SOCifyLocale.text("القضية"), card: "lead", value: (row) => node("a", { class: "case-link", href: autopsyCaseURL(row.id, { list_q: query, list_page: page }), "data-user-content": "true", text: row.title }) },
     { label: SOCifyLocale.text("الحالة"), value: (row) => autopsyBadge(row.status, "case") },
     { label: SOCifyLocale.text("الخطورة"), value: (row) => autopsyBadge(row.severity) },
     { label: SOCifyLocale.text("الأدلة"), value: "evidence_count" },
     { label: SOCifyLocale.text("المسؤول"), value: (row) => personChip(row.assignee_name) },
-    { label: SOCifyLocale.text("فتح"), card: "action", value: (row) => linkedButton(SOCifyLocale.text("فتح"), autopsyCaseURL(row.id, { list_q: query, list_page: page })) }
+    { label: SOCifyLocale.text("فتح"), card: "action", value: (row) => autopsyRowAction(linkedButton(SOCifyLocale.text("فتح"), autopsyCaseURL(row.id, { list_q: query, list_page: page })), row.title) }
   ], data.items, "case-table") : emptyState(SOCifyLocale.text("لا توجد قضايا في النطاق المصرح"),null));
-  const pages = node("div", { class: "action-row pagination" }, node("p", {}, metaLine([SOCifyLocale.template`${data.total} قضية`, SOCifyLocale.template`الصفحة ${page}`], "")));
+  const pages = node("div", { class: "action-row pagination" }, node("p", {}, metaLine([countText(data.total, CASE_FORMS), SOCifyLocale.template`الصفحة ${page}`], "")));
   if (page > 1) pages.append(button(SOCifyLocale.text("السابق"), () => autopsyCases(page - 1, query).catch(handleError)));
   if (page * 25 < data.total) pages.append(button(SOCifyLocale.text("التالي"), () => autopsyCases(page + 1, query).catch(handleError)));
   root.append(pages);
   finish(root);
+  announceResults(SOCifyLocale.template`${countText(data.total, CASE_FORMS)}، الصفحة ${page}`);
   if (regulatory) window.SOCifyCompliance.decorate(root, deadlines);
   autopsyAcknowledgeCaseIntake([...data.items, ...(claimable.items || [])].map(item => item.id));
 }
@@ -526,10 +711,10 @@ function autopsyRecordCard(record) {
     return node("article", { class: "card record-card" }, [node("h3", { text: SOCifyLocale.text("نتيجة فحص السجلات") }), autopsyDetectionResult(record, autopsy.current.id), node("p", {}, timeNode(record.updated_at))]);
   }
   if(record.kind==="analysis"&&(record.payload.method==="quick_static_triage"||record.payload.engine==="SOCify local static analysis/1")) {
-    return node("article",{class:"card record-card sample-record"},[node("h3",{text:record.payload.filename||SOCifyLocale.text("نتيجة الفحص")}),autopsySampleView(record.payload),node("p",{},timeNode(record.updated_at))]);
+    return node("article",{class:"card record-card sample-record"},[record.payload.filename?userText(record.payload.filename,"h3"):node("h3",{text:SOCifyLocale.text("نتيجة الفحص")}),autopsySampleView(record.payload),node("p",{},timeNode(record.updated_at))]);
   }
   if (record.kind === "analysis" && (/^(email_static_triage|eml_static_v1|v[0-9]+_email_static_triage)$/.test(record.payload.method))) {
-    return node("article", { class: "card record-card email-record" }, [node("h3", { text: record.payload.title }), autopsyEmailView(record.payload), node("p", {}, timeNode(record.updated_at))]);
+    return node("article", { class: "card record-card email-record" }, [userText(record.payload.title, "h3"), autopsyEmailView(record.payload), node("p", {}, timeNode(record.updated_at))]);
   }
   // An indicator is named by its value; other records by their title or name, else by their kind.
   const heading = record.payload.title || record.payload.name || (record.kind === "indicator" && record.payload.value) || autopsyLabel(record.kind);
@@ -631,7 +816,30 @@ async function autopsyEditRecord(kind, record = null) {
     dialog.close();
     await autopsyCase(autopsy.current.id);
   }, record?.payload || {});
-  dialog = autopsyModal(`${record ? SOCifyLocale.text("تعديل") : SOCifyLocale.text("إضافة")} ${autopsyLabel(kind)}`, form);
+  dialog = autopsyModal(autopsyRecordAction(kind, Boolean(record)), form);
+}
+
+// The add button of a record panel and the title of its add and edit dialogs name one record of the kind, one catalogue
+// sentence each: Arabic takes the indefinite noun after «إضافة» and the definite one after «تعديل», so no sentence is
+// joined from a verb and the panel's title (a plural or a place: "Root causes", "Investigation room"). «إضافة ملاحظة» is
+// also a history event ("Note added"), so the sentences that already had an entry are read in the context "record". A
+// case has one earliest compromise: it is recorded, not added. A kind with no panel of its own (a bookmark, a saved view)
+// keeps the bare verbs.
+const autopsyRecordWords = {
+  asset: () => [SOCifyLocale.text("إضافة أصل", "record"), SOCifyLocale.text("تعديل الأصل")],
+  indicator: () => [SOCifyLocale.text("إضافة مؤشر"), SOCifyLocale.text("تعديل المؤشر")],
+  timeline: () => [SOCifyLocale.text("إضافة حدث إلى الخط الزمني"), SOCifyLocale.text("تعديل حدث الخط الزمني")],
+  war_room: () => [SOCifyLocale.text("إضافة ملاحظة", "record"), SOCifyLocale.text("تعديل الملاحظة")],
+  hypothesis: () => [SOCifyLocale.text("إضافة فرضية"), SOCifyLocale.text("تعديل الفرضية")],
+  root_cause: () => [SOCifyLocale.text("إضافة سبب جذري"), SOCifyLocale.text("تعديل السبب الجذري")],
+  response: () => [SOCifyLocale.text("إضافة إجراء استجابة"), SOCifyLocale.text("تعديل إجراء الاستجابة")],
+  corrective: () => [SOCifyLocale.text("إضافة إجراء تصحيحي"), SOCifyLocale.text("تعديل الإجراء التصحيحي")],
+  foothold: () => [SOCifyLocale.text("تسجيل أقدم اختراق مثبت"), SOCifyLocale.text("تعديل أقدم اختراق مثبت")],
+  escalation: () => [SOCifyLocale.text("إضافة تصعيد"), SOCifyLocale.text("تعديل التصعيد")],
+};
+function autopsyRecordAction(kind, editing = false) {
+  const words = Object.hasOwn(autopsyRecordWords, kind) ? autopsyRecordWords[kind]() : [SOCifyLocale.text("إضافة"), SOCifyLocale.text("تعديل")];
+  return words[editing ? 1 : 0];
 }
 
 async function autopsyRecordPanel(kind) {
@@ -639,13 +847,23 @@ async function autopsyRecordPanel(kind) {
   const data = await api(base);
   const content = data.items.length ? node("div", { class: "record-grid" }, data.items.map(autopsyRecordCard)) : node("p", { class: "record-empty", text: SOCifyLocale.text("لا عناصر بعد") });
   let cursor = data.next_before;
+  // Disabling the pressed button drops the keyboard to the page: it comes back to the button, or, once the last page has
+  // arrived and the button is gone, to the first card it brought (as pagedList does).
   const more = button(SOCifyLocale.text("عرض المزيد"), async () => {
+    const focused = document.activeElement === more;
     more.disabled = true;
-    try { const next = await api(`${base}&before=${cursor}`); content.append(...next.items.map(autopsyRecordCard)); cursor = next.next_before; more.hidden = !cursor; }
-    catch (error) { handleError(error); } finally { more.disabled = false; }
+    try {
+      const next = await api(`${base}&before=${cursor}`);
+      const cards = next.items.map(autopsyRecordCard);
+      content.append(...cards);
+      cursor = next.next_before;
+      more.hidden = !cursor;
+      if (focused && more.hidden && cards[0]) { cards[0].tabIndex = -1; cards[0].focus(); }
+    } catch (error) { handleError(error); }
+    finally { more.disabled = false; if (focused && !more.hidden && document.activeElement !== more) more.focus(); }
   });
   more.hidden = !cursor;
-  return panel(autopsyLabel(kind), node("div", { class: "panel-body" }, [autopsy.current.can_update && (autopsy.current.status !== "closed" || kind === "corrective") ? button(SOCifyLocale.template`إضافة ${autopsyLabel(kind)}`, () => autopsyEditRecord(kind).catch(handleError), "primary") : null, content, more]), true);
+  return panel(autopsyLabel(kind), node("div", { class: "panel-body" }, [autopsy.current.can_update && (autopsy.current.status !== "closed" || kind === "corrective") ? button(autopsyRecordAction(kind), () => autopsyEditRecord(kind).catch(handleError), "primary") : null, content, more]), true);
 }
 
 async function autopsyCaseTasks(current) {
@@ -662,13 +880,15 @@ async function autopsyCaseTasks(current) {
   const retry = button(SOCifyLocale.text("إعادة المحاولة"), () => load(requestedPage, requestedFocus));
   const reset = button(SOCifyLocale.text("عرض مهام القضية"), () => { query.value = ""; status.value = ""; return load(1, null); });
   const recovery = node("div", { class: "action-row", hidden: true }, [retry, reset]);
-  async function load(nextPage = page, target = focus) {
+  async function load(nextPage = page, target = focus, remembered = null) {
     const request = ++requestId;
     requestedPage = nextPage; requestedFocus = target;
     notice.hidden = recovery.hidden = true;
     results.setAttribute("aria-busy", "true");
     const filters = { q: query.value.trim(), status: status.value };
     const options = new URLSearchParams({ ...filters, page: String(nextPage), ...(target ? { focus: target } : {}) });
+    // A pager button or a row's Complete button is replaced with the list: focus comes back inside the list.
+    const memory = remembered || rememberFocus(results);
     try {
       const data = await api(`/api/cases/${current.id}/tasks?${options}`);
       if (request !== requestId || location.pathname !== `/cases/${current.id}`) return;
@@ -678,6 +898,8 @@ async function autopsyCaseTasks(current) {
       url.hash = focus ? `case-task-${focus}` : "";
       history.replaceState(null, "", url);
       const update = async (row, control) => {
+        // Noted before the button is disabled, which can take focus from it.
+        const memory = rememberFocus(results);
         control.disabled = true;
         notice.hidden = true;
         const contextForm = body.closest(".case-view")?.querySelector('form[data-case-form="context"]');
@@ -692,7 +914,7 @@ async function autopsyCaseTasks(current) {
               !contextForm.dataset.caseConflict && !contextForm.dataset.caseCommitted &&
               contextForm.dataset.saving !== "true") contextForm.caseVersion = updated.case_version;
           if (current.version === updated.case_version_before) current.version = updated.case_version;
-          await load(page, focus);
+          await load(page, focus, memory);
         } catch (error) { notice.textContent = error.message; notice.hidden = false; }
         finally { control.disabled = false; }
       };
@@ -703,7 +925,7 @@ async function autopsyCaseTasks(current) {
           { label: SOCifyLocale.text("الحالة"), value: row => autopsyLabel(row.status) },
           { label: SOCifyLocale.text("إكمال"), value: row => {
             if (!row.can_update || ["completed", "reviewed"].includes(row.status)) return "—";
-            const control = button(SOCifyLocale.text("إكمال المهمة"), () => update(row, control));
+            const control = autopsyRowAction(button(SOCifyLocale.text("إكمال المهمة"), () => update(row, control)), row.display_title);
             return control;
           } },
         ], data.items);
@@ -716,7 +938,7 @@ async function autopsyCaseTasks(current) {
       if (body.isConnected && focus) {
         const targetRow = document.getElementById(`case-task-${focus}`);
         if (targetRow) { targetRow.focus({ preventScroll: true }); targetRow.scrollIntoView({ block: "center", behavior: "instant" }); }
-      }
+      } else if (memory && body.isConnected && (document.activeElement === document.body || !document.activeElement?.isConnected)) restoreFocus(memory, results);
     } catch (error) {
       if (request !== requestId) return;
       results.replaceChildren();
@@ -773,6 +995,22 @@ function autopsySummaryForm(kind, schema, current, operation, initial = {}, afte
   return form;
 }
 
+// The draft of one form copied into a rebuilt one, field by field. A list choice is carried by the value it resolved
+// to, never by its words: in the rebuilt list the same words ("Name (option 1)") may name another person. A choice
+// whose value the rebuilt list no longer offers is left empty, to be chosen again; typed text that matched nothing
+// is kept as typed.
+function autopsyCarryDraft(form, replacement) {
+  const targets = [...replacement.querySelectorAll("input[name],textarea[name],select[name]")];
+  for (const input of form.querySelectorAll("input[name],textarea[name],select[name]")) {
+    const target = targets.find(item => item.name === input.name);
+    if (!target || input.type === "file") continue;
+    const chosen = input.autopsyChosen?.();
+    if (chosen && target.autopsyChoose) target.autopsyChoose(chosen.value);
+    else if (["checkbox", "radio"].includes(input.type)) target.checked = input.checked;
+    else target.value = input.value;
+  }
+}
+
 function autopsyRetainSummaryDraft(form, replacement, current) {
   const oldReview = form.querySelector(".case-form-review");
   oldReview?.remove();
@@ -798,12 +1036,7 @@ function autopsyRetainSummaryDraft(form, replacement, current) {
   const accept = button(SOCifyLocale.text("متابعة بعد المراجعة"), () => {
     // Copy the visible draft into fresh controls, retaining current choices and
     // an optimistic version from the reviewed response. Nothing is saved here.
-    for (const input of form.querySelectorAll("input[name],textarea[name],select[name]")) {
-      const target = [...replacement.querySelectorAll("input[name],textarea[name],select[name]")].find(item => item.name === input.name);
-      if (!target || input.type === "file") continue;
-      if (["checkbox", "radio"].includes(input.type)) target.checked = input.checked;
-      else target.value = input.value;
-    }
+    autopsyCarryDraft(form, replacement);
     form.replaceWith(replacement);
     replacement.querySelector("input,textarea,select")?.focus({ preventScroll: true });
   });
@@ -845,12 +1078,14 @@ async function autopsyCase(caseId, { refresh = false, savedForm = null } = {}) {
   if (restricted && !["summary", "logs"].includes(selected)) selected = "logs";
   const assetData = restricted ? { items: [] } : await api(`/api/cases/${caseId}/records?kind=asset&limit=100`);
   autopsy.assets = assetData.items;
-  const root = node("div", { class: "case-view" }, [pageHead(current.title, null, [...(selected === "summary" ? [button(SOCifyLocale.text("تحديث"), () => autopsyRefreshSummary(caseId, null).catch(handleError))] : []), ...(!restricted && window.SOCifyWorkbench ? [window.SOCifyWorkbench.reportButton(current)] : [])])]);
+  const root = node("div", { class: "case-view" }, [pageHead(current.title, null, [...(selected === "summary" ? [button(SOCifyLocale.text("تحديث"), () => autopsyRefreshSummary(caseId, null).catch(handleError))] : []), ...(!restricted && window.SOCifyWorkbench ? [window.SOCifyWorkbench.reportButton(current)] : [])], { userContent: true })]);
   root.append(node("div", { class: "case-context-bar" }, [node("bdi", { class: "case-reference", text: current.reference }), autopsyBadge(current.status, "case"), autopsyBadge(current.severity), ...(!restricted && window.SOCifyCompliance ? [window.SOCifyCompliance.headerBadges(caseId)] : [])]));
   if (selected === "summary" && !restricted) {
     const fact = (label, value) => node("div", {}, [node("dt", { text: label }), node("dd", { text: value || "—" })]);
     root.append(node("section", { class: "case-overview", "aria-label": SOCifyLocale.text("نظرة على القضية") }, [
-      node("h3", { text: SOCifyLocale.text("هدف التحقيق") }), node("p", { text: current.context?.objective || "—" }),
+      // The objective and the closed case's reason are the team's own text, each in its own direction; the overview's
+      // heading is the level under the page's title, as every panel beside it.
+      node("h2", { text: SOCifyLocale.text("هدف التحقيق") }), current.context?.objective ? userText(current.context.objective, "p") : node("p", { text: "—" }),
       node("dl", { class: "case-facts" }, [fact(SOCifyLocale.text("سبب فتح القضية"), autopsyLabel(current.context?.reason)), fact(SOCifyLocale.text("التصنيف الأمني"), autopsyLabel(current.context?.classification)), fact(SOCifyLocale.text("قرار صحة التنبيه"), autopsyLabel(current.context?.alert_verdict))])
     ]));
   }
@@ -863,7 +1098,7 @@ async function autopsyCase(caseId, { refresh = false, savedForm = null } = {}) {
   root.append(node("nav", { class: "case-tabs", "aria-label": SOCifyLocale.text("أقسام القضية") }, tabs.map(([id, label]) => node("a", { class: "button ghost", href: autopsyCaseURL(caseId, { tab: id }), "aria-current": selected === id ? "page" : null, text: label }))));
   const content = node("div", { class: "case-content" });
   if (selected === "summary") {
-    const assistant = !restricted && window.SOCifyAI ? await window.SOCifyAI.panel("case", caseId, { canRun: current.can_update && current.status !== "closed", heading: false }) : null;
+    const assistant = !restricted && window.SOCifyAI ? await window.SOCifyAI.panel("case", caseId, { canRun: current.can_update && current.status !== "closed", heading: false, subject: current.title }) : null;
     if (assistant) content.append(panel(SOCifyLocale.text("الفرز الذكي"), node("div", { class: "panel-body" }, assistant), true));
     const relationship = window.SOCifyWorkspace?.relationship(current);
     if (relationship) relationship.querySelector("form").dataset.caseForm = "relationship";
@@ -872,15 +1107,15 @@ async function autopsyCase(caseId, { refresh = false, savedForm = null } = {}) {
     if (current.can_update && transitions.length) content.append(autopsyEditPanel(SOCifyLocale.text("حالة القضية"), node("div", { class: "panel-body" }, autopsySummaryForm("status", { status: { required: true, choices: transitions.filter((value) => value !== "closed" || permission("cases.close")) }, reason: { required: true, max: 2000 } }, current, (body, version) => api(`/api/cases/${caseId}/transitions`, { method: "POST", body: { ...body, version } }))), true));
     const schema = { reason: { required: true, max: 500 }, objective: { required: true, max: 2000 }, classification: { choices: autopsy.catalog.classifications, required: true }, attack_outcome: { choices: autopsy.catalog.outcomes, required: true }, alert_verdict: { choices: autopsy.catalog.verdicts, required: true } };
     if (current.can_update && current.status !== "closed") content.append(autopsyEditPanel(SOCifyLocale.text("سبب القضية وهدفها ونتيجتها"), node("div", { class: "panel-body" }, autopsySummaryForm("context", schema, current, (body, version) => api(`/api/cases/${caseId}/context`, { method: "PATCH", body: { ...body, version } }), current.context || { classification: "confidential", attack_outcome: "unknown", alert_verdict: "undetermined" })), true));
-    else content.append(panel(SOCifyLocale.text("ملخص القضية"), node("div", { class: "panel-body" }, [node("p", { text: current.context?.reason || SOCifyLocale.text("قضية موروثة؛ يتطلب ملخصها مراجعة") }), node("p", { text: current.context?.objective || "—" })]), true));
+    else content.append(panel(SOCifyLocale.text("ملخص القضية"), node("div", { class: "panel-body" }, [current.context?.reason ? userText(current.context.reason, "p") : node("p", { text: SOCifyLocale.text("قضية موروثة؛ يتطلب ملخصها مراجعة") }), current.context?.objective ? userText(current.context.objective, "p") : node("p", { text: "—" })]), true));
     const memberColumns = [{ label: SOCifyLocale.text("الاسم"), value: "name" }, { label: SOCifyLocale.text("الدور"), value: (row) => autopsyLabel(row.role) }, { label: SOCifyLocale.text("المسؤولية"), value: (row) => caseResponsibilityLabel(row.responsibility) }, { label: SOCifyLocale.text("أُسندت"), value: (row) => timeNode(row.assigned_at) }];
-    if (current.can_manage && permission("cases.assign")) memberColumns.push({ label: SOCifyLocale.text("الإجراء"), value: row => ["admin", "soc_manager"].includes(row.role) ? "—" : button(SOCifyLocale.text("سحب الوصول"), () => {
+    if (current.can_manage && permission("cases.assign")) memberColumns.push({ label: SOCifyLocale.text("الإجراء"), value: row => ["admin", "soc_manager"].includes(row.role) ? "—" : autopsyRowAction(button(SOCifyLocale.text("سحب الوصول"), () => {
       const buildForm = latest => latest.can_manage && permission("cases.assign") && latest.members.some(member => member.user_id === row.user_id)
         ? autopsySummaryForm(`remove-${row.user_id}`, { reason: { required: true, max: 1000 } }, latest, (body, version) => api(`/api/cases/${caseId}/members/${row.user_id}`, { method: "DELETE", body: { ...body, version } }), {}, () => dialog.close(), { submitLabel: SOCifyLocale.text("سحب الوصول"), reviewReplacement: buildForm })
         : null;
       const form = buildForm(current);
       const dialog = autopsyModal(SOCifyLocale.text("سحب الوصول إلى القضية"), node("div", {}, [node("p", {}, metaLine([node("bdi", { "data-user-content": "true", text: row.name }), node("bdi", { dir: "ltr", text: current.reference })], "")), form]));
-    }) });
+    }), row.name) });
     content.append(panel(SOCifyLocale.text("فريق القضية"), stackedTable(memberColumns, current.members)));
     if (current.can_manage && permission("cases.assign")) {
       content.append(autopsyEditPanel(SOCifyLocale.text("تحديد مسؤولية عضو"), node("div", { class: "panel-body" }, autopsySummaryForm("members", { user_id: { required: true, user: true }, responsibility: { required: true, choices: ["monitoring", "l1", "l2", "investigator", "reviewer", "owner"].map(value => ({ value, label: caseResponsibilityLabel(value) })) } }, current, (body, version) => api(`/api/cases/${caseId}/members`, { method: "POST", body: { ...body, version } })))));
@@ -948,6 +1183,8 @@ async function autopsyStart() {
   const role = document.querySelector("[data-user-role]");
   if (role) role.textContent = autopsyLabel(state.user.role);
   window.SOCifyWorkbench?.navigation();
+  // A session the account policy holds is on the profile page only (initialize in app.js), with nothing else loaded.
+  if (state.restriction) return window.SOCifyAutopsy.profile();
   if (["audit", "admin"].includes(state.section)) {
     const allowed = permission(state.section === "audit" ? "audit.read" : "users.read");
     if (!allowed) {
@@ -964,8 +1201,12 @@ async function autopsyStart() {
   if (!permission("cases.read") && !["profile", "team"].includes(state.section)) {
     finish(emptyState(SOCifyLocale.text("هذا القسم غير متاح لدورك"),null, [linkedButton(SOCifyLocale.text("الملف والأمان"), "/profile")])); return;
   }
-  [autopsy.catalog, autopsy.team] = await Promise.all([permission("cases.read") ? api("/api/autopsy/catalog") : Promise.resolve({}), api("/api/team")]);
-  if (permission("cases.read")) await window.SOCifyWorkspace?.initialize();
+  // The catalogue, the team and the investigation selection are independent: asked for together, right after /me.
+  [autopsy.catalog, autopsy.team] = await Promise.all([
+    permission("cases.read") ? api("/api/autopsy/catalog") : Promise.resolve({}),
+    api("/api/team"),
+    permission("cases.read") ? window.SOCifyWorkspace?.initialize() : null,
+  ]);
   window.SOCifyWorkbench?.navigation();
   const caseId = document.querySelector('meta[name="case-id"]')?.content;
   if (state.section === "performance") return window.SOCifyInsights.performance();

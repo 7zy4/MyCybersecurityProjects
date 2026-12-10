@@ -26,10 +26,10 @@ WORKDIR /app
 
 FROM runtime-base AS app
 # Only what the services run, the most often edited last; tests, docs and tools never enter an image (and never
-# invalidate one). .dockerignore still drops bytecode and local files inside these folders.
+# invalidate one). deploy/ belongs to the ingress, which copies its NGINX configuration itself. .dockerignore still
+# drops bytecode and local files inside these folders.
 COPY LICENSE THIRD_PARTY_NOTICES.md app.py gunicorn.conf.py ./
 COPY data ./data
-COPY deploy ./deploy
 COPY templates ./templates
 COPY static ./static
 # The service commands, health checks and operator tools by name: demo, Codespaces, local development and test-runner
@@ -50,7 +50,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["pyt
 CMD ["gunicorn", "--config", "gunicorn.conf.py", "app:app"]
 
 FROM runtime-base AS analysis-base
-RUN --mount=type=secret,id=build_ca,mode=0444 --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked build_ca_path=/etc/ssl/certs/ca-certificates.crt; if [ -f /run/secrets/build_ca ]; then build_ca_path=/run/secrets/build_ca; fi; apt-get -o Acquire::https::CaInfo="$build_ca_path" update && apt-get -o Acquire::https::CaInfo="$build_ca_path" install --yes --no-install-recommends libseccomp2 fontconfig && rm -rf /data
+# The analysis service holds no database, outbox or backup: their directories are removed, so a volume mounted there
+# by mistake is refused at start-up (scripts/run_analysis_service.py) rather than used.
+RUN --mount=type=secret,id=build_ca,mode=0444 --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked build_ca_path=/etc/ssl/certs/ca-certificates.crt; if [ -f /run/secrets/build_ca ]; then build_ca_path=/run/secrets/build_ca; fi; apt-get -o Acquire::https::CaInfo="$build_ca_path" update && apt-get -o Acquire::https::CaInfo="$build_ca_path" install --yes --no-install-recommends libseccomp2 fontconfig && rm -rf /data /outbox /backups
 # Warm the system Fontconfig cache at build time, in the read-only image: the report process may read
 # /var/cache/fontconfig inside its Landlock boundary, so no render spends CPU scanning the font directories. The
 # report faces are loaded by WeasyPrint from /app/static/fonts, so this layer does not depend on the application.
@@ -91,11 +93,13 @@ CMD ["python", "-m", "pytest", "-q"]
 
 FROM test AS test-e2e
 USER root
-# git (the decision journeys record the checked revision) and poppler (pdftotext and pdftoppm read rendered reports).
-RUN --mount=type=secret,id=build_ca,mode=0444 --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked build_ca_path=/etc/ssl/certs/ca-certificates.crt; if [ -f /run/secrets/build_ca ]; then build_ca_path=/run/secrets/build_ca; fi; apt-get -o Acquire::https::CaInfo="$build_ca_path" update && apt-get -o Acquire::https::CaInfo="$build_ca_path" install --yes --no-install-recommends git poppler-utils && git config --system --add safe.directory '*'
+# poppler: pdftotext and pdftoppm read rendered reports.
+RUN --mount=type=secret,id=build_ca,mode=0444 --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked build_ca_path=/etc/ssl/certs/ca-certificates.crt; if [ -f /run/secrets/build_ca ]; then build_ca_path=/run/secrets/build_ca; fi; apt-get -o Acquire::https::CaInfo="$build_ca_path" update && apt-get -o Acquire::https::CaInfo="$build_ca_path" install --yes --no-install-recommends poppler-utils
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked /venv/bin/python -m playwright install --with-deps chromium && chmod -R a+rX /ms-playwright
+# Playwright runs apt itself and downloads the browser with Node, so the build CA reaches them through a temporary apt
+# setting (removed in the same step) and NODE_EXTRA_CA_CERTS.
+RUN --mount=type=secret,id=build_ca,mode=0444 --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked if [ -f /run/secrets/build_ca ]; then echo 'Acquire::https::CaInfo "/run/secrets/build_ca";' > /etc/apt/apt.conf.d/99-build-ca && export NODE_EXTRA_CA_CERTS=/run/secrets/build_ca; fi; /venv/bin/python -m playwright install --with-deps chromium; status=$?; rm -f /etc/apt/apt.conf.d/99-build-ca; [ "$status" -eq 0 ] && chmod -R a+rX /ms-playwright
 # axe-core for the accessibility checks: the same script CI runs, which verifies the registry's published SHA-512.
 COPY tools/fetch_axe_core.py /tmp/fetch_axe_core.py
-RUN python /tmp/fetch_axe_core.py /work/node_modules/axe-core/axe.min.js && rm /tmp/fetch_axe_core.py && chown -R socify:socify /work
+RUN --mount=type=secret,id=build_ca,mode=0444 if [ -f /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca; fi; python /tmp/fetch_axe_core.py /work/node_modules/axe-core/axe.min.js && rm /tmp/fetch_axe_core.py && chown -R socify:socify /work
 USER socify

@@ -1,4 +1,12 @@
 <!doctype html>
+{#- A watchlist alert in the report's words: the match, the indicator's type and value, the entry's note and the event.
+    Its stored reason is a fixed English sentence. The value and the note a person typed are isolated in their own
+    direction; the words are translated with the page (data-ui-copy). -#}
+{%- macro watchlist_reason(match) -%}
+<span class="meta-line"><span data-ui-copy>تطابق مع قائمة المراقبة</span><span class="meta-separator"> | </span><span><span data-ui-copy>{{ indicator_words.get(match["indicator_type"], match["indicator_type"]) }}</span> <bdi dir="ltr">{{ match["indicator_value"] }}</bdi></span>
+{%- if match["note"] %}<span class="meta-separator"> | </span>{% if match["note"] in note_words %}<span data-ui-copy>{{ note_words[match["note"]] }}</span>{% elif match["note"].startswith("email_attachment:") %}<span><span data-ui-copy>{{ attachment_words }}</span> <bdi dir="auto">{{ match["note"][17:] }}</bdi></span>{% else %}<bdi dir="auto">{{ match["note"] }}</bdi>{% endif %}{% endif %}
+{%- if match["event_id"] %}<span class="meta-separator"> | </span><span><span data-ui-copy>السجل</span> <bdi dir="ltr">#{{ match["event_id"] }}</bdi></span>{% endif %}</span>
+{%- endmacro %}
 <html lang="ar" dir="rtl" data-theme="light">
 <head>
   <meta charset="utf-8">
@@ -8,7 +16,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='fonts.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='tokens.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='quick-report-print.css') }}">
-  <script src="{{ url_for('static', filename='localization.js') }}"></script>
+  <script src="{{ url_for('static', filename='interface-language.js') }}" data-english-catalog="{{ url_for('static', filename='localization.js') }}"></script>
   <script src="{{ url_for('static', filename='quick-report-print.js') }}" defer></script>
 </head>
 <body>
@@ -36,7 +44,9 @@
       <div class="meta-item"><strong data-ui-copy>المسؤول عن التحقيق</strong>{% if cmeta["owner_name"] %}<bdi dir="auto">{{ cmeta["owner_name"] }}</bdi>{% else %}<span data-ui-copy>غير مسند</span>{% endif %}</div>
       <div class="meta-item"><strong data-ui-copy>الخطورة والحالة</strong><span class="meta-line"><span data-ui-copy>{{ label(cmeta["severity"]) | dash }}</span><span class="meta-separator"> | </span><span data-ui-copy>{{ label(cmeta["status"]) | dash }}</span></span></div>
       <div class="meta-item"><strong data-ui-copy>إجمالي السجلات المفحوصة</strong>{{ summary["logs_count"] | dash }}</div>
-      <div class="meta-item"><strong data-ui-copy>التنبيهات وتطابقات المراقبة</strong><span class="meta-line"><span>{{ summary["alerts_count"] | dash }} <span data-ui-copy>تنبيه</span></span><span class="meta-separator"> | </span><span>{{ summary["watchlist_hits_count"] | dash }} <span data-ui-copy>تطابق مراقبة</span></span></span></div>
+      {#- Each count follows its label, so it reads right for any number in both languages (a noun after the number would
+          need its form for that number). -#}
+      <div class="meta-item"><strong data-ui-copy>التنبيهات وتطابقات المراقبة</strong><span class="meta-line"><span><span data-ui-copy>التنبيهات</span>: {{ summary["alerts_count"] | dash }}</span><span class="meta-separator"> | </span><span><span data-ui-copy>تطابقات المراقبة</span>: {{ summary["watchlist_hits_count"] | dash }}</span></span></div>
       <div class="meta-item"><strong><span data-ui-copy>وقت التوليد</span> <bdi dir="ltr">(UTC)</bdi></strong><bdi class="mono" dir="ltr">{{ generated_at | dash }}</bdi></div>
     </section>
 
@@ -52,16 +62,16 @@
     <h2 class="section-title" data-ui-copy>التنبيهات</h2>
     <table class="evidence-table">
       <thead data-ui-copy><tr><th>المعرف</th><th>الخطورة</th><th>القاعدة / سبب التنبيه</th><th>وقت الرصد <bdi dir="ltr">(UTC)</bdi></th></tr></thead>
-      <tbody>{% for a in summary["alerts"] %}<tr><td><code dir="ltr">{{ a["alert_id"] | dash }}</code></td><td><span class="badge {{ tone(a["severity"]) }}" data-ui-copy>{{ label(a["severity"]) | dash }}</span></td><td><bdi dir="auto">{{ a["reason"] | dash }}</bdi></td><td><bdi class="mono" dir="ltr">{{ a["detected_at"] | utc_time }}</bdi></td></tr>{% else %}<tr><td colspan="4" data-ui-copy>لا توجد تنبيهات مسجلة في القضية حتى لحظة التقرير.</td></tr>{% endfor %}</tbody>
+      <tbody>{% for a in summary["alerts"] %}<tr><td><code dir="ltr">{{ a["alert_id"] | dash }}</code></td><td><span class="badge {{ tone(a["severity"]) }}" data-ui-copy>{{ label(a["severity"]) | dash }}</span></td><td>{% if a["watchlist_match"] %}{{ watchlist_reason(a["watchlist_match"]) }}{% else %}<bdi dir="auto">{{ a["reason"] | dash }}</bdi>{% endif %}</td><td><bdi class="mono" dir="ltr">{{ a["detected_at"] | utc_time }}</bdi></td></tr>{% else %}<tr><td colspan="4" data-ui-copy>لا توجد تنبيهات مسجلة في القضية حتى لحظة التقرير.</td></tr>{% endfor %}</tbody>
     </table>
 
     {#- A small, explicit projection of each review and shared note; never a dump of review or log JSON. -#}
-    <h2 class="section-title">{{ bilingual("التقييم والملاحظات (Assessment and Notes)") }}</h2>
+    <h2 class="section-title">{{ bilingual("التقييم والملاحظات (Assessment and notes)") }}</h2>
     {%- if summary["alerts"] | length < summary["alerts_count"] %}<p>{{ bilingual("المعروض %d من %d (Showing %d of %d)" | format(summary["alerts"] | length, summary["alerts_count"], summary["alerts"] | length, summary["alerts_count"])) }}</p>{% endif %}
-    {%- for alert in summary["alerts"] %}<section class="note-box report-narrative"><h3><code dir="ltr">{{ alert["alert_id"] | dash }}</code></h3><p><span class="meta-line"><span>{{ bilingual("حكم التنبيه (Alert verdict)") }}: <span data-ui-copy>{{ label(alert["review"]["verdict"]) | dash }}</span></span><span class="meta-separator"> | </span><span>{{ bilingual("نتيجة الهجوم (Attack outcome)") }}: <span data-ui-copy>{{ label(alert["review"]["attack_outcome"]) | dash }}</span></span></span></p>{% if alert["review"]["reason"] %}<p dir="auto">{{ alert["review"]["reason"] }}</p>{% endif %}</section>{% endfor -%}
-    <h3>{{ bilingual("ملاحظات الأدلة المشتركة (Shared Evidence Notes)") }}</h3>
+    {%- for alert in summary["alerts"] %}<section class="note-box report-narrative"><h3><code dir="ltr">{{ alert["alert_id"] | dash }}</code></h3><p><span class="meta-line"><span>{{ bilingual("حكم التنبيه (Alert verdict)") }}: <span data-ui-copy>{{ label(alert["review"]["verdict"]) | dash }}</span></span><span class="meta-separator"> | </span><span>{{ bilingual("نتيجة الهجوم (Attack outcome)") }}: <span data-ui-copy>{{ label(alert["review"]["attack_outcome"]) | dash }}</span></span></span></p>{% if alert["review"]["reason"] %}<p dir="auto">{{ alert["review"]["reason"] }}</p>{% endif %}</section>{% else %}<p data-ui-copy>لا توجد تقييمات للتنبيهات حتى لحظة التقرير.</p>{% endfor -%}
+    <h3>{{ bilingual("ملاحظات الأدلة المشتركة (Shared evidence notes)") }}</h3>
     {%- if summary["evidence_notes"] | length < summary["evidence_notes_count"] %}<p>{{ bilingual("المعروض %d من %d (Showing %d of %d)" | format(summary["evidence_notes"] | length, summary["evidence_notes_count"], summary["evidence_notes"] | length, summary["evidence_notes_count"])) }}</p>{% endif %}
-    {%- for note in summary["evidence_notes"] %}<section class="note-box report-narrative"><h3 dir="auto">{{ note["title"] | dash }}</h3><p><span class="meta-line"><span>{{ bilingual("مرجع السجل (Log reference)") }}: <bdi dir="ltr">{{ note["event_id"] | dash }}</bdi></span><span class="meta-separator"> | </span><bdi dir="auto">{{ note["event_title"] | dash }}</bdi></span><br>{{ bilingual("وقت الحدث (Event time)") }} <bdi dir="ltr">(UTC)</bdi>: <bdi class="mono" dir="ltr">{{ note["event_time"] | utc_time }}</bdi><br>{{ bilingual("وقت التوثيق (Documentation time)") }} <bdi dir="ltr">(UTC)</bdi>: <bdi class="mono" dir="ltr">{{ note["documented_at"] | utc_time }}</bdi></p><p dir="auto">{{ note["notes"] | dash }}</p><p><strong>{{ bilingual("وصف الدليل (Evidence description)") }}:</strong> <bdi dir="auto">{{ note["source_description"] | dash }}</bdi></p></section>{% endfor %}
+    {%- for note in summary["evidence_notes"] %}<section class="note-box report-narrative"><h3 dir="auto">{{ note["title"] | dash }}</h3><p><span class="meta-line"><span>{{ bilingual("مرجع السجل (Log reference)") }}: <bdi dir="ltr">{{ note["event_id"] | dash }}</bdi></span><span class="meta-separator"> | </span><bdi dir="auto">{{ note["event_title"] | dash }}</bdi></span><br>{{ bilingual("وقت الحدث (Event time)") }} <bdi dir="ltr">(UTC)</bdi>: <bdi class="mono" dir="ltr">{{ note["event_time"] | utc_time }}</bdi><br>{{ bilingual("وقت التوثيق (Documentation time)") }} <bdi dir="ltr">(UTC)</bdi>: <bdi class="mono" dir="ltr">{{ note["documented_at"] | utc_time }}</bdi></p><p dir="auto">{{ note["notes"] | dash }}</p><p><strong>{{ bilingual("وصف الدليل (Evidence description)") }}:</strong> <bdi dir="auto">{{ note["source_description"] | dash }}</bdi></p></section>{% else %}<p data-ui-copy>لا توجد ملاحظات أدلة مشتركة حتى لحظة التقرير.</p>{% endfor %}
 
     <h2 class="section-title" data-ui-copy>فحص الملفات والبريد</h2>
     <table class="evidence-table">

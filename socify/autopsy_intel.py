@@ -6,11 +6,13 @@ from datetime import UTC, datetime
 
 from flask import Blueprint, jsonify, request
 
+from .api_contract import answers, integer, query, request_body, text
 from .autopsy_api import insert_record
 from .autopsy_domain import canonical, custody, normalize_indicator, text_value
 from .cases import _case_row
 from .db import get_db, inserted_id, transaction
 from .security import actor_id, error_response, require_permission, workspace_id
+from .telemetry import sha256_from_hashes
 from .timeutils import iso_now, iso_timestamp, parse_timestamp, utc_now
 from .validation import ValidationError, public_error_message
 
@@ -176,6 +178,7 @@ def convert_intelligence(content, format_name):
 
 
 @autopsy_intel_api.get("/api/autopsy/intelligence")
+@answers(200)
 @require_permission("cases.read")
 def list_bundles():
     rows = (
@@ -197,12 +200,28 @@ def list_bundles():
 
 
 @autopsy_intel_api.post("/api/autopsy/intelligence")
+@answers(201, 409, 422)
 @require_permission("intel.manage")
+@request_body(
+    {
+        "name": text(160, min_length=1),
+        "version": text(80, min_length=1, description="A saved version is never changed; a new one is imported instead"),
+        "source": text(500, min_length=1),
+        "license": text(500, min_length=1),
+        "expires_at": text(format="date-time", description="With its time zone, in the future"),
+        "format": text(choices=("flat", "geoip", "stix21", "misp")),
+        "content": {
+            "type": ["array", "object"],
+            "description": "The source as published (at most 2 MiB with its format): a list of entries for flat and geoip, a STIX 2.1 bundle, or a MISP event export",
+        },
+    },
+    required=("name", "version", "source", "license", "expires_at", "format", "content"),
+)
 def import_bundle():
     data = request.get_json(silent=True)
     request_key = request.headers.get("Idempotency-Key")
     try:
-        if not isinstance(data, dict) or set(data) != {"name", "version", "source", "license", "expires_at", "format", "content"}:
+        if not isinstance(data, dict) or not {"name", "version", "source", "license", "expires_at", "format", "content"} <= data.keys():
             raise ValidationError("حدد الاسم والإصدار والمصدر والرخصة والصلاحية والصيغة والمحتوى المحلي")
         if request_key is not None and not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", request_key):
             raise ValidationError("معرف إعادة المحاولة غير صالح")
@@ -295,6 +314,7 @@ def _import_receipt(request_key, request_hash):
 
 
 @autopsy_intel_api.post("/api/autopsy/intelligence/<int:bundle_id>/activate")
+@answers(200, 404, 409)
 @require_permission("intel.manage")
 def activate_bundle(bundle_id):
     from .audit import record_audit
@@ -380,8 +400,10 @@ def enrich_imported_event(job, event_id):
         return
     configuration = intelligence_configuration(job["workspace_id"])
     values = [("ip", row["source_ip"]), ("ip", row["destination_ip"]), ("domain", row["hostname"])]
-    if row["file_hash"] and re.fullmatch(r"[0-9a-fA-F]{64}", row["file_hash"]):
-        values.append(("sha256", row["file_hash"]))
+    # A bare digest, or the SHA-256 a labelled list names (an event stored while the Sysmon parser kept the list).
+    digest = sha256_from_hashes(row["file_hash"])
+    if digest:
+        values.append(("sha256", digest))
     for kind, raw in values:
         if not raw:
             continue
@@ -412,6 +434,8 @@ def enrich_imported_event(job, event_id):
 
 
 @autopsy_intel_api.get("/api/cases/<int:case_id>/observables")
+@answers(200, 403, 404, 422)
+@query({"page": integer(1, 1000000, default=1)})
 @require_permission("cases.read")
 def case_observables(case_id):
     if not _case_row(case_id):
@@ -454,6 +478,7 @@ def case_observables(case_id):
 
 
 @autopsy_intel_api.post("/api/cases/<int:case_id>/observables/<int:observable_id>/enrich")
+@answers(200, 403, 404, 409, 422)
 @require_permission("cases.update")
 def enrich_observable(case_id, observable_id):
     case = _case_row(case_id)
@@ -469,7 +494,11 @@ def enrich_observable(case_id, observable_id):
         row = get_db().execute("SELECT * FROM autopsy_observables WHERE case_id=? AND id=?", (case_id, observable_id)).fetchone()
         if not row:
             return error_response("OBSERVABLE_NOT_FOUND", "المؤشر المرصود غير متاح", 404)
-        result = lookup_local(workspace_id(), row["type"], row["value"])
+        try:
+            result = lookup_local(workspace_id(), row["type"], row["value"])
+        except ValueError:
+            # An address kept with a zone (fe80::1%eth0) by an earlier version, which no longer reads as an indicator.
+            return error_response("INVALID_OBSERVABLE", "قيمة المؤشر غير صالحة", 422)
         get_db().execute("UPDATE autopsy_observables SET enrichment=? WHERE id=?", (canonical(result), observable_id))
         identifier = insert_record(case_id, "analysis", {"analysis_type": "local_intelligence", "observable_id": observable_id, **result})
         custody(case_id, "observable_enriched_locally", {"observable_id": observable_id, "record_id": identifier})

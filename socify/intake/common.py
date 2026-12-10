@@ -15,7 +15,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from ..timeutils import parse_timestamp
+from ..timeutils import iso_stamp, parse_timestamp
 from ..validation import TECHNIQUE_ID, ValidationError
 
 SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -83,11 +83,19 @@ def severity_score(score: object, bands: Iterable[tuple[float, str]], default: s
     return default
 
 
+# Unix seconds written as text, with an optional fraction: Splunk's webhook alert action sends a result row's _time so
+# ("1700000000.000"). ISO text from any adapter still needs its time zone.
+UNIX_TEXT = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,9})?")
+
+
 def timestamp(value: object) -> str | None:
+    """An alert's time as a stored stamp (UTC, six fraction digits, so stamps compare as text), or None when unreadable."""
     if value in (None, ""):
         return None
+    if isinstance(value, str) and UNIX_TEXT.fullmatch(value.strip()):
+        value = float(value.strip())
     try:
-        return parse_timestamp(value).isoformat().replace("+00:00", "Z")
+        return iso_stamp(parse_timestamp(value))
     except (ValidationError, ValueError, TypeError, OverflowError):
         return None
 

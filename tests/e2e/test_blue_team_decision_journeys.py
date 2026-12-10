@@ -3,7 +3,6 @@
 import hashlib
 import json
 import shutil
-import subprocess
 from contextlib import contextmanager
 from email.message import EmailMessage
 from email.policy import SMTP
@@ -22,40 +21,14 @@ from tests.e2e.test_review_workflow import ARTIFACTS as JOURNEYS
 from tests.e2e.test_review_workflow import review_session
 
 ARTIFACTS = Path("artifacts/e2e/blue-team")
-FILES = (
-    "socify/soc_insights.py",
-    "socify/autopsy_ingestion.py",
-    "socify/events.py",
-    "socify/autopsy_email.py",
-    "static/soc-insights.js",
-    "static/autopsy_analysis.js",
-    "static/autopsy_data.js",
-)
-
-
-def fingerprints():
-    return {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in FILES}
 
 
 @contextmanager
 def decision_session(app, language, scenario):
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     try:
-        with review_session(app, language, scenario) as (j, manager, result):
-            result["plan_id"] = {
-                "blue-backfill-case-versus-event-time": "NEXT-19",
-                "blue-sibling-attachments-same-name": "NEXT-24",
-                "blue-reused-hostname-dated-observations": "NEXT-31",
-                "blue-ipv6-equivalent-evidence-search": "NEXT-32",
-            }[scenario]
-            result["phase"] = "development acceptance before the integrated publication gate"
-            result["human_participants"] = 0
-            result["checked_revision"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()  # noqa: S603,S607
-            result["production_hashes_before"] = fingerprints()
-            try:
-                yield j, manager, result
-            finally:
-                result["production_hashes_after"] = fingerprints()
+        with review_session(app, language, scenario) as session:
+            yield session
     finally:
         for path in JOURNEYS.glob(f"{scenario}-{language}*"):
             shutil.copy2(path, ARTIFACTS / path.name)
@@ -136,7 +109,6 @@ def test_historical_event_is_not_described_as_current_attack_volume(app, languag
         snapshot = conclude(j, note)
         assert occurred[:10] in json.dumps(snapshot["payload"])
         capture(j, scenario, language, "reported")
-        result["plan_id"] = "NEXT-19"
         result["outcomes"] = [
             "Current case workload distinguished from historical event time",
             "Actual alert and raw record inspected",
@@ -170,7 +142,9 @@ def test_same_name_attachment_siblings_remain_distinguishable_in_the_report(app,
         attachments = reviews(j)["items"][0]["payload"]["attachments"]
         assert len(attachments) == 2 and {item["sha256"] for item in attachments} == {benign_digest, suspicious_digest}
         capture(j, scenario, language, "comparison")
-        j.click("button", "+ قائمة المراقبة", suspicious_row)
+        # One such button per row, named with the value it adds.
+        suspicious_row.get_by_role("button", name=f"{j.text('+ قائمة المراقبة')}: {suspicious_digest}", exact=True).click()
+        j.settle()
         watchlist = j.page.evaluate("() => api('/api/watchlist')")["items"]
         assert [item["value"] for item in watchlist] == [suspicious_digest]
         j.page.goto(j.case_url)
@@ -180,7 +154,6 @@ def test_same_name_attachment_siblings_remain_distinguishable_in_the_report(app,
         saved = json.dumps(snapshot["payload"])
         assert suspicious_digest in saved and benign_digest in saved and not external
         capture(j, scenario, language, "reported")
-        result["plan_id"] = "NEXT-24"
         result["outcomes"] = [
             "Both same-name attachments remained separately identifiable",
             "Only the mismatched attachment was selected for watchlisting",
@@ -240,7 +213,6 @@ def test_reused_hostname_is_dated_case_evidence_not_a_live_contained_device(app,
         saved = json.dumps(snapshot["payload"])
         assert "192.0.2.99" not in saved and "unrelated.operator" not in saved
         capture(j, scenario, language, "reported")
-        result["plan_id"] = "NEXT-31"
         result["outcomes"] = [
             "Both dated observations remained visible with their own address and account",
             "Same-name host in another case was excluded",
@@ -305,7 +277,6 @@ def test_ipv6_search_finds_equivalent_retained_addresses_without_merging_another
             j.page.wait_for_function("summary => summary.parentElement.open && summary.parentElement.children.length > 1", arg=summary)
         expect(record_data.get_by_text(note, exact=True)).to_be_visible()
         capture(j, scenario, language, "reported")
-        result["plan_id"] = "NEXT-32"
         result["outcomes"] = [
             "Equivalent IPv6 representations found through the visible log search",
             "Different address excluded",

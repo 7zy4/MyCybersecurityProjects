@@ -10,6 +10,7 @@ import dpkt
 import pytest
 
 from socify.packet_ingestion import _dns_question, _tls_name, packet_records
+from socify.validation import ValidationError, public_error_message
 
 HEADER = b"\x12\x34\x01\x00" + b"\x00\x01" + b"\x00" * 6  # one question
 
@@ -109,20 +110,27 @@ def test_a_frame_that_is_not_ip_is_skipped():
 
 def test_a_broken_frame_is_kept_as_its_parse_error_and_the_next_one_is_read():
     records = list(packet_records(_capture([b"\x45\x00\x00", _dns_packet()], linktype=dpkt.pcap.DLT_RAW), "lab", 10))
-    assert records[0]["__parse_error"].startswith("frame 1:") and records[0]["provenance"]["frame_number"] == 1
+    assert records[0]["__parse_error"] == "تعذرت قراءة الإطار؛ قد يكون تالفًا أو مقطوعًا"
+    # Reported at its frame: the import stores a rejected row at its provenance row.
+    assert records[0]["provenance"]["frame_number"] == records[0]["provenance"]["row"] == 1
     assert records[1]["source_ip"] == "10.0.0.5" and records[1]["normalized_fields"]["dns_question"] == "example.org"
 
 
 @pytest.mark.parametrize(
-    ("content", "maximum"),
+    ("content", "maximum", "reason"),
     [
-        (_capture([_udp_dns_frame()], linktype=dpkt.pcap.DLT_NULL), 10),  # unsupported link type
-        (_capture([_udp_dns_frame()] * 3), 2),  # more packets than allowed
-        (_capture([_udp_dns_frame()[:14] + b"\x00" * 1048577]), 10),  # a frame over 1 MiB
-        (b"\xd4\xc3\xb2\xa1" + b"\x00" * 10, 10),  # a truncated file header
-        (b"not a capture at all, just text", 10),
+        (_capture([_udp_dns_frame()], linktype=dpkt.pcap.DLT_NULL), 10, "نوع الربط في الالتقاط غير مدعوم؛ يبقى الالتقاط الأصلي محفوظًا"),
+        (_capture([_udp_dns_frame()] * 3), 2, "عدد الحزم يتجاوز حد السجلات المضبوط"),
+        (_capture([_udp_dns_frame()[:14] + b"\x00" * 1048577]), 10, "إطار ملتقط يتجاوز 1 MiB"),
+        (b"\xd4\xc3\xb2\xa1" + b"\x00" * 10, 10, None),  # a truncated file header
+        (b"not a capture at all, just text", 10, None),
     ],
+    ids=["link-type", "packet-count", "frame-size", "truncated-header", "not-a-capture"],
 )
-def test_a_capture_that_cannot_be_read_safely_is_refused(content, maximum):
-    with pytest.raises(ValueError):
+def test_a_capture_that_cannot_be_read_safely_is_refused(content, maximum, reason):
+    with pytest.raises(ValueError) as refused:
         list(packet_records(content, "lab", maximum))
+    # A refusal written for the analyst reaches the import with its own words; a file the reader cannot parse at all
+    # takes the import's general message (socify.ingestion), never the library's.
+    assert isinstance(refused.value, ValidationError) == (reason is not None)
+    assert public_error_message(refused.value, "fallback") == (reason or "fallback")

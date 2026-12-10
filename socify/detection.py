@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+from .case_states import NO_NEW_WORK
 from .db import inserted_id
 from .schema import public_id
 from .security import parse_json_object
-from .timeutils import iso_now, parse_timestamp
+from .timeutils import iso_now, iso_timestamp, parse_timestamp, utc_now
 
 FIELDS = {
     "source_type",
@@ -27,6 +28,7 @@ FIELDS = {
     "process_name",
     "parent_process",
     "file_hash",
+    "hashes",
     "http_status",
     "action",
     "outcome",
@@ -98,9 +100,12 @@ def _event_value(event: dict[str, Any], field: str) -> Any:
             normalized = json.loads(normalized)
         except json.JSONDecodeError:
             normalized = {}
-    if isinstance(normalized, dict):
-        return normalized.get(field)
-    return None
+    value = normalized.get(field) if isinstance(normalized, dict) else None
+    if field == "hashes" and value is None:
+        # Every hash a sensor wrote, as one labelled list (Sysmon's Hashes); an event with no list (stored before the list
+        # was kept, or from a source that writes one digest) answers with its file hash, so a rule on hashes still matches it.
+        return event.get("file_hash")
+    return value
 
 
 def _coerce_number(value: Any) -> float | None:
@@ -124,9 +129,10 @@ def _leaf_matches(condition: dict[str, Any], event: dict[str, Any]) -> tuple[boo
     elif operator == "boolean":
         matched = isinstance(actual, bool) and actual is bool(expected)
     elif operator == "equals":
-        matched = actual == expected or str(actual).casefold() == str(expected).casefold()
+        # A field the event does not have equals nothing (not even the text "none"), and differs from every value.
+        matched = actual is not None and (actual == expected or str(actual).casefold() == str(expected).casefold())
     elif operator == "not_equals":
-        matched = not (actual == expected or str(actual).casefold() == str(expected).casefold())
+        matched = actual is None or not (actual == expected or str(actual).casefold() == str(expected).casefold())
     elif operator == "contains":
         matched = expected in actual if isinstance(actual, list) else str(expected).casefold() in str(actual or "").casefold()
     elif operator == "not_contains":
@@ -136,7 +142,9 @@ def _leaf_matches(condition: dict[str, Any], event: dict[str, Any]) -> tuple[boo
     elif operator == "ends_with":
         matched = str(actual or "").casefold().endswith(str(expected).casefold())
     elif operator == "in":
-        matched = isinstance(expected, list) and any(actual == item or str(actual).casefold() == str(item).casefold() for item in expected)
+        matched = (
+            actual is not None and isinstance(expected, list) and any(actual == item or str(actual).casefold() == str(item).casefold() for item in expected)
+        )
     elif operator in {"gt", "gte", "lt", "lte"}:
         left = _coerce_number(actual)
         right = _coerce_number(expected)
@@ -183,8 +191,17 @@ def _validate_condition(node: object, path: str, depth: int, errors: list[str], 
             errors.append(f"{path}.operator: unsupported operator")
         if operator != "exists" and "value" not in node:
             errors.append(f"{path}.value: value is required")
-        if operator == "in" and (not isinstance(node.get("value"), list) or len(node.get("value", [])) > 100):
+        value = node.get("value")
+        if operator == "in" and (not isinstance(value, list) or len(value) > 100):
             errors.append(f"{path}.value: in requires a list with at most 100 items")
+        # A value the operator can never compare is refused: such a condition was saved and published, then never matched.
+        # Numeric text ("0.8") compares as a number, as it always has.
+        if operator in {"gt", "gte", "lt", "lte"} and "value" in node and _coerce_number(value) is None:
+            errors.append(f"{path}.value: {operator} requires a finite number")
+        if operator == "boolean" and "value" in node and not isinstance(value, bool):
+            errors.append(f"{path}.value: boolean requires true or false")
+        if operator in {"contains", "not_contains", "starts_with", "ends_with"} and "value" in node and not isinstance(value, str):
+            errors.append(f"{path}.value: {operator} requires text")
         if operator == "cidr":
             try:
                 ipaddress.ip_network(str(node.get("value")), strict=False)
@@ -304,21 +321,27 @@ def _group_key(event: dict[str, Any], fields: list[str]) -> str:
     return "|".join(values) if values else "global"
 
 
+def _second(moment) -> str:
+    """The moment's whole second as stored text ("YYYY-MM-DDTHH:MM:SS"), a prefix of every stamp written in that second."""
+    return moment.isoformat()[:19]
+
+
 def _candidate_events(connection: sqlite3.Connection, event: dict[str, Any], seconds: int) -> list[dict[str, Any]]:
+    """The scope's events inside the window, in the order of the instants their times name.
+
+    Stored times leave a zero fraction out ("…:05Z" beside "…:05.250000Z"), so as text a whole second sorts after
+    every fraction of it. The index reads whole seconds around the window; the instants themselves decide what is in
+    it and in what order."""
     end = parse_timestamp(event["event_time"])
     start = end - timedelta(seconds=seconds)
     rows = connection.execute(
         """SELECT * FROM security_events
-        WHERE workspace_id = ? AND owner_case_id IS ? AND autopsy_active = 1 AND source != 'rules_engine' AND event_time >= ? AND event_time <= ?
+        WHERE workspace_id = ? AND owner_case_id IS ? AND autopsy_active = 1 AND source != 'rules_engine' AND event_time >= ? AND event_time < ?
         ORDER BY event_time, id LIMIT 20000""",
-        (
-            event["workspace_id"],
-            event.get("owner_case_id"),
-            start.isoformat().replace("+00:00", "Z"),
-            end.isoformat().replace("+00:00", "Z"),
-        ),
+        (event["workspace_id"], event.get("owner_case_id"), _second(start), _second(end + timedelta(seconds=1))),
     ).fetchall()
-    return [_event_dict(row) for row in rows]
+    timed = [(parse_timestamp(row["event_time"]), int(row["id"]), row) for row in rows]
+    return [_event_dict(row) for moment, _, row in sorted(timed, key=lambda item: item[:2]) if start <= moment <= end]
 
 
 def evaluate_dsl(connection: sqlite3.Connection, dsl: dict[str, Any], event: dict[str, Any]) -> Evaluation:
@@ -342,11 +365,18 @@ def evaluate_dsl(connection: sqlite3.Connection, dsl: dict[str, Any], event: dic
     threshold = int(window["threshold"])
     group_fields = [str(item) for item in window.get("group_by", [])]
     target_group = _group_key(event, group_fields)
-    max_time_row = connection.execute(
-        "SELECT MAX(event_time) FROM security_events WHERE workspace_id = ? AND owner_case_id IS ? AND autopsy_active = 1 AND source != 'rules_engine'",
-        (event["workspace_id"], event.get("owner_case_id")),
-    ).fetchone()
-    max_time = parse_timestamp(max_time_row[0]) if max_time_row and max_time_row[0] else parse_timestamp(event["event_time"])
+    # The scope's newest time: the stamps of the newest second, read as instants (as text a whole second sorts after
+    # every fraction of it, so MAX alone could name an earlier moment of that second).
+    newest = connection.execute(
+        """SELECT event_time FROM security_events WHERE workspace_id = ? AND owner_case_id IS ? AND autopsy_active = 1 AND source != 'rules_engine'
+        AND event_time >= (SELECT substr(MAX(event_time), 1, 19) FROM security_events
+            WHERE workspace_id = ? AND owner_case_id IS ? AND autopsy_active = 1 AND source != 'rules_engine')""",
+        (event["workspace_id"], event.get("owner_case_id"), event["workspace_id"], event.get("owner_case_id")),
+    ).fetchall()
+    max_time = max((parse_timestamp(row[0]) for row in newest), default=parse_timestamp(event["event_time"]))
+    # One event stamped by a wrong clock in the future would make every later event "late" by years and silence the
+    # scope's window rules; the newest time counts at most as now.
+    max_time = min(max_time, utc_now())
     lateness = int((max_time - parse_timestamp(event["event_time"])).total_seconds())
     allowed_lateness = int(window.get("allowed_lateness_seconds", 86400))
     if lateness > allowed_lateness:
@@ -414,6 +444,82 @@ def evaluate_dsl(connection: sqlite3.Connection, dsl: dict[str, Any], event: dic
     return Evaluation(matched, event_ids if matched else (), trace, target_group)
 
 
+# How long after it was raised a growing window alert still takes events: the default allowed lateness of the built-in
+# rules. An attack nobody has looked at then raises a new alert once a day, never one alert per event.
+GROWING_ALERT_HOURS = 24
+
+
+def _alert_takes_events(connection: sqlite3.Connection, alert_id: int, event: dict[str, Any]) -> bool:
+    """Whether a window alert may still grow by ``event``: nobody has judged it (a review verdict other than undetermined,
+    in any case), it is in no case or one of its cases still takes new work, and the event is less than
+    GROWING_ALERT_HOURS after the alert was raised. An alert a person judged, or whose every case is finished, is a closed
+    statement; a continuing attack then raises a new alert, with its notification, instead of growing it unseen."""
+    alert = connection.execute("SELECT detected_at FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+    if alert is None or parse_timestamp(event["event_time"]) - parse_timestamp(alert["detected_at"]) >= timedelta(hours=GROWING_ALERT_HOURS):
+        return False
+    if connection.execute(
+        "SELECT 1 FROM autopsy_alert_reviews WHERE alert_id = ? AND json_extract(payload, '$.verdict') IS NOT 'undetermined' LIMIT 1", (alert_id,)
+    ).fetchone():
+        return False
+    cases = connection.execute(
+        "SELECT c.status, c.archived_at FROM incident_cases c WHERE c.id = (SELECT owner_case_id FROM alerts WHERE id = ?) "
+        "OR c.id IN (SELECT case_id FROM case_alerts WHERE alert_id = ?)",
+        (alert_id, alert_id),
+    ).fetchall()
+    return not cases or any(case["status"] not in NO_NEW_WORK and case["archived_at"] is None for case in cases)
+
+
+def _grow_alert(connection: sqlite3.Connection, alert_id: int, dsl: dict[str, Any], event: dict[str, Any]) -> None:
+    """Attach ``event`` to a window alert that takes it, and keep the alert's count and latest event time in its trace, so
+    the alert shows that it grew (its reason keeps the threshold it was raised at). The count is what the rule counts:
+    matching events, or for a distinct-count rule the distinct values of its field among the alert's events."""
+    added = connection.execute("INSERT OR IGNORE INTO alert_events (alert_id, event_id) VALUES (?, ?)", (alert_id, int(event["id"]))).rowcount
+    row = connection.execute("SELECT trace FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+    trace = json.loads(row["trace"]) if row and row["trace"] else {}
+    if not isinstance(trace, dict):
+        return
+    window_value = dsl.get("window")
+    window: dict[str, Any] = window_value if isinstance(window_value, dict) else {}
+    if window.get("mode") == "distinct_count":
+        field = str(window["distinct_field"])
+        held = connection.execute("SELECT e.* FROM security_events e JOIN alert_events ae ON ae.event_id = e.id WHERE ae.alert_id = ?", (alert_id,))
+        values = {str(_event_value(_event_dict(item), field) or "") for item in held} - {""}
+        trace["count"] = max(int(trace.get("count") or 0), len(values))
+    elif added:
+        trace["count"] = int(trace.get("count") or 0) + 1
+    latest = trace.get("last_event_at")
+    moment = iso_timestamp(event["event_time"])
+    if not isinstance(latest, str) or parse_timestamp(latest) < parse_timestamp(moment):
+        trace["last_event_at"] = moment
+    connection.execute("UPDATE alerts SET trace = ? WHERE id = ?", (json.dumps(trace, ensure_ascii=False, separators=(",", ":")), alert_id))
+
+
+def _joins_open_alert(connection: sqlite3.Connection, rule: sqlite3.Row, dsl: dict[str, Any], event: dict[str, Any], evaluation: Evaluation) -> bool:
+    """For a count or distinct-count window rule: attach the event to the alert this rule already raised for the same
+    group and scope, when that alert holds an event inside the current window and still takes events
+    (_alert_takes_events), and answer True; a continuing attack is one alert that grows, not one alert per event once the
+    window slides past its first events. A sequence rule is left alone: each completed sequence (a success after the
+    failures, say) is its own finding, anchored on its last step."""
+    if evaluation.trace.get("policy") != "event_time_window":
+        return False
+    window_start = parse_timestamp(event["event_time"]) - timedelta(seconds=int(dsl["window"]["seconds"]))
+    candidates = connection.execute(
+        """SELECT a.id, MAX(e.event_time) AS latest FROM alerts a JOIN alert_events ae ON ae.alert_id = a.id JOIN security_events e ON e.id = ae.event_id
+        WHERE a.workspace_id = ? AND a.rule_id = ? AND a.owner_case_id IS ? AND json_extract(a.trace, '$.group') = ? AND e.event_time >= ?
+        GROUP BY a.id ORDER BY a.id DESC LIMIT 20""",
+        (event["workspace_id"], rule["id"], event.get("owner_case_id"), evaluation.group_key, _second(window_start)),
+    ).fetchall()
+    for candidate in candidates:
+        if parse_timestamp(candidate["latest"]) >= window_start:
+            # The newest alert holding an event of the window decides: when it no longer takes events, a new alert is
+            # raised rather than an older one grown.
+            if not _alert_takes_events(connection, int(candidate["id"]), event):
+                return False
+            _grow_alert(connection, int(candidate["id"]), dsl, event)
+            return True
+    return False
+
+
 def _alert_reason(rule_name: str, evaluation: Evaluation) -> str:
     policy = evaluation.trace.get("policy")
     if policy == "event_time_window":
@@ -450,10 +556,12 @@ def evaluate_rules(connection: sqlite3.Connection, event_id: int, only_rule_id: 
             dsl = legacy_dsl(rule)
             evaluation = evaluate_dsl(connection, dsl, event)
             elapsed = (time.perf_counter() - started) * 1000
-            previous_count = int(rule["match_count"] or 0)
-            previous_average = float(rule["average_evaluation_ms"] or 0)
-            updated_average = ((previous_average * previous_count) + elapsed) / (previous_count + 1)
-            connection.execute("UPDATE rules SET average_evaluation_ms = ? WHERE id = ?", (updated_average, rule["id"]))
+            # The mean over every evaluation, matched or not.
+            connection.execute(
+                "UPDATE rules SET average_evaluation_ms = (average_evaluation_ms * evaluation_count + ?) / (evaluation_count + 1), "
+                "evaluation_count = evaluation_count + 1 WHERE id = ?",
+                (elapsed, rule["id"]),
+            )
             if not evaluation.matched:
                 if evaluation.trace.get("suppressed"):
                     connection.execute("UPDATE rules SET suppressions = suppressions + 1 WHERE id = ?", (rule["id"],))
@@ -462,7 +570,21 @@ def evaluate_rules(connection: sqlite3.Connection, event_id: int, only_rule_id: 
             material = f"{rule['id']}|{rule['version']}|{evaluation.group_key}|{','.join(str(item) for item in evaluation.event_ids)}|"
             dedup_key = hashlib.sha256(material.encode()).hexdigest()
             existing = connection.execute("SELECT id FROM alerts WHERE dedup_key = ?", (dedup_key,)).fetchone()
+            window_rule = evaluation.trace.get("policy") == "event_time_window"
+            successor = False
+            if existing and not window_rule:
+                continue
             if existing:
+                if _alert_takes_events(connection, int(existing["id"]), event):
+                    # The same window's alert: the event is part of the burst it reports.
+                    _grow_alert(connection, int(existing["id"]), dsl, event)
+                    continue
+                # The window's alert no longer takes events: the event raises a new one, keyed by the event as well.
+                dedup_key = hashlib.sha256(f"{material}{event['id']}|".encode()).hexdigest()
+                if connection.execute("SELECT 1 FROM alerts WHERE dedup_key = ?", (dedup_key,)).fetchone():
+                    continue
+                successor = True
+            if _joins_open_alert(connection, rule, dsl, event, evaluation):
                 continue
             action = parse_json_object(rule["action_value"] or {}, "action_value")
             severity = str(action.get("severity", event.get("severity") or "medium")).lower()
@@ -499,7 +621,8 @@ def evaluate_rules(connection: sqlite3.Connection, event_id: int, only_rule_id: 
             alert_id = inserted_id(alert_cursor)
             if event.get("owner_case_id") is not None:
                 connection.execute("UPDATE alerts SET owner_case_id = ? WHERE id = ?", (event["owner_case_id"], alert_id))
-            for matched_event_id in evaluation.event_ids:
+            # A new alert after a closed one also holds the event that raised it, which the window's first events may not include.
+            for matched_event_id in (*evaluation.event_ids, *((int(event["id"]),) if successor else ())):
                 connection.execute("INSERT OR IGNORE INTO alert_events (alert_id, event_id) VALUES (?, ?)", (alert_id, matched_event_id))
             compatibility_event_id = public_id("DET")
             compatibility_cursor = connection.execute(

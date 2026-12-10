@@ -48,8 +48,12 @@ def check_http(url: str, timeout: float) -> bool:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "http" or parsed.hostname not in LOCAL_HOSTS or parsed.username is not None:
         return False
+    # No proxy handler: the default opener sends the request to a proxy named in http_proxy (which Docker passes from
+    # the client's settings into every container) unless no_proxy lists the address, and from an internal network
+    # that proxy cannot be reached, so a healthy service would read as down.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310 # nosec B310  # loopback http:// only, checked above
+        with opener.open(url, timeout=timeout) as response:
             response.read(4096)
             return 200 <= response.status < 300
     except (OSError, ValueError, urllib.error.URLError):

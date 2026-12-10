@@ -6,7 +6,8 @@
   <meta name="theme-color" content="#141415">
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='brand-mark.svg') }}">
   <link rel="preload" href="{{ url_for('static', filename='fonts/IBMPlexSansArabic-Regular.woff2') }}" as="font" type="font/woff2" crossorigin>
-  <script src="{{ url_for('static', filename='localization.js') }}"></script>
+  <link rel="preload" href="{{ url_for('static', filename='fonts/Kufam.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <script src="{{ url_for('static', filename='interface-language.js') }}" data-english-catalog="{{ url_for('static', filename='localization.js') }}"></script>
   <script src="{{ url_for('static', filename='theme.js') }}"></script>
   <link rel="stylesheet" href="{{ url_for('static', filename='fonts.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='tokens.css') }}">
@@ -27,7 +28,7 @@
         {% set values = form_values|default({}) %}
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <h1 id="register-title" class="sr-only" data-ui-copy>حساب جديد</h1>
-        {% if csrf_error %}<div class="notice" role="alert">{{ csrf_error }}<p><span class="meta-line"><bdi dir="ltr">CSRF: {{ csrf_reason }}</bdi><span class="meta-separator"> | </span><bdi dir="ltr">{{ csrf_correlation_id }}</bdi></span></p></div>{% endif %}
+        {% if csrf_error %}<div class="notice" role="alert" data-csrf-error="{{ csrf_reason }}"><span data-ui-copy>{{ csrf_error }}</span> <span data-ui-copy>الرمز يُنشأ تلقائيًا ولا تحتاج إلى إدخاله.</span><p><span class="meta-line"><bdi dir="ltr">CSRF: {{ csrf_reason }}</bdi><span class="meta-separator"> | </span><bdi dir="ltr">{{ csrf_correlation_id }}</bdi></span></p></div>{% endif %}
         {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="notice {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}" data-ui-copy>{{ message }}</div>{% endfor %}{% endwith %}
         {% if registration_error %}<div class="notice error" role="alert" data-registration-error="{{ registration_error.code }}">{{ registration_error.message }}</div>{% endif %}
         <label for="name" data-ui-copy>الاسم</label><input id="name" name="name" required minlength="2" maxlength="120" autocomplete="name" value="{{ values.get('name', '') }}">
@@ -35,7 +36,8 @@
         
         <label for="invitation_token" data-ui-copy>رمز دعوة الفريق</label><input id="invitation_token" name="invitation_token" maxlength="200" autocomplete="off" dir="ltr" spellcheck="false" value="{{ values.get('invitation_token', '') }}" required minlength="32">
         
-        <label for="password" data-ui-copy>كلمة المرور <span class="field-hint">12–128</span></label><input id="password" name="password" type="password" dir="ltr" required minlength="12" maxlength="128" autocomplete="new-password">
+        <label for="password" data-ui-copy>كلمة المرور</label><input id="password" name="password" type="password" dir="ltr" required minlength="12" maxlength="128" autocomplete="new-password" aria-describedby="password-rule">
+        <p id="password-rule" class="field-hint auth-field-hint" data-ui-copy>12 محرفًا على الأقل دون احتساب المسافات، و72 بايت على الأكثر (72 حرفًا لاتينيًا أو 36 حرفًا عربيًا). تُرفض كلمة مرور شائعة، أو تحتوي بريدك أو اسمك أو اسم فريقك أو اسم المنتج، أو تكرر مقطعًا قصيرًا، أو تتسلسل فيها الأحرف أو الأرقام أو المفاتيح المتجاورة.</p>
         <button class="button primary full" type="submit" data-ui-copy>إنشاء الحساب</button>
       </form>
     </section>

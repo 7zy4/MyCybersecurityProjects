@@ -24,6 +24,8 @@ htmlcov
 dist
 tests
 work
+# The operator's own proxy address for the TLS overlay, mounted into the ingress at run time; no image carries it.
+deploy/trusted-proxy.conf
 
 # Only what the services run goes into the image: no docs, samples, maintainer tools or development files. The
 # Dockerfile also copies an explicit list of folders; requirements-dev.txt stays in the context for the opt-in test

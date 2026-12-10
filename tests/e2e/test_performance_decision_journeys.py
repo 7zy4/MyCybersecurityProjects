@@ -1,7 +1,6 @@
 """Follow distinct dashboard decisions into retained investigation work.
 
-Prepared histories are fixtures, never counted as user completions. The visible
-decision trace is a scripted simulation, not evidence of human comprehension.
+Prepared histories are set up through the API and timestamp fixtures; every decision uses visible controls.
 """
 
 import hashlib
@@ -28,13 +27,13 @@ from tests.e2e.test_review_workflow import review_session
 
 ARTIFACTS = Path("artifacts/e2e/performance-journeys")
 SCENARIOS = [
-    "NEXT-01-cohort-versus-closure-flow",
-    "NEXT-02-sla-partial-measurement",
-    "NEXT-03-implicit-deadline-not-proof",
-    "NEXT-04-zero-versus-missing-response",
-    "NEXT-05-severity-not-alert-volume",
-    "NEXT-09-keyboard-chart-to-action",
-    "NEXT-12-nonempty-unmeasurable-history",
+    "cohort-versus-closure-flow",
+    "sla-partial-measurement",
+    "implicit-deadline-not-proof",
+    "zero-versus-missing-response",
+    "severity-not-alert-volume",
+    "keyboard-chart-to-action",
+    "nonempty-unmeasurable-history",
 ]
 
 
@@ -49,39 +48,6 @@ def plain(value):
 def evidence_context(monkeypatch):
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(review_module, "ARTIFACTS", ARTIFACTS)
-
-
-def describe(result, scenario):
-    head = Path(".git/HEAD").read_text().strip()
-    if head.startswith("ref: "):
-        reference = head.removeprefix("ref: ")
-        ref_path = Path(".git") / reference
-        head = (
-            ref_path.read_text().strip()
-            if ref_path.exists()
-            else next(line.split()[0] for line in Path(".git/packed-refs").read_text().splitlines() if line.endswith(" " + reference))
-        )
-    result.update(
-        head=head,
-        production_files_sha256={
-            path: hashlib.sha256(Path(path).read_bytes()).hexdigest()
-            for path in (
-                "socify/soc_insights.py",
-                "socify/autopsy_workflow.py",
-                "socify/autopsy_reports.py",
-                "socify/autopsy_report_render.py",
-                "static/soc-insights.js",
-                "static/socify.css",
-                "static/autopsy_reports.js",
-                "static/localization.js",
-            )
-        },
-        persona="New analyst or shift lead making a scoped operational decision",
-        human_participants=0,
-        setup_provenance="Historical records prepared through authenticated API and timestamp fixtures; no setup row counts as a user or UI completion",
-        semantic_condition=scenario,
-        interpretation_kind="Scripted task interpretation checked against visible labels and independent retained-state assertions; no human comprehension claim",
-    )
 
 
 def new_history(j, database, title, created, *, closed=None, severity="medium"):
@@ -128,7 +94,7 @@ def save_note(j, body, *, keyboard=False):
         tab_to(j, link)
         link.press("Enter")
         j.settle()
-        label = j.page.evaluate("SOCifyLocale.template`إضافة ${autopsyLabel('war_room')}`")
+        label = j.page.evaluate("autopsyRecordAction('war_room')")
         add = j.page.get_by_role("button", name=label, exact=True)
         tab_to(j, add)
         add.press("Enter")
@@ -190,14 +156,17 @@ def prepare_detection_history(j, database, case_id, start, *, closed=False):
 def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, language, scenario):
     evidence_context(monkeypatch)
     with review_session(app, language, scenario) as (j, manager, result):
-        describe(result, scenario)
         now = utc_now().replace(second=0, microsecond=0)
         original_id = j.case_id
         manager.login("manager@socify.local")
-        subject = manager if scenario.startswith(("NEXT-01", "NEXT-02", "NEXT-03", "NEXT-12")) else j
+        subject = (
+            manager
+            if scenario in ("cohort-versus-closure-flow", "sla-partial-measurement", "implicit-deadline-not-proof", "nonempty-unmeasurable-history")
+            else j
+        )
         manager.case_id, manager.case_url = original_id, j.case_url
         target = original_id
-        if scenario.startswith("NEXT-01"):
+        if scenario == "cohort-versus-closure-flow":
             target = new_history(j, database, "Oldest new gateway case", now - timedelta(days=3))
             j.page.evaluate(
                 """({id,time}) => api(`/api/cases/${id}/imports`,{method:'POST',body:{filename:'gateway-intake.json',content:JSON.stringify([{title:'Gateway activity pending review',timestamp:time,hostname:'REVIEW-GATEWAY'}])}})""",
@@ -205,12 +174,12 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
             )
             for index in range(3):
                 new_history(j, database, f"Older retained closure {index + 1}", now - timedelta(days=30), closed=now - timedelta(days=2))
-        elif scenario.startswith(("NEXT-02", "NEXT-03")):
+        elif scenario in ("sla-partial-measurement", "implicit-deadline-not-proof"):
             historical = []
-            for index in range(10 if scenario.startswith("NEXT-02") else 3):
+            for index in range(10 if scenario == "sla-partial-measurement" else 3):
                 created = now - timedelta(days=2)
                 identifier = new_history(j, database, f"Response history {index + 1}", created)
-                if scenario.startswith("NEXT-02") and index < 2:
+                if scenario == "sla-partial-measurement" and index < 2:
                     policy_fixture(manager, identifier, 60)
                 database.execute(
                     "UPDATE incident_cases SET status='closed',closed_at=?,sla_due_at=? WHERE id=?",
@@ -218,11 +187,11 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
                 )
                 historical.append(identifier)
             result["historical_case_ids"] = historical
-        elif scenario.startswith("NEXT-04"):
+        elif scenario == "zero-versus-missing-response":
             historical = new_history(j, database, "Previous zero-delay detection", now - timedelta(days=3))
             prepare_detection_history(j, database, historical, now - timedelta(days=2), closed=True)
             prepare_detection_history(j, database, original_id, now - timedelta(hours=2))
-        elif scenario.startswith("NEXT-05"):
+        elif scenario == "severity-not-alert-volume":
             low = new_history(j, database, "Repeated low-priority gateway events", now - timedelta(days=1), severity="low")
             for identifier, count in ((original_id, 2), (low, 15)):
                 j.page.evaluate(
@@ -237,7 +206,7 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
                 for identifier in (original_id, low)
             }
             assert result["alert_volume"][str(low)] > result["alert_volume"][str(original_id)] > 0
-        elif scenario.startswith("NEXT-09"):
+        elif scenario == "keyboard-chart-to-action":
             target = new_history(j, database, "Gateway case in the busiest interval", now - timedelta(days=4))
             for index in range(2):
                 new_history(j, database, f"Other gateway review {index + 1}", now - timedelta(days=4))
@@ -248,13 +217,13 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
             database.execute("UPDATE incident_cases SET status='closed',closed_at=NULL WHERE id=?", (incomplete,))
         subject.nav("الأداء")
         period(subject, "7")
-        if scenario.startswith("NEXT-01"):
+        if scenario == "cohort-versus-closure-flow":
             subject.page.set_viewport_size({"width": 390, "height": 1000})
             assert subject.page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             result["interaction_viewport"] = 390
         result["dashboard_before"] = subject.page.locator("main").inner_text()
         subject.page.screenshot(path=str(ARTIFACTS / f"{scenario}-{language}-decision.png"), full_page=True)
-        if scenario.startswith("NEXT-01"):
+        if scenario == "cohort-versus-closure-flow":
             assert plain(subject.page.locator("[data-completion-count]").inner_text()) == ("0 من 2" if language == "ar" else "0 of 2")
             assert plain(subject.page.locator("[data-completion-value]").inner_text()) == "0%"
             assert counter(subject, "أغلقت خلال الفترة") == 3
@@ -292,8 +261,8 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
                 subject.page.go_back()
                 subject.settle()
             assert "days=7" in subject.page.url
-        elif scenario.startswith(("NEXT-02", "NEXT-03")):
-            if scenario.startswith("NEXT-02"):
+        elif scenario in ("sla-partial-measurement", "implicit-deadline-not-proof"):
+            if scenario == "sla-partial-measurement":
                 assert plain(subject.page.locator("[data-speed-value]").inner_text()) == "50%"
                 assert plain(subject.page.locator(".performance-speed .performance-basis").inner_text()).endswith("2 من 10" if language == "ar" else "2 of 10")
                 result["decision"] = "Only two of ten closures have agreed targets; one is late. Inspect its retained policy, then configure the active case."
@@ -312,11 +281,11 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
             configure_policy(subject)
             subject.nav("الأداء")
             period(subject, "7")
-            assert plain(subject.page.locator("[data-speed-value]").inner_text()) == ("50%" if scenario.startswith("NEXT-02") else "—")
+            assert plain(subject.page.locator("[data-speed-value]").inner_text()) == ("50%" if scenario == "sla-partial-measurement" else "—")
             assert database.execute("SELECT COUNT(*) FROM autopsy_records WHERE kind='workflow_sla' AND case_id!=?", (original_id,)).fetchone()[0] == (
-                2 if scenario.startswith("NEXT-02") else 0
+                2 if scenario == "sla-partial-measurement" else 0
             )
-        elif scenario.startswith("NEXT-04"):
+        elif scenario == "zero-versus-missing-response":
             duration_rows = subject.page.locator(".performance-duration-row")
             assert plain(duration_rows.nth(0).locator("strong").inner_text()).startswith("0 ")
             expect(duration_rows.nth(2).locator("strong")).to_have_text("—")
@@ -332,10 +301,8 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
             dialog.locator("input[name=performed_by]").fill(subject.page.evaluate("state.user.name"))
             dialog.locator("input[name=performed_by]").press("ArrowDown")
             dialog.get_by_role("option").filter(has_text=subject.page.evaluate("state.user.name")).first.click()
-            local_time = subject.page.evaluate(
-                "value => {const date=new Date(value);return new Date(date-date.getTimezoneOffset()*60000).toISOString().slice(0,16)}",
-                stamp(now - timedelta(hours=1)),
-            )
+            # Date and time fields are typed in UTC, like every time the interface shows.
+            local_time = subject.page.evaluate("value => new Date(value).toISOString().slice(0,16)", stamp(now - timedelta(hours=1)))
             dialog.locator("input[name=performed_at]").fill(local_time)
             dialog.locator("input[name=evidence_id]").press("ArrowDown")
             dialog.get_by_role("option").filter(has_text="response-confirmation.json").first.click()
@@ -387,7 +354,7 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
             period(subject, "7")
             expect(subject.page.locator(".performance-duration-row").nth(2).locator("strong")).to_have_text("—")
             result["aggregate_basis"] = "The active case changes its own report metrics; closed-case aggregate correctly remains unchanged."
-        elif scenario.startswith("NEXT-05"):
+        elif scenario == "severity-not-alert-volume":
             assert counter(subject, "قضايا نشطة") == 2
             critical = subject.page.locator(".performance-severity-list li").filter(has=subject.page.locator(".badge-severity.critical"))
             assert plain(critical.locator("strong").inner_text()) == "1"
@@ -399,7 +366,7 @@ def test_dashboard_decision_advances_scoped_work(app, database, monkeypatch, lan
             )
             unchanged = subject.page.evaluate("id => api(`/api/cases/${id}`)", low)
             assert unchanged["version"] == low_before["version"] and unchanged["evidence"] == low_before["evidence"]
-        elif scenario.startswith("NEXT-09"):
+        elif scenario == "keyboard-chart-to-action":
             bars = subject.page.locator(".performance-trend-bucket")
             tab_to(subject, bars.first)
             bars.first.press("Home")
@@ -451,8 +418,8 @@ def prepare_review(j):
         },
     )
     j.transition("awaiting_review")
-    while j.page.get_by_role("button", name=j.text("إكمال المهمة"), exact=True).count():
-        j.page.get_by_role("button", name=j.text("إكمال المهمة"), exact=True).first.click()
+    while j.page.get_by_role("button", name=j.row_action("إكمال المهمة")).count():
+        j.page.get_by_role("button", name=j.row_action("إكمال المهمة")).first.click()
         j.settle()
     assert all(task["status"] in {"completed", "reviewed"} for task in j.state()["tasks"])
     prepare(j)
@@ -461,14 +428,15 @@ def prepare_review(j):
 @pytest.mark.e2e
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires the isolated native report service")
 @pytest.mark.parametrize("language", ["ar", "en"])
-@pytest.mark.parametrize("scenario", ["NEXT-08-tasks-done-case-awaits-review", "NEXT-11-concurrent-dashboard-snapshot"])
+@pytest.mark.parametrize("scenario", ["tasks-done-case-awaits-review", "concurrent-dashboard-snapshot"])
 def test_dashboard_completion_follows_independent_native_review(app, database, monkeypatch, language, scenario):
     evidence_context(monkeypatch)
     with local_worker_services(app.config), review_session(app, language, scenario) as (j, manager, result):
-        describe(result, scenario)
         prepare_review(j)
         original_id, original_url = j.case_id, j.case_url
-        next_case = new_history(j, database, "Next gateway investigation", utc_now() - timedelta(hours=2)) if scenario.startswith("NEXT-11") else None
+        next_case = (
+            new_history(j, database, "Next gateway investigation", utc_now() - timedelta(hours=2)) if scenario == "concurrent-dashboard-snapshot" else None
+        )
         manager.login("manager@socify.local")
         manager.case_id, manager.case_url = original_id, original_url
         j.nav("الأداء")

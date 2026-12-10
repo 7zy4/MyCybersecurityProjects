@@ -21,7 +21,9 @@ def test_the_app_refuses_to_start_with_a_wazuh_connector_that_offers_nothing(mon
 
 def test_a_wazuh_connector_with_listed_actions_is_offered_with_exactly_those(monkeypatch):
     monkeypatch.setenv("SOCIFY_CONTAINMENT_CONNECTORS", "wazuh-lab:wazuh:isolate_host+block_indicator")
-    assert containment_catalog() == {"wazuh-lab": {"kind": "wazuh", "actions": ["isolate_host", "block_indicator"]}}
+    assert containment_catalog() == {"wazuh-lab": {"kind": "wazuh", "actions": ["isolate_host", "block_indicator"], "teams": None}}
+    monkeypatch.setenv("SOCIFY_CONTAINMENT_CONNECTORS", "wazuh-lab:wazuh:isolate_host+block_indicator@2+5")
+    assert containment_catalog()["wazuh-lab"]["teams"] == frozenset({2, 5})
 
 
 def test_egress_needs_a_command_for_every_listed_wazuh_action():

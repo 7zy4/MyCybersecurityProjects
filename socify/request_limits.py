@@ -2,6 +2,8 @@ import math
 
 from flask import Request
 
+from .validation import UNPAIRED_SURROGATE
+
 
 class StructureLimitError(RuntimeError):
     pass
@@ -11,7 +13,12 @@ class NumericInputError(RuntimeError):
     pass
 
 
-def validate_json_structure(value, max_nodes=200000, limit_numbers=False):
+class TextEncodingError(RuntimeError):
+    """A string or an object key holds an unpaired surrogate (a JSON escape for half of a pair written alone): no column,
+    hash or page can encode it. Only a client that built its JSON wrongly sends one, never a keyboard or a paste."""
+
+
+def validate_json_structure(value, max_nodes=200000, limit_numbers=False, check_text=False):
     pending, visited = [(value, 0)], 0
     while pending:
         item, depth = pending.pop()
@@ -20,6 +27,10 @@ def validate_json_structure(value, max_nodes=200000, limit_numbers=False):
             raise StructureLimitError("JSON structure exceeds configured depth or item budget")
         if limit_numbers and (type(item) is int and not -(2**63) <= item <= 2**63 - 1 or type(item) is float and not math.isfinite(item)):
             raise NumericInputError("JSON number is outside the supported finite range")
+        if check_text and (
+            isinstance(item, str) and UNPAIRED_SURROGATE.search(item) or isinstance(item, dict) and any(UNPAIRED_SURROGATE.search(key) for key in item)
+        ):
+            raise TextEncodingError("JSON text holds an unpaired surrogate")
         children = item.values() if isinstance(item, dict) else item if isinstance(item, list) else ()
         if visited + len(pending) + len(children) > max_nodes:
             raise StructureLimitError("JSON structure exceeds configured item budget")
@@ -51,5 +62,7 @@ class BoundedRequest(Request):
 
     def get_json(self, force=False, silent=False, cache=True):
         result = super().get_json(force=force, silent=silent, cache=cache)
-        validate_json_structure(result, limit_numbers=True)
+        # Every JSON route is checked here before any work is done; a body parsed elsewhere (an uploaded file) that
+        # reaches a write with such text is answered by the UnicodeEncodeError handler instead (socify.errors).
+        validate_json_structure(result, limit_numbers=True, check_text=True)
         return result

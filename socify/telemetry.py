@@ -1,23 +1,58 @@
 """Read-only adapters for structured sensor and endpoint evidence."""
 
+import json
 import math
+import re
 from typing import Any
 
 from .timeutils import iso_timestamp, parse_timestamp
 from .validation import TECHNIQUE_ID, ValidationError
+
+# An osquery record's context (its name, host, times, counters and decorations) is copied into every row it expands to.
+# The refusals in osquery_rows write these two sizes into fixed sentences (each one entry the interface reads in either
+# language), so a change to either must change its sentence too; tests/unit/test_telemetry.py compares them.
+MAX_OSQUERY_CONTEXT_BYTES = 16 * 1024  # Real context is well under a kilobyte; more is padding, not query metadata.
+MAX_OSQUERY_EXPANDED_CONTEXT_BYTES = 16 * 1024 * 1024  # Context times rows: one record may not store far more than its body.
+
+
+# A digest label of a labelled hash list (Sysmon's Hashes: "SHA256=<hex>,IMPHASH=<hex>"), in any letter case.
+HASH_LABEL = re.compile(r"^\s*(?:MD5|SHA1|SHA256|IMPHASH)\s*=", re.IGNORECASE)
+LABELLED_SHA256 = re.compile(r"(?:^|,)\s*SHA256\s*=\s*([0-9A-Fa-f]{64})\s*(?=,|$)", re.IGNORECASE)
+SHA256_DIGEST = re.compile(r"[0-9A-Fa-f]{64}")
+
+
+def sha256_from_hashes(value: object) -> str | None:
+    """The SHA-256 digest a file hash names, in lower case: a bare digest as it is, or the SHA256= item of a labelled list
+    (what Sysmon writes, and what an event stored before the parser took the digest out still holds). None when it
+    names no SHA-256."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if SHA256_DIGEST.fullmatch(text):
+        return text.lower()
+    match = LABELLED_SHA256.search(text)
+    return match.group(1).lower() if match else None
+
+
+def event_file_hash(value: object) -> object:
+    """An event's file hash as the graph compares it: an event stored while the Sysmon parser kept the labelled list
+    stands for the SHA-256 the list names (or for none); any other value is the event's own."""
+    if isinstance(value, str) and HASH_LABEL.match(value):
+        return sha256_from_hashes(value)
+    return value
 
 
 def falco_profile(record: dict[str, Any]) -> dict[str, Any]:
     """Normalize runtime alerts without treating the collector as an affected host."""
     values = record["output_fields"]
     if not isinstance(values, dict) or len(values) > 200:
-        raise ValidationError("invalid Falco output fields")
+        raise ValidationError("حقول مخرجات Falco غير صالحة")
 
     def text(value, limit=512):
         if value is None or isinstance(value, str) and value in {"", "<NA>", "<nil>"}:
             return None
         if not isinstance(value, str) or len(value) > limit:
-            raise ValidationError("invalid or oversized Falco text field")
+            raise ValidationError("حقل نصي في Falco غير صالح أو أطول من المسموح")
         return value
 
     def process_id(key):
@@ -38,10 +73,10 @@ def falco_profile(record: dict[str, Any]) -> dict[str, Any]:
         "debug": "low",
     }
     if not rule or not priority or priority.casefold() not in levels or not timestamp:
-        raise ValidationError("Falco rule, priority and event time are required")
+        raise ValidationError("يلزم حدث Falco اسم قاعدته وأولويتها ووقته")
     tags = record.get("tags", [])
     if not isinstance(tags, list) or len(tags) > 50 or any(not isinstance(tag, str) or len(tag) > 80 for tag in tags):
-        raise ValidationError("invalid Falco tags")
+        raise ValidationError("وسوم Falco غير صالحة")
     fields = {
         "telemetry_schema": "falco",
         "runtime_rule": rule,
@@ -89,13 +124,13 @@ def number(value, maximum=2**53 - 1, integral=False):
     if value in (None, "", "-"):
         return None
     if isinstance(value, bool):
-        raise ValidationError("boolean telemetry numbers are invalid")
+        raise ValidationError("لا تصلح القيمة true أو false لحقل رقمي في سجل المستشعر")
     try:
         parsed = float(value)
-    except (TypeError, OverflowError) as exc:
-        raise ValidationError("invalid telemetry number") from exc
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValidationError("حقل رقمي في سجل المستشعر غير صالح") from exc
     if not math.isfinite(parsed) or not 0 <= parsed <= maximum or integral and not parsed.is_integer():
-        raise ValidationError("telemetry number is outside its permitted range")
+        raise ValidationError("حقل رقمي في سجل المستشعر خارج نطاقه المسموح")
     return int(parsed) if integral else parsed
 
 
@@ -107,31 +142,37 @@ def osquery_rows(record):
         rows = [(record.get("action"), record["columns"], "columns")]
     elif "snapshot" in record:
         if not isinstance(record["snapshot"], list):
-            raise ValidationError("osquery snapshot must be an array")
+            raise ValidationError("لقطة osquery يجب أن تكون مصفوفة")
         rows = [("snapshot", row, f"snapshot/{index}") for index, row in enumerate(record["snapshot"])]
     elif "diffResults" in record:
         diff = record["diffResults"]
         if not isinstance(diff, dict) or set(diff) - {"added", "removed"}:
-            raise ValidationError("invalid osquery differential results")
+            raise ValidationError("نتائج osquery التفاضلية غير صالحة")
         rows = []
         for action, values in diff.items():
             if not isinstance(values, list):
-                raise ValidationError("osquery changes must be arrays")
+                raise ValidationError("تغييرات osquery يجب أن تكون مصفوفات")
             rows.extend((action, row, f"diffResults/{action}/{index}") for index, row in enumerate(values))
     else:
         return None
     if len(rows) > 10000:
-        raise ValidationError("osquery result exceeds 10000 rows")
+        raise ValidationError("نتيجة osquery تتجاوز 10000 صف")
     context = {key: value for key, value in record.items() if key not in {"snapshot", "diffResults", "columns", "action"}}
+    # Bounded before any row is built: a large context times thousands of rows would store hundreds of times the body.
+    context_bytes = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode())
+    if context_bytes > MAX_OSQUERY_CONTEXT_BYTES:
+        raise ValidationError("سياق نتيجة osquery يتجاوز 16 KiB")
+    if context_bytes * max(len(rows), 1) > MAX_OSQUERY_EXPANDED_CONTEXT_BYTES:
+        raise ValidationError("سياق نتيجة osquery مكررًا على كل صف يتجاوز 16 MiB")
     if not rows:
         # An empty snapshot is evidence too; never invent an endpoint process.
         return [({**context, "action": "snapshot" if "snapshot" in record else "unchanged", "columns": {}}, "")]
     result = []
     for action, columns, pointer in rows:
         if action not in {"added", "removed", "snapshot"} or not isinstance(columns, dict) or len(columns) > 200:
-            raise ValidationError("invalid osquery result row")
+            raise ValidationError("صف نتيجة osquery غير صالح")
         if any(not isinstance(value, (str, int, float, bool, type(None))) for value in columns.values()):
-            raise ValidationError("osquery columns must contain scalar values")
+            raise ValidationError("أعمدة osquery يجب أن تحوي قيمًا مفردة")
         result.append(({**context, "action": action, "columns": columns}, pointer))
     return result
 
@@ -161,7 +202,7 @@ def profile(record: dict[str, Any]) -> dict[str, Any]:
     for key, limit in (("flow_id", 256), ("protocol", 32), ("dns_question", 512), ("tls_sni", 512), ("http_host", 512), ("query_name", 255)):
         value = fields.get(key)
         if value is not None and (not isinstance(value, str) or len(value) > limit):
-            raise ValidationError(f"invalid or oversized telemetry field: {key}")
+            raise ValidationError("حقل في سجل المستشعر غير صالح أو أطول من المسموح")
     if result["category"] == "network":
         # An HTTP Host header names a destination, not the endpoint hostname.
         result["hostname"] = ""
@@ -173,10 +214,51 @@ def profile(record: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+UNIX_TIME_TEXT = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,9})?")
+
+
+def _unix_time(value):
+    """A Unix time written as digit text (Zeek's TSV logs, older osquery agents and forwarders that turn every value
+    into text) read as the number it is; anything else is passed on for the usual timestamp checks."""
+    return float(value) if isinstance(value, str) and UNIX_TIME_TEXT.fullmatch(value.strip()) else value
+
+
+# A sensor record's title is a sentence saying what was seen between which addresses ("TLS session from 10.0.0.2 to
+# 203.0.113.9"), as the other importers word theirs. Parts joined with " | " showed on the timeline as one run, in which
+# an address could change places with the Arabic words around it.
+NETWORK_RECORD_WORDS = {"dns": "DNS query", "http": "HTTP request", "tls": "TLS session"}
+OSQUERY_ACTION_TITLES = {
+    "added": "Row added to osquery query {name}",
+    "removed": "Row removed from osquery query {name}",
+    "snapshot": "Snapshot of osquery query {name}",
+    "unchanged": "No change in osquery query {name}",
+}
+
+
+def network_title(sensor, kind, protocol, source, destination):
+    """A Zeek or Suricata record's title: a connection or flow by its protocol, a DNS, HTTP or TLS record by its kind,
+    any other record by its sensor and kind."""
+    if kind in {"conn", "flow"}:
+        what = f"{protocol.upper()} connection" if protocol else "Connection"
+    elif kind == "event":
+        what = f"{sensor} record"
+    else:
+        what = NETWORK_RECORD_WORDS.get(kind, f"{sensor} {kind} record")
+    return f"{what} from {source} to {destination}"
+
+
+def osquery_title(record):
+    """An osquery row's title: what happened to the row in which query (an action the format does not name, or one
+    that is not text, reads as the query's result)."""
+    action = record.get("action")
+    template = OSQUERY_ACTION_TITLES.get(action, "Result of osquery query {name}") if isinstance(action, str) else "Result of osquery query {name}"
+    return template.format(name=record["name"])
+
+
 def _zeek_profile(record):
     """Fields and event values for a Zeek log record: connection, DNS, HTTP, TLS or another log."""
     if not isinstance(record["uid"], str) or not record["uid"]:
-        raise ValidationError("Zeek UID must be a nonempty string")
+        raise ValidationError("معرف UID في Zeek يجب أن يكون نصًا غير فارغ")
     connection = any(key in record for key in ("conn_state", "orig_bytes", "orig_pkts"))
     kind = "conn" if connection else "dns" if "query" in record else "http" if "method" in record else "tls" if "server_name" in record else "event"
     fields = {
@@ -203,9 +285,9 @@ def _zeek_profile(record):
         "severity": "low",
         "source_ip": record["id.orig_h"],
         "destination_ip": record["id.resp_h"],
-        "event_time": record.get("ts"),
+        "event_time": _unix_time(record.get("ts")),
         "http_status": record.get("status_code"),
-        "title": f"Zeek {kind} | {record['id.orig_h']} → {record['id.resp_h']}",
+        "title": network_title("Zeek", kind, fields["protocol"], record["id.orig_h"], record["id.resp_h"]),
     }
     return fields, result
 
@@ -218,7 +300,7 @@ def _suricata_profile(record, section):
         or not str(record["flow_id"]).isascii()
         or not str(record["flow_id"]).isdecimal()
     ):
-        raise ValidationError("Suricata flow_id must be an unsigned integer identifier")
+        raise ValidationError("معرف التدفق في Suricata يجب أن يكون عددًا صحيحًا غير سالب")
     kind = record["event_type"]
     flow = section("flow")
     alert = section("alert")
@@ -255,7 +337,7 @@ def _suricata_profile(record, section):
         "destination_ip": record["dest_ip"],
         "event_time": flow.get("start", record.get("timestamp")) if kind == "flow" else record.get("timestamp"),
         "severity": {1: "high", 2: "medium", 3: "low"}.get(fields["ids_severity"], "low"),
-        "title": alert.get("signature") or f"Suricata {kind} | {record['src_ip']} → {record['dest_ip']}",
+        "title": alert.get("signature") or network_title("Suricata", kind, fields["protocol"], record["src_ip"], record["dest_ip"]),
         "action": alert.get("action"),
         "http_status": http.get("status"),
     }
@@ -266,7 +348,7 @@ def _osquery_profile(record):
     """Fields and event values for an osquery result row."""
     columns = record["columns"]
     if not isinstance(columns, dict):
-        raise ValidationError("invalid osquery columns")
+        raise ValidationError("أعمدة osquery غير صالحة")
     fields = {
         "telemetry_schema": "osquery",
         "query_name": str(record["name"]),
@@ -283,9 +365,9 @@ def _osquery_profile(record):
         "category": "endpoint",
         "severity": "low",
         "hostname": record["hostIdentifier"],
-        "event_time": record.get("unixTime"),
+        "event_time": _unix_time(record.get("unixTime")),
         "action": record.get("action"),
-        "title": f"{record['name']} | {record.get('action', '')}",
+        "title": osquery_title(record),
         "process_name": columns.get("name") if "pid" in columns else None,
         "username": columns.get("username"),
         "source_ip": columns.get("local_address"),
