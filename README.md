@@ -1,6 +1,6 @@
 <h1 align="center"><img src="docs/assets/brand-lockup.svg" width="308" alt="SOCify"></h1>
 
-<p align="center"><b>العربية</b> | <a href="README.en.md">English</a></p>
+<p align="center" dir="ltr"><a href="README.en.md"><img src="docs/assets/lang-en-off.svg" height="34" alt="English"></a><img src="docs/assets/lang-ar-on.svg" height="34" alt="العربية (الحالية)"></p>
 
 <p align="center">
   <a href="https://github.com/7zy4/SOCifyProject/actions/workflows/enterprise-quality.yml"><img alt="Quality gates" src="https://img.shields.io/github/actions/workflow/status/7zy4/SOCifyProject/enterprise-quality.yml?branch=final&label=quality%20gates&logo=githubactions&logoColor=white"></a>
